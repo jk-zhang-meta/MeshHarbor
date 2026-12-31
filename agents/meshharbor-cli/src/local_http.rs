@@ -652,16 +652,16 @@ pub fn resolve_device_id_from_rows(
     }
     let own: Vec<&tunnel_core::localapi::DeviceRowLite> = rows
         .iter()
-        .filter(|r| !r.is_shared && !r.is_cross_tenant)
+        .filter(|r| !r.is_shared && !r.is_cross_tenant && !r.is_guest)
         .collect();
     if let Some(id) = resolve_device_id_in_partition(&own, trimmed, true)? {
         return Ok(Some(id));
     }
-    let cross: Vec<&tunnel_core::localapi::DeviceRowLite> = rows
+    let cross_or_guest: Vec<&tunnel_core::localapi::DeviceRowLite> = rows
         .iter()
-        .filter(|r| !r.is_shared && r.is_cross_tenant)
+        .filter(|r| !r.is_shared && (r.is_cross_tenant || r.is_guest))
         .collect();
-    if let Some(id) = resolve_device_id_in_partition(&cross, trimmed, false)? {
+    if let Some(id) = resolve_device_id_in_partition(&cross_or_guest, trimmed, false)? {
         return Ok(Some(id));
     }
     let shared: Vec<&tunnel_core::localapi::DeviceRowLite> =
@@ -681,7 +681,7 @@ pub async fn resolve_device_id(selector: &str) -> Result<String> {
     if is_hex_object_id(trimmed) {
         return Ok(trimmed.to_ascii_lowercase());
     }
-    if let Ok(rows) = localclient::list_sync_devices().await
+    if let Ok(rows) = localclient::list_resolvable_devices().await
         && let Some(resolved) = resolve_device_id_from_rows(&rows, trimmed)?
     {
         return Ok(resolved);
@@ -1359,6 +1359,57 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("ambiguously matches 2 devices"), "{err}");
+    }
+
+    #[test]
+    fn resolve_device_id_resolves_cross_account_and_guest_targets_with_own_precedence() {
+        let rows = vec![
+            tunnel_core::localapi::DeviceRowLite {
+                id: "507f1f77bcf86cd799439011".into(),
+                name: "shared-name".into(),
+                ..Default::default()
+            },
+            tunnel_core::localapi::DeviceRowLite {
+                id: "507f1f77bcf86cd799439012".into(),
+                name: "shared-name".into(),
+                is_cross_tenant: true,
+                owner_username: Some("alice".into()),
+                ..Default::default()
+            },
+            tunnel_core::localapi::DeviceRowLite {
+                id: "507f1f77bcf86cd799439013".into(),
+                name: "alice-gpu".into(),
+                is_cross_tenant: true,
+                owner_username: Some("alice".into()),
+                ..Default::default()
+            },
+            tunnel_core::localapi::DeviceRowLite {
+                id: "507f1f77bcf86cd799439014".into(),
+                name: "kiosk-guest".into(),
+                is_guest: true,
+                ..Default::default()
+            },
+        ];
+        // Own non-guest device wins over foreign device with the same name.
+        assert_eq!(
+            resolve_device_id_from_rows(&rows, "shared-name")
+                .unwrap()
+                .as_deref(),
+            Some("507f1f77bcf86cd799439011")
+        );
+        // Cross-account and unlogged-in guest devices resolve directly without extra flags.
+        assert_eq!(
+            resolve_device_id_from_rows(&rows, "alice-gpu")
+                .unwrap()
+                .as_deref(),
+            Some("507f1f77bcf86cd799439013")
+        );
+        assert_eq!(
+            resolve_device_id_from_rows(&rows, "kiosk-guest")
+                .unwrap()
+                .as_deref(),
+            Some("507f1f77bcf86cd799439014")
+        );
     }
 
     #[test]

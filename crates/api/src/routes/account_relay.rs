@@ -4192,7 +4192,7 @@ fn quick_drop_resolve_limiter() -> &'static AuthRateLimiter {
 async fn resolve_is_platform_admin_user(core: &Core, caller: &AccountOrAgentCaller) -> bool {
     !caller.is_agent_token
         && (guards::is_platform_admin(core, caller.user_id)
-            || grants::platform::trusted_superadmin_home(core, caller.user_id)
+            || grants::platform::web_superadmin_home(core, caller.user_id)
                 .await
                 .is_some())
 }
@@ -5023,6 +5023,56 @@ fn build_quick_drop_signal_payload(
     signal_payload
 }
 
+/// Pure decision gate for same-account Quick Drop offers enforcing the 3-tier
+/// one-way device hierarchy (`management` > `standard` > `invited`) and guest
+/// isolation without ever allowing untrusted `body.source_device_id` to elevate
+/// User JWTs.
+#[allow(clippy::too_many_arguments)]
+fn decide_same_account_quick_drop_files_gate(
+    is_agent_token: bool,
+    caller_source_device_id: Option<ObjectId>,
+    is_platform_admin_user: bool,
+    sender_can_superadmin_send: bool,
+    target_is_guest: bool,
+    target_is_mgmt: bool,
+    agent_origin_files_allowed: bool,
+    browser_paired_files_allowed: bool,
+    body_source_files_allowed: Option<bool>,
+) -> Result<(), ApiError> {
+    if target_is_guest && !sender_can_superadmin_send {
+        return Err(ApiError::Forbidden(
+            "Quick Drop denied: target guest device requires superadmin authority".into(),
+        ));
+    }
+    if is_agent_token {
+        if caller_source_device_id.is_none() {
+            return Err(ApiError::Forbidden(
+                "Quick Drop denied: agent token missing originating device identity".into(),
+            ));
+        }
+        if !agent_origin_files_allowed {
+            return Err(ApiError::Forbidden(
+                "Quick Drop denied: source device is not allowed to send files to this target device"
+                    .into(),
+            ));
+        }
+    } else if !is_platform_admin_user {
+        if target_is_mgmt && !browser_paired_files_allowed {
+            return Err(ApiError::Forbidden(
+                "Quick Drop denied: target management device requires management authorization"
+                    .into(),
+            ));
+        }
+        if body_source_files_allowed == Some(false) {
+            return Err(ApiError::Forbidden(
+                "Quick Drop denied: source device is not allowed to send files to this target device"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `POST /api/account/quick-drop/relay` — enforces the Unified RBAC Capability Matrix
 /// across the full Quick Drop lifecycle (`offer`, `chunk`, `accept`, `reject`, `cancel`, `status`):
 /// 1. Super-Admin (`trusted_superadmin_home` PersonalWeb `:57006` ONLY): permitted across all live
@@ -5278,6 +5328,70 @@ pub async fn account_quick_drop_relay(
             },
         }
     } else if target_owner == caller.user_id {
+        let mut target_is_mgmt = false;
+        let mut agent_origin_files_allowed = false;
+        let mut browser_paired_files_allowed = false;
+        let mut body_source_files_allowed = None;
+        if caller.is_agent_token {
+            if let Some(origin_id) = caller.source_device_id {
+                agent_origin_files_allowed = grants::access(
+                    &state.core,
+                    target_tenant_id,
+                    caller.user_id,
+                    Some(origin_id),
+                    target_id,
+                )
+                .await
+                .allows(grants::Capability::Files);
+            }
+        } else if !is_platform_admin_user {
+            target_is_mgmt = match grants::management_devices(&state.core, target_tenant_id).await {
+                Ok(ids) => ids.is_some_and(|set| set.contains(&target_id)),
+                Err(ApiError::Forbidden(_)) => true,
+                Err(e) => return Err(e),
+            };
+            if target_is_mgmt {
+                browser_paired_files_allowed = grants::access(
+                    &state.core,
+                    target_tenant_id,
+                    caller.user_id,
+                    None,
+                    target_id,
+                )
+                .await
+                .allows(grants::Capability::Files);
+            }
+            if let Some(body_src) = body
+                .source_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| ObjectId::parse_str(raw).ok())
+            {
+                body_source_files_allowed = Some(
+                    grants::access(
+                        &state.core,
+                        target_tenant_id,
+                        caller.user_id,
+                        Some(body_src),
+                        target_id,
+                    )
+                    .await
+                    .allows(grants::Capability::Files),
+                );
+            }
+        }
+        decide_same_account_quick_drop_files_gate(
+            caller.is_agent_token,
+            caller.source_device_id,
+            is_platform_admin_user,
+            sender_can_superadmin_send,
+            target_is_guest,
+            target_is_mgmt,
+            agent_origin_files_allowed,
+            browser_paired_files_allowed,
+            body_source_files_allowed,
+        )?;
         resolve_offer_authority(
             caller.user_id,
             target_owner,
@@ -11129,5 +11243,125 @@ mod tests {
             .expect_err("non-utf8 header must fail closed");
         assert_eq!(status3, StatusCode::CONFLICT);
         assert_eq!(body3["code"], serde_json::json!("principal_mismatch"));
+    }
+
+    #[test]
+    fn same_account_quick_drop_enforces_three_tier_one_way_files_policy() {
+        let owner = ObjectId::new();
+        let mgmt = ObjectId::new();
+        let std1 = ObjectId::new();
+        let std2 = ObjectId::new();
+        let policy = grants::Policy::three_tier_for_management_devices(
+            &std::collections::BTreeSet::from([mgmt]),
+        );
+
+        let files_allowed = |src: ObjectId, dst: ObjectId| {
+            policy
+                .evaluate(owner, src, dst, 1, |_, _| {})
+                .allows(grants::Capability::Files)
+        };
+
+        // 1. Agent JWT: standard -> management MUST BE DENIED (403)!
+        assert!(!files_allowed(std1, mgmt));
+        assert!(matches!(
+            decide_same_account_quick_drop_files_gate(
+                true,
+                Some(std1),
+                false,
+                false,
+                false,
+                true,
+                files_allowed(std1, mgmt),
+                false,
+                None,
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 2. Agent JWT: management -> standard and standard -> standard ALLOWED!
+        assert!(files_allowed(mgmt, std1));
+        assert!(decide_same_account_quick_drop_files_gate(
+            true,
+            Some(mgmt),
+            false,
+            false,
+            false,
+            false,
+            files_allowed(mgmt, std1),
+            false,
+            None,
+        )
+        .is_ok());
+        assert!(files_allowed(std1, std2));
+        assert!(decide_same_account_quick_drop_files_gate(
+            true,
+            Some(std1),
+            false,
+            false,
+            false,
+            false,
+            files_allowed(std1, std2),
+            false,
+            None,
+        )
+        .is_ok());
+
+        // 3. Agent JWT missing origin identity -> DENIED (403)!
+        assert!(matches!(
+            decide_same_account_quick_drop_files_gate(
+                true, None, false, false, false, false, true, false, None
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 4. User JWT targeting management device without paired browser -> DENIED (403),
+        //    even if client spoofs `body.source_device_id = mgmt` (`body_source_files_allowed = Some(true)`).
+        assert!(matches!(
+            decide_same_account_quick_drop_files_gate(
+                false,
+                None,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                Some(true),
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 5. User JWT targeting management WITH paired browser -> ALLOWED, unless
+        //    `body.source_device_id` names a denied standard device (restrict-only).
+        assert!(decide_same_account_quick_drop_files_gate(
+            false, None, false, false, false, true, false, true, None
+        )
+        .is_ok());
+        assert!(matches!(
+            decide_same_account_quick_drop_files_gate(
+                false,
+                None,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true,
+                Some(false),
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 6. Non-superadmin targeting a guest device -> DENIED (403); superadmin -> ALLOWED.
+        assert!(matches!(
+            decide_same_account_quick_drop_files_gate(
+                true, Some(mgmt), false, false, true, false, true, false, None
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(decide_same_account_quick_drop_files_gate(
+            true, Some(mgmt), false, true, true, false, true, false, None
+        )
+        .is_ok());
     }
 }

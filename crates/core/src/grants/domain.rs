@@ -34,8 +34,9 @@ impl Link {
         target: ObjectId,
         actor: ObjectId,
         source: ObjectId,
+        allow_db_mgmt_source: bool,
     ) -> Result<bool, ApiError> {
-        if !self.devices.contains(&source) {
+        if !self.devices.contains(&source) && !allow_db_mgmt_source {
             return Ok(false);
         }
         sqlx::query_scalar::<_, bool>(
@@ -61,8 +62,9 @@ impl Link {
         target: ObjectId,
         actor: ObjectId,
         source: ObjectId,
+        allow_db_mgmt_source: bool,
     ) -> bool {
-        self.valid_checked(core, target, actor, source)
+        self.valid_checked(core, target, actor, source, allow_db_mgmt_source)
             .await
             .unwrap_or(false)
     }
@@ -166,22 +168,86 @@ pub fn management_devices_for_active_tenant(
     }
 }
 
-/// Destination protection is independent of a manager's online status. A
-/// stale tenant pin fails closed rather than turning its devices into peers.
+/// Destination protection is independent of a manager's online status.
+/// Unifies static `management_domain` pins AND DB-configured `management_grants`
+/// management devices across ALL accounts (ordinary and superadmin). A stale
+/// static tenant pin still fails closed rather than turning its devices into peers.
 pub async fn management_devices(
     core: &Core,
     tid: ObjectId,
 ) -> Result<Option<BTreeSet<ObjectId>>, ApiError> {
-    let Some((owner, devices)) = management_pins(core, tid)? else {
-        return Ok(None);
-    };
-    let valid = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND owner_id=$2 AND NOT is_archived AND deleted_at IS NULL)"
-    ).bind(tid).bind(owner).fetch_one(core.db.pool()).await.map_err(unavailable)?;
-    if !valid {
-        return Err(denied());
+    let mut devices = BTreeSet::new();
+    if let Some((owner, pins)) = management_pins(core, tid)? {
+        let valid = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND owner_id=$2 AND NOT is_archived AND deleted_at IS NULL)",
+        )
+        .bind(tid)
+        .bind(owner)
+        .fetch_one(core.db.pool())
+        .await
+        .map_err(unavailable)?;
+        if !valid {
+            return Err(denied());
+        }
+        devices.extend(pins);
     }
-    Ok(Some(devices))
+    if let Some((revision, policy)) = load(core, tid).await?
+        && revision > 0
+    {
+        let db_devices = policy.management_devices();
+        if !db_devices.is_empty() {
+            let active = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND NOT is_archived AND deleted_at IS NULL)",
+            )
+            .bind(tid)
+            .fetch_one(core.db.pool())
+            .await
+            .map_err(unavailable)?;
+            if active {
+                devices.extend(db_devices);
+            }
+        }
+    }
+    if devices.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(devices))
+    }
+}
+
+/// Batched single-query lookup of unified management device IDs (union of
+/// static `management_domain` pins and DB `management_grants` policies) for
+/// a map of already-loaded active tenants (`tenant_id -> owner_user_id`).
+pub async fn management_devices_for_tenants(
+    core: &Core,
+    active_tenants: &std::collections::HashMap<ObjectId, ObjectId>,
+) -> Result<std::collections::HashMap<ObjectId, BTreeSet<ObjectId>>, ApiError> {
+    let mut out: std::collections::HashMap<ObjectId, BTreeSet<ObjectId>> =
+        std::collections::HashMap::new();
+    if active_tenants.is_empty() {
+        return Ok(out);
+    }
+    for (&tid, &owner_id) in active_tenants {
+        let pins = management_devices_for_active_tenant(core, tid, owner_id);
+        if !pins.is_empty() {
+            out.entry(tid).or_default().extend(pins);
+        }
+    }
+    let tids: Vec<ObjectId> = active_tenants.keys().copied().collect();
+    let rows: Vec<(ObjectId, Json<Policy>)> = sqlx::query_as(
+        "SELECT tenant_id, policy FROM management_grants WHERE tenant_id = ANY($1) AND revision > 0",
+    )
+    .bind(&tids)
+    .fetch_all(core.db.pool())
+    .await
+    .map_err(unavailable)?;
+    for (tid, Json(policy)) in rows {
+        let db_ids = policy.management_devices();
+        if !db_ids.is_empty() {
+            out.entry(tid).or_default().extend(db_ids);
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn administrator_id(core: &Core) -> Result<Option<ObjectId>, ApiError> {

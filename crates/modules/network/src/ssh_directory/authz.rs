@@ -56,7 +56,7 @@ pub async fn resolve_principal_scope(
     tenant_id: ObjectId,
     user_id: ObjectId,
 ) -> Result<PrincipalDirectoryScope, ApiError> {
-    let is_superadmin = grants::platform::trusted_superadmin_home(core, user_id)
+    let is_superadmin = grants::platform::web_superadmin_home(core, user_id)
         .await
         .is_some();
     resolve_principal_scope_with_db(&core.db, &core.tenants, is_superadmin, tenant_id, user_id)
@@ -144,7 +144,7 @@ pub async fn authorize_session_access(
     session: &SshSessionRow,
     require_write: bool,
 ) -> Result<(), ApiError> {
-    let is_superadmin = grants::platform::trusted_superadmin_home(core, user_id)
+    let is_superadmin = grants::platform::web_superadmin_home(core, user_id)
         .await
         .is_some();
     authorize_session_access_with_db(

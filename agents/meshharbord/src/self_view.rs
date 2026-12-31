@@ -1071,6 +1071,15 @@ fn query_params(q: &DevicesQuery) -> Result<Vec<(&'static str, String)>, Upstrea
         }
         out.push(("tag", tag.to_string()));
     }
+    if let Some(owner) = q.owner.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+        if owner.chars().count() > MAX_QUERY_LEN {
+            return Err(Upstream::new(
+                "bad_request",
+                format!("`owner` is longer than {MAX_QUERY_LEN} characters"),
+            ));
+        }
+        out.push(("owner", owner.to_string()));
+    }
     Ok(out)
 }
 
@@ -1431,6 +1440,8 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         is_relay,
         gpu_server,
         is_outdated,
+        is_management_device,
+        device_tier,
         is_cross_tenant,
         tenant_id,
         tenant_name,
@@ -1485,6 +1496,8 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         is_relay,
         gpu_server,
         is_outdated,
+        is_management_device,
+        device_tier,
         is_cross_tenant,
         tenant_id,
         tenant_name,
@@ -1560,6 +1573,8 @@ mod tests {
             is_relay: true,
             gpu_server: true,
             is_outdated: true,
+            is_management_device: true,
+            device_tier: Some("management".into()),
             is_cross_tenant: true,
             tenant_id: Some("6b2124830c89c89734166700".into()),
             tenant_name: Some("Other Org".into()),
@@ -1626,6 +1641,8 @@ mod tests {
                 is_relay: true,
                 gpu_server: true,
                 is_outdated: true,
+                is_management_device: true,
+                device_tier: Some("management".into()),
                 is_cross_tenant: true,
                 tenant_id: Some("6b2124830c89c89734166700".into()),
                 tenant_name: Some("Other Org".into()),
@@ -2136,6 +2153,7 @@ mod tests {
             role: Some("vpn".into()),
             tag: Some("prod".into()),
             scope: None,
+            owner: None,
         };
         // The primary, asked for by its empty label.
         match view.devices("", &q).await {

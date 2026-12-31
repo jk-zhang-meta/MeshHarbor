@@ -29,6 +29,7 @@ pub(crate) struct Binding {
     browser: Option<BrowserProof>,
     operator: Option<Operator>,
     trusted_superadmin: bool,
+    same_account: bool,
     remote_scope: Option<RemoteScopeBinding>,
 }
 
@@ -101,7 +102,10 @@ impl Operator {
             return Ok(false);
         }
         if self.trusted_superadmin {
-            if grants::platform::trusted_superadmin_home(&state.core, binding.user)
+            if !binding.same_account && held.contains(Permissions::CLIPBOARD) {
+                return Ok(false);
+            }
+            if grants::platform::web_superadmin_home(&state.core, binding.user)
                 .await
                 .is_none()
             {
@@ -200,10 +204,14 @@ pub(crate) async fn authorize(
     permissions: Permissions,
     operator: Option<Operator>,
     trusted_superadmin: bool,
+    same_account: bool,
     remote_scope: Option<RemoteScopeBinding>,
 ) -> Result<Option<Binding>, Refusal> {
     if trusted_superadmin {
-        if grants::platform::trusted_superadmin_home(&state.core, user)
+        if !same_account && permissions.contains(Permissions::CLIPBOARD) {
+            return Err(Refusal::Denied);
+        }
+        if grants::platform::web_superadmin_home(&state.core, user)
             .await
             .is_none()
         {
@@ -216,6 +224,7 @@ pub(crate) async fn authorize(
             browser: grants::current_browser(),
             operator,
             trusted_superadmin: true,
+            same_account,
             remote_scope: None,
         }));
     }
@@ -248,6 +257,7 @@ pub(crate) async fn authorize(
             browser: Some(grants::current_browser().ok_or(Refusal::Denied)?),
             operator: None,
             trusted_superadmin: false,
+            same_account: rs_bind.same_account,
             remote_scope: Some(rs_bind),
         }));
     }
@@ -267,13 +277,19 @@ pub(crate) async fn authorize(
         }
         return Ok(None);
     }
+    let browser = if operator.is_some() {
+        Some(grants::current_browser().ok_or(Refusal::Denied)?)
+    } else {
+        grants::current_browser()
+    };
     Ok(Some(Binding {
         tenant,
         user,
         agent,
-        browser: Some(grants::current_browser().ok_or(Refusal::Denied)?),
+        browser,
         operator,
         trusted_superadmin: false,
+        same_account,
         remote_scope: None,
     }))
 }
@@ -367,6 +383,7 @@ pub(crate) fn watch(state: &RemoteState, session: ObjectId, binding: Option<Bind
                 browser: None,
                 operator: None,
                 trusted_superadmin: false,
+                same_account: true,
                 remote_scope: None,
             }
         }
@@ -379,18 +396,18 @@ impl Binding {
         self.operator.is_some()
     }
 
-    /// True when this binding is a cross-account target-scoped superadmin
-    /// device remote-control handoff and must strip `Permissions::CLIPBOARD`
-    /// per Rule 8.
+    /// True when this binding is a cross-account superadmin (Web or device)
+    /// remote-control session and must strip `Permissions::CLIPBOARD` per Rule 8.
     pub(crate) fn strips_clipboard(&self) -> bool {
-        self.remote_scope
-            .as_ref()
-            .is_some_and(|rs| !rs.same_account)
+        (self.trusted_superadmin && !self.same_account)
+            || self
+                .remote_scope
+                .as_ref()
+                .is_some_and(|rs| !rs.same_account)
     }
 
-    /// True for a delegated management-domain operator (NOT PersonalWeb
-    /// `trusted_superadmin_home`), whose permissions are clamped to
-    /// `operator_permissions()`.
+    /// True for a delegated management-domain operator (NOT Web superadmin),
+    /// whose permissions are clamped to `operator_permissions()`.
     pub(crate) fn is_delegated_operator(&self) -> bool {
         self.operator.is_some() && !self.trusted_superadmin
     }
@@ -403,7 +420,7 @@ impl Binding {
         policy: meshharbor_mod_fleet::hub::OrgPolicy,
     ) -> bool {
         if self.trusted_superadmin {
-            return grants::platform::trusted_superadmin_home(&state.core, self.user)
+            return grants::platform::web_superadmin_home(&state.core, self.user)
                 .await
                 .is_some();
         }
@@ -435,7 +452,10 @@ impl Binding {
     /// explicit permission changes.
     async fn check_permits(&self, state: &RemoteState, held: Permissions) -> Result<bool, Refusal> {
         if self.trusted_superadmin {
-            if grants::platform::trusted_superadmin_home(&state.core, self.user)
+            if !self.same_account && held.contains(Permissions::CLIPBOARD) {
+                return Ok(false);
+            }
+            if grants::platform::web_superadmin_home(&state.core, self.user)
                 .await
                 .is_none()
             {

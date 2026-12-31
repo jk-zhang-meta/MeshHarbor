@@ -43,7 +43,7 @@ pub async fn list(
         .as_deref()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("all"));
     let is_superadmin = want_all
-        && meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        && meshharbor_core::grants::platform::web_superadmin_home(&state.core, auth.user_id)
             .await
             .is_some();
 
@@ -171,7 +171,7 @@ pub async fn archive(
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     let tenant = state.tenants.find_by_id(tid).await?;
     let is_superadmin =
-        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        meshharbor_core::grants::platform::web_superadmin_home(&state.core, auth.user_id)
             .await
             .is_some();
     if tenant.owner_id != auth.user_id && !is_superadmin {
@@ -251,7 +251,7 @@ pub async fn unarchive(
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     let tenant = state.tenants.find_by_id(tid).await?;
     let is_superadmin =
-        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        meshharbor_core::grants::platform::web_superadmin_home(&state.core, auth.user_id)
             .await
             .is_some();
     if tenant.owner_id != auth.user_id && !is_superadmin {

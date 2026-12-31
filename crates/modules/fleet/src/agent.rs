@@ -1953,7 +1953,7 @@ pub(crate) fn resolve_agent_list_scope(
 ) -> Result<bool, ApiError> {
     match scope.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("all") => Ok(is_platform_admin),
-        Some("tenant") => Ok(false),
+        Some("tenant" | "own") => Ok(false),
         Some(other) => Err(ApiError::BadRequest(format!("Unknown scope: {other}"))),
     }
 }
@@ -2626,7 +2626,7 @@ pub async fn trigger_agents_update(
     )
     .await?;
 
-    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+    let is_superadmin = grants::platform::web_superadmin_home(&state.core, auth.user_id)
         .await
         .is_some();
     let scope_all = body
@@ -2636,7 +2636,7 @@ pub async fn trigger_agents_update(
         .is_some_and(|s| s.eq_ignore_ascii_case("all"));
     if scope_all && !is_superadmin {
         return Err(ApiError::Forbidden(
-            "scope=all requires trusted-workspace super-admin".into(),
+            "scope=all requires super-admin authority".into(),
         ));
     }
 
@@ -3208,7 +3208,7 @@ pub async fn set_agent_tags(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
-    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+    let is_superadmin = grants::platform::web_superadmin_home(&state.core, auth.user_id)
         .await
         .is_some();
     let agent = if is_superadmin {
@@ -3325,7 +3325,7 @@ pub async fn batch_upgrade_agents(
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     let parsed_ids = parse_batch_upgrade_agent_ids(&body.agent_ids)?;
 
-    let is_superadmin = grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+    let is_superadmin = grants::platform::web_superadmin_home(&state.core, auth.user_id)
         .await
         .is_some();
 

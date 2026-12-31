@@ -76,10 +76,13 @@ pub struct DevicesQuery {
     /// Case-insensitive tag filter (comma-separated multi-tag AND match).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
-    /// Optional visibility scope (`"all"` | `"own"` | `"tenant"`).
-    /// Non-superadmin callers are always forced to their own organization.
+    /// Optional visibility scope (`"own"` | `"all"` | `"others"` | `"guests"` | `"tenant"`).
+    /// Defaults to `"own"`. Non-superadmin callers are always forced to their own organization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Optional owner filter (`owner_username`, `email`, or `tenant_id` substring/exact match).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// Leaf mirror of the server's `FacetBucket`.
@@ -309,6 +312,16 @@ pub struct DeviceRowLite {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub is_outdated: bool,
+    /// True when this device is a configured Management Device (DB or static pin).
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_management_device: bool,
+    /// 3-tier permission level (`"management"` | `"standard"` | `"invited"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_tier: Option<String>,
     /// Cross-organization device visible only on a superadmin management device.
     #[serde(
         default,
@@ -644,6 +657,8 @@ mod tests {
             is_relay: false,
             gpu_server: false,
             is_outdated: false,
+            is_management_device: false,
+            device_tier: None,
             is_cross_tenant: false,
             tenant_id: None,
             tenant_name: None,
@@ -688,6 +703,7 @@ mod tests {
                 role: None,
                 tag: None,
                 scope: None,
+                owner: None,
             })
             .unwrap(),
             r#"{"t":"devices","d":{"page":2,"per_page":10,"q":"kilo","sort":"name","dir":"desc"}}"#
@@ -706,9 +722,10 @@ mod tests {
                 role: Some("vpn".into()),
                 tag: Some("prod".into()),
                 scope: Some("all".into()),
+                owner: Some("alice".into()),
             })
             .unwrap(),
-            r#"{"t":"devices","d":{"page":1,"per_page":25,"presence":"online","access":"owned","os":"linux","role":"vpn","tag":"prod","scope":"all"}}"#
+            r#"{"t":"devices","d":{"page":1,"per_page":25,"presence":"online","access":"owned","os":"linux","role":"vpn","tag":"prod","scope":"all","owner":"alice"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Request::Mesh { org: "acme".into() }).unwrap(),
@@ -730,6 +747,7 @@ mod tests {
                 role: None,
                 tag: None,
                 scope: None,
+                owner: None,
             }
         );
         assert_eq!(
@@ -939,6 +957,7 @@ mod tests {
             role: Some("gpu".into()),
             tag: Some("prod".into()),
             scope: None,
+            owner: None,
         };
         let got = client.devices("acme", &query).await.unwrap();
         assert_eq!(got.org, "acme");

@@ -4,7 +4,10 @@
 //! The absence of an enrolled policy is distinct from an unavailable decision.
 mod domain;
 pub(crate) use domain::management_pins;
-pub use domain::{authority_tenant, management_devices, management_devices_for_active_tenant};
+pub use domain::{
+    authority_tenant, management_devices, management_devices_for_active_tenant,
+    management_devices_for_tenants,
+};
 mod policy;
 #[cfg(test)]
 mod tests;
@@ -464,6 +467,9 @@ pub enum HttpOriginProof {
     },
     /// Trusted operator proxy workspace (revalidated live against config & DB).
     TrustedWorkspace { home_tenant_id: ObjectId },
+    /// Authenticated normal `:443` Web superadmin session (revalidated live
+    /// against `platform::web_superadmin_home`).
+    WebSuperadmin { home_tenant_id: ObjectId },
 }
 
 impl HttpOriginProof {
@@ -472,7 +478,7 @@ impl HttpOriginProof {
             Self::DaemonOrigin { agent_id } | Self::BrowserPairing { agent_id, .. } => {
                 Some(*agent_id)
             }
-            Self::None | Self::TrustedWorkspace { .. } => None,
+            Self::None | Self::TrustedWorkspace { .. } | Self::WebSuperadmin { .. } => None,
         }
     }
 }
@@ -498,6 +504,11 @@ pub async fn resolve_http_origin(
             home_tenant_id: home,
         });
     }
+    if let Some(home) = platform::web_superadmin_home(core, actor).await {
+        return Ok(HttpOriginProof::WebSuperadmin {
+            home_tenant_id: home,
+        });
+    }
 
     let link = domain::link(core, tid, actor, None).map_err(|_| denied())?;
     let home = link.as_ref().map_or(tid, |l| l.home);
@@ -511,9 +522,15 @@ pub async fn resolve_http_origin(
 
     if let Some(code) = pairing_code.map(str::trim).filter(|s| !s.is_empty()) {
         let source = pairing::consume_exec_origin(core, home, actor, code).await?;
+        let db_mgmt = revision > 0
+            && policy.management_devices().contains(&source)
+            && policy.can_pair(actor, source)
+            && policy
+                .decide(actor, source, None, revision, |_, _| {})
+                .allows(Capability::Manage);
         if let Some(ref l) = link
             && (!policy.can_pair(actor, source)
-                || !l.valid_checked(core, tid, actor, source).await?)
+                || !l.valid_checked(core, tid, actor, source, db_mgmt).await?)
         {
             return Err(denied());
         }
@@ -524,10 +541,16 @@ pub async fn resolve_http_origin(
         if !live_source_checked(core, home, actor, source).await? {
             return Err(denied());
         }
+        let db_mgmt = revision > 0
+            && policy.management_devices().contains(&source)
+            && policy.can_pair(actor, source)
+            && policy
+                .decide(actor, source, None, revision, |_, _| {})
+                .allows(Capability::Manage);
         if let Some(ref l) = link
             && (!platform::still_active_checked(core, actor).await?
                 || !policy.can_pair(actor, source)
-                || !l.valid_checked(core, tid, actor, source).await?)
+                || !l.valid_checked(core, tid, actor, source, db_mgmt).await?)
         {
             return Err(denied());
         }
@@ -546,6 +569,13 @@ pub async fn resolve_http_origin(
             platform_digest,
             platform_expires_at,
         });
+    }
+
+    if link.is_none()
+        && matches!(domain::managed(core, home), Ok(false))
+        && policy.has_unpaired_standard_tier()
+    {
+        return Ok(HttpOriginProof::None);
     }
 
     Err(denied())
@@ -613,6 +643,21 @@ pub async fn reconstruct_http_origin_for_dispatch(
                 (None, None)
             }
         }
+        HttpOriginProof::WebSuperadmin { home_tenant_id } => {
+            if platform::web_superadmin_home(core, actor).await == Some(home_tenant_id) {
+                let expiry = chrono::Utc::now().timestamp() + platform::TRUSTED_WORKSPACE_SECONDS;
+                let browser = BrowserProof(
+                    Arc::new(BTreeMap::new()),
+                    None,
+                    Some((actor, expiry)),
+                    false,
+                    None,
+                );
+                (Some(browser), None)
+            } else {
+                (None, None)
+            }
+        }
     }
 }
 
@@ -645,27 +690,26 @@ pub async fn origin_can_access_received_shares(
         return Ok(false);
     }
     if let Some((home_tid, home_devices)) = domain::home_for_actor(core, actor)? {
-        if home_tid != origin_tenant_id
-            || !home_devices.contains(&origin_agent_id)
-            || !active_owned_tenant(core, home_tid, actor).await
-        {
+        if home_tid != origin_tenant_id || !active_owned_tenant(core, home_tid, actor).await {
             return Ok(false);
         }
         let Some((revision, policy)) = load(core, home_tid).await? else {
             return Ok(false);
         };
-        return Ok(revision > 0 && policy.can_pair(actor, origin_agent_id));
+        let is_mgmt = home_devices.contains(&origin_agent_id)
+            || policy.management_devices().contains(&origin_agent_id);
+        return Ok(revision > 0 && is_mgmt && policy.can_pair(actor, origin_agent_id));
     }
     if domain::managed(core, origin_tenant_id)? {
-        if !domain::pinned(core, origin_tenant_id, actor, origin_agent_id)
-            || !active_owned_tenant(core, origin_tenant_id, actor).await
-        {
+        if !active_owned_tenant(core, origin_tenant_id, actor).await {
             return Ok(false);
         }
         let Some((revision, policy)) = load(core, origin_tenant_id).await? else {
             return Ok(false);
         };
-        return Ok(revision > 0 && policy.can_pair(actor, origin_agent_id));
+        let is_mgmt = domain::pinned(core, origin_tenant_id, actor, origin_agent_id)
+            || policy.management_devices().contains(&origin_agent_id);
+        return Ok(revision > 0 && is_mgmt && policy.can_pair(actor, origin_agent_id));
     }
     Ok(true)
 }
@@ -709,11 +753,27 @@ pub async fn authorize_shared_ssh_origin(
     if !live_source(core, origin_tenant_id, actor, origin_agent_id).await {
         return Err(denied());
     }
+    // Never allow shared-SSH targeting a foreign management device.
+    if management_devices(core, grant.tenant_id)
+        .await?
+        .is_some_and(|ids| ids.contains(&grant.device_id))
+    {
+        return Err(denied());
+    }
     if let Some((home_tid, home_devices)) = domain::home_for_actor(core, actor)? {
-        if home_tid != origin_tenant_id
-            || !home_devices.contains(&origin_agent_id)
-            || !active_owned_tenant(core, home_tid, actor).await
-        {
+        if home_tid != origin_tenant_id || !active_owned_tenant(core, home_tid, actor).await {
+            return Err(denied());
+        }
+        let Some((revision, policy)) = load(core, home_tid).await? else {
+            return Err(denied());
+        };
+        let db_mgmt = revision > 0
+            && policy.management_devices().contains(&origin_agent_id)
+            && policy.can_pair(actor, origin_agent_id)
+            && policy
+                .decide(actor, origin_agent_id, None, revision, |_, _| {})
+                .allows(Capability::Manage);
+        if !home_devices.contains(&origin_agent_id) && !db_mgmt {
             return Err(denied());
         }
         // When `grant.tenant_id` is in `management_domain`, also enforce the
@@ -721,14 +781,11 @@ pub async fn authorize_shared_ssh_origin(
         if let Some(link) = domain::link(core, grant.tenant_id, actor, Some(grant.owner_user_id))?
             && (link.home != origin_tenant_id
                 || !link
-                    .valid(core, grant.tenant_id, actor, origin_agent_id)
+                    .valid(core, grant.tenant_id, actor, origin_agent_id, db_mgmt)
                     .await)
         {
             return Err(denied());
         }
-        let Some((revision, policy)) = load(core, home_tid).await? else {
-            return Err(denied());
-        };
         if revision <= 0
             || !policy.can_pair(actor, origin_agent_id)
             || !policy
@@ -745,8 +802,10 @@ pub async fn authorize_shared_ssh_origin(
         let Some((revision, policy)) = loaded else {
             return Err(denied());
         };
+        let is_mgmt = domain::pinned(core, origin_tenant_id, actor, origin_agent_id)
+            || policy.management_devices().contains(&origin_agent_id);
         if revision <= 0
-            || !domain::pinned(core, origin_tenant_id, actor, origin_agent_id)
+            || !is_mgmt
             || !active_owned_tenant(core, origin_tenant_id, actor).await
             || !policy.can_pair(actor, origin_agent_id)
             || !policy
@@ -758,11 +817,12 @@ pub async fn authorize_shared_ssh_origin(
         return Ok(Some(revision));
     }
     if let Some((revision, policy)) = loaded {
-        if revision <= 0
-            || !policy
+        let allowed = revision > 0
+            && (policy
                 .decide(actor, origin_agent_id, None, revision, |_, _| {})
                 .allows(Capability::Ssh)
-        {
+                || policy.allows_standard_app(origin_agent_id, Capability::Ssh));
+        if !allowed {
             return Err(denied());
         }
         return Ok(Some(revision));
@@ -808,11 +868,8 @@ async fn check_checked(
 ) -> Result<Access, ApiError> {
     if origin.is_none()
         && shared_by.is_none()
-        && platform::is_trusted_workspace_for(core, actor)
+        && let Some(home) = platform::web_superadmin_home(core, actor).await
     {
-        let Ok(Some(home)) = domain::administrator(core, actor) else {
-            return Ok(Access::deny(-1));
-        };
         let tenant_active = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM tenants h, tenants t
              WHERE h.id=$1 AND h.owner_id=$2 AND NOT h.is_archived AND h.deleted_at IS NULL
@@ -908,16 +965,24 @@ async fn check_checked(
     let (revision, policy) = match load(core, home).await? {
         Some(value) => value,
         None if link.is_none() && matches!(domain::managed(core, tid), Ok(false)) => {
+            // Even before an account configures management devices, invited /
+            // guest / externally contained devices can NEVER act upward
+            // against standard devices.
+            if let Some(source) = origin
+                && shared_by.is_none()
+                && crate::containment::is_agent_contained(core, source, now_ms_truncated()).await?
+            {
+                return Ok(Access::deny(0));
+            }
             return Ok(Access::LEGACY);
         }
         None => return Ok(Access::deny(-1)),
     };
     let source = match origin {
-        Some(id) => id,
-        None => match pairing::resolve_checked(core, home, actor, revision).await? {
-            Some((id, _)) => id,
-            None => return Ok(Access::deny(revision)),
-        },
+        Some(id) => Some(id),
+        None => pairing::resolve_checked(core, home, actor, revision)
+            .await?
+            .map(|(id, _)| id),
     };
     let mut target_is_guest = false;
     if let Some(id) = target {
@@ -934,35 +999,85 @@ async fn check_checked(
             None => return Ok(Access::deny(revision)),
         }
     }
+    let Some(source) = source else {
+        // Unpaired browser session on an ordinary account with a 3-tier
+        // management-device policy: allow standard-tier application access ONLY
+        // against non-management, non-guest targets of the active tenant, while
+        // strictly denying all management devices and `Capability::Manage`.
+        if link.is_none()
+            && matches!(domain::managed(core, home), Ok(false))
+            && policy.has_unpaired_standard_tier()
+            && !target_is_guest
+            && let Some(target_id) = target
+        {
+            let target_is_mgmt = match management_devices(core, tid).await {
+                Ok(ids) => ids.is_some_and(|ids| ids.contains(&target_id)),
+                Err(ApiError::Forbidden(_)) => true,
+                Err(e) => return Err(e),
+            };
+            if target_is_mgmt {
+                return Ok(Access::deny(revision));
+            }
+            let active_member = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(
+                    SELECT 1 FROM tenant_members m
+                    JOIN tenants t ON t.id = m.tenant_id
+                    JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL
+                    WHERE m.tenant_id = $1 AND m.user_id = $2 AND NOT m.is_pending
+                      AND t.deleted_at IS NULL AND NOT t.is_archived
+                )",
+            )
+            .bind(tid)
+            .bind(actor)
+            .fetch_one(core.db.pool())
+            .await
+            .map_err(unavailable)?;
+            if active_member {
+                return Ok(policy.evaluate_unpaired_standard(target_id, revision));
+            }
+        }
+        return Ok(Access::deny(revision));
+    };
     if !live_source_checked(core, home, actor, source).await? {
         return Ok(Access::deny(revision));
     }
     let pinned = domain::pinned(core, home, actor, source);
+    let db_mgmt = revision > 0
+        && policy.management_devices().contains(&source)
+        && policy.can_pair(actor, source)
+        && policy
+            .decide(actor, source, None, revision, |_, _| {})
+            .allows(Capability::Manage);
+    let effective_mgmt = pinned || db_mgmt;
     let is_configured_admin =
         matches!(domain::administrator_id(core), Ok(Some(admin)) if admin == actor);
-    // Guest devices are strictly super-admin-only from a pinned management device
+    // Guest devices are strictly super-admin-only from a verified management device
     // (authenticated CLI origin or active confirmed management browser).
     if target_is_guest
         && core.settings.auth.management_domain.is_some()
         && (!is_configured_admin
-            || !pinned
+            || !effective_mgmt
             || shared_by.is_some()
             || (origin.is_none() && !platform::still_active_checked(core, actor).await?))
     {
         return Ok(Access::deny(revision));
     }
-    // In a managed home a source cannot acquire device administration by
-    // changing its local policy or by being listed under an equivalent tag.
-    if matches!(domain::managed(core, home), Ok(true)) && !pinned {
-        if target.is_none() || link.is_some() {
-            return Ok(Access::deny(revision));
-        }
+    // 3-tier one-way enforcement across ALL accounts (managed AND ordinary):
+    // a non-management source can NEVER target a management device.
+    if !effective_mgmt {
         let target_is_mgmt = match management_devices(core, tid).await {
             Ok(ids) => ids.is_some_and(|ids| target.is_some_and(|id| ids.contains(&id))),
             Err(ApiError::Forbidden(_)) => true,
             Err(e) => return Err(e),
         };
         if target_is_mgmt {
+            return Ok(Access::deny(revision));
+        }
+    }
+    // In a managed home a non-management source cannot acquire device
+    // administration or cross-home links.
+    if matches!(domain::managed(core, home), Ok(true)) && !effective_mgmt {
+        if target.is_none() || link.is_some() {
             return Ok(Access::deny(revision));
         }
         return Ok(policy
@@ -977,7 +1092,7 @@ async fn check_checked(
             return Ok(Access::deny(revision));
         }
         if !policy.can_pair(actor, source)
-            || !link.valid_checked(core, tid, actor, source).await?
+            || !link.valid_checked(core, tid, actor, source, db_mgmt).await?
         {
             return Ok(Access::deny(revision));
         }
@@ -1063,9 +1178,9 @@ pub async fn authorize_exposure(
     if !decision.allows(required) {
         return Err(denied());
     }
-    let trusted_workspace = platform::is_trusted_workspace_for(core, actor);
-    let trusted_superadmin =
-        trusted_workspace && platform::trusted_superadmin_home(core, actor).await.is_some();
+    let web_superadmin = platform::web_superadmin_home(core, actor).await.is_some();
+    let trusted_workspace = platform::is_trusted_workspace_for(core, actor) || web_superadmin;
+    let trusted_superadmin = web_superadmin;
     Ok(ExposureAuthority {
         tenant,
         actor,
@@ -1110,9 +1225,6 @@ impl ExposureAuthority {
         just_contained: &[ObjectId],
     ) -> Result<Option<ObjectId>, ApiError> {
         if self.trusted_workspace {
-            if !platform::active_for(self.actor) || !current_browser().is_some_and(|p| p.3) {
-                return Err(denied());
-            }
             let ok: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM tenants t JOIN users u ON u.id=t.owner_id
                  WHERE t.id=$1 AND t.owner_id=$2 AND t.deleted_at IS NULL AND NOT t.is_archived

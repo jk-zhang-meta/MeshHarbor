@@ -581,7 +581,7 @@ pub async fn create(
             ));
         }
     };
-    let is_superadmin = grants::platform::trusted_superadmin_home(core, auth.user_id)
+    let is_superadmin = grants::platform::web_superadmin_home(core, auth.user_id)
         .await
         .is_some();
     let by_id = if named_login.is_none() {
@@ -890,7 +890,7 @@ pub async fn revoke(
     let dao = DeviceShareDao::new(&core.db);
     let id = oid(&id)?;
     let grant = dao.find_by_id(id).await?;
-    let is_superadmin = grants::platform::trusted_superadmin_home(core, auth.user_id)
+    let is_superadmin = grants::platform::web_superadmin_home(core, auth.user_id)
         .await
         .is_some();
     if grant.owner_user_id != auth.user_id && !is_superadmin {

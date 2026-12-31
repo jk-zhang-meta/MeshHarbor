@@ -10,6 +10,7 @@ pub const TRUSTED_PROXY_HEADER: &str = "x-meshharbor-platform-proxy-secret";
 pub const SECONDS: u32 = 15 * 60;
 pub(super) const TRUSTED_WORKSPACE_SECONDS: i64 = 86_400;
 pub(super) const TRUSTED_WORKSPACE_CLAIM: &str = "trusted-workspace";
+pub(super) const WEB_SUPERADMIN_CLAIM: &str = "web-superadmin";
 
 pub fn cookie(token: &str, ttl: u32) -> String {
     format!("{COOKIE}={token}; Path=/; Max-Age={ttl}; HttpOnly; Secure; SameSite=Strict")
@@ -74,6 +75,83 @@ pub async fn trusted_superadmin_home(core: &Core, actor: ObjectId) -> Option<Obj
     Some(home)
 }
 
+/// Pure config-level check for whether `actor` is an allowlisted platform
+/// super-administrator (`MESHHARBOR__STATS__PLATFORM_ADMINS`, and when
+/// `management_domain` is configured, matches `domain::administrator`).
+/// Never grants authority to agent tokens on its own — Web/HTTP endpoints
+/// pair this with strong JWT/session admission (`AuthUser` / `ws_upgrade_user`)
+/// and live DB tenant checks via [`web_superadmin_home`].
+pub fn is_configured_platform_superadmin(core: &Core, actor: ObjectId) -> bool {
+    if !core.platform_admins.contains(&actor) {
+        return false;
+    }
+    if core.settings.auth.management_domain.is_some() {
+        matches!(domain::administrator(core, actor), Ok(Some(_)))
+    } else {
+        true
+    }
+}
+
+/// Authenticated Web Super-Admin authorization gate for BOTH PersonalWeb
+/// `:57006` (`trusted_superadmin_home`) AND normal `:443` authenticated
+/// platform super-admin browser sessions (`AuthUser` / `ws_upgrade_user`).
+///
+/// NEVER called on agent-token paths (`origin.is_some()`); agent tokens
+/// remain strictly gated on [`superadmin_management_device_checked`].
+///
+/// Verifies:
+/// 1. `actor` is an allowlisted platform superadmin (`is_configured_platform_superadmin`),
+/// 2. live account admission holds (`user_admitted_checked`), AND
+/// 3. `actor` owns a live active (non-deleted, non-archived) home tenant in PG.
+pub async fn web_superadmin_home(core: &Core, actor: ObjectId) -> Option<ObjectId> {
+    if current_browser().is_some_and(|p| p.3) {
+        // A session that entered via the PersonalWeb trusted-workspace header
+        // (`p.3 == true`) must fail closed immediately if the proxy secret or
+        // administrator binding is revoked.
+        if !is_trusted_workspace_for(core, actor) {
+            return None;
+        }
+        let home = domain::administrator(core, actor).ok().flatten()?;
+        return revalidate_trusted_superadmin(core, actor)
+            .await
+            .then_some(home);
+    }
+    if !is_configured_platform_superadmin(core, actor) {
+        return None;
+    }
+    if !matches!(user_admitted_checked(core, actor).await, Ok(true)) {
+        return None;
+    }
+    if core.settings.auth.management_domain.is_some() {
+        let home = domain::administrator(core, actor).ok().flatten()?;
+        let valid = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(\
+                SELECT 1 FROM tenants t \
+                JOIN users u ON u.id = t.owner_id AND u.deleted_at IS NULL \
+                WHERE t.id = $1 AND t.owner_id = $2 \
+                  AND t.deleted_at IS NULL AND NOT t.is_archived\
+            )",
+        )
+        .bind(home)
+        .bind(actor)
+        .fetch_one(core.db.pool())
+        .await
+        .unwrap_or(false);
+        return valid.then_some(home);
+    }
+    sqlx::query_scalar::<_, ObjectId>(
+        "SELECT t.id FROM tenants t \
+         JOIN users u ON u.id = t.owner_id AND u.deleted_at IS NULL \
+         WHERE t.owner_id = $1 AND t.deleted_at IS NULL AND NOT t.is_archived \
+         ORDER BY t.created_at ASC LIMIT 1",
+    )
+    .bind(actor)
+    .fetch_optional(core.db.pool())
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Revalidate a previously verified trusted-workspace Super-Admin identity on a
 /// background delivery task (such as agent-report GPU WebSocket fan-out) where
 /// the original HTTP/WS task-local `BrowserProof` is not in scope.
@@ -124,6 +202,7 @@ pub(crate) struct SuperadminDeviceInputs {
     pub configured_admin_home: Option<ObjectId>,
     pub origin_tenant_id: ObjectId,
     pub pinned_in_domain: bool,
+    pub in_db_management_devices: bool,
     pub policy_revision: Option<i64>,
     pub can_pair: bool,
     pub allows_manage: bool,
@@ -149,7 +228,7 @@ pub(crate) fn decide_superadmin_management_device(
     let revision = i.policy_revision.filter(|&r| r > 0)?;
     if i.managed_domain {
         let home = i.configured_admin_home?;
-        if i.origin_tenant_id != home || !i.pinned_in_domain {
+        if i.origin_tenant_id != home || (!i.pinned_in_domain && !i.in_db_management_devices) {
             return None;
         }
         Some(SuperadminDeviceProof {
@@ -161,7 +240,7 @@ pub(crate) fn decide_superadmin_management_device(
         // AND explicitly backed by a `management_grants` row (`revision > 0`),
         // `can_pair`, `Capability::Manage`, live source, active owned tenant,
         // no active/pending invites, and active user admission.
-        if !i.actor_is_platform_admin {
+        if !i.actor_is_platform_admin || !i.in_db_management_devices {
             return None;
         }
         Some(SuperadminDeviceProof {
@@ -253,6 +332,7 @@ pub async fn superadmin_management_device_checked(
         return Ok(None);
     };
     if revision <= 0
+        || !policy.management_devices().contains(&origin_agent_id)
         || !policy.can_pair(actor, origin_agent_id)
         || !policy
             .decide(actor, origin_agent_id, None, revision, |_, _| {})
@@ -296,7 +376,9 @@ async fn manager_checked(
             None => return Ok(None),
         },
     };
-    if !domain::pinned(core, home, actor, device)
+    let is_mgmt = domain::pinned(core, home, actor, device)
+        || policy.management_devices().contains(&device);
+    if !is_mgmt
         || !policy.can_pair(actor, device)
         || !policy
             .decide(actor, device, None, revision, |_, _| {})
@@ -436,8 +518,8 @@ pub async fn activate(
     actor: ObjectId,
     proof: Option<BrowserProof>,
 ) -> Result<BrowserProof, ApiError> {
-    let mut proof = proof.ok_or_else(denied)?;
-    if proof.3
+    if let Some(mut proof) = proof.clone()
+        && proof.3
         && core
             .settings
             .auth
@@ -452,12 +534,35 @@ pub async fn activate(
         ));
         return Ok(proof);
     }
-    let expiry = with_browser(Some(proof.clone()), status(core, actor))
-        .await?
-        .expires_at
-        .ok_or_else(denied)?;
-    proof.2 = Some((actor, expiry));
-    Ok(proof)
+    if let Some(mut proof) = proof {
+        if let Ok(st) = with_browser(Some(proof.clone()), status(core, actor)).await
+            && let Some(expiry) = st.expires_at
+        {
+            proof.2 = Some((actor, expiry));
+            return Ok(proof);
+        }
+        if web_superadmin_home(core, actor).await.is_some() {
+            proof.2 = Some((
+                actor,
+                chrono::Utc::now().timestamp() + TRUSTED_WORKSPACE_SECONDS,
+            ));
+            return Ok(proof);
+        }
+        return Err(denied());
+    }
+    if web_superadmin_home(core, actor).await.is_some() {
+        return Ok(BrowserProof(
+            Arc::new(BTreeMap::new()),
+            None,
+            Some((
+                actor,
+                chrono::Utc::now().timestamp() + TRUSTED_WORKSPACE_SECONDS,
+            )),
+            false,
+            None,
+        ));
+    }
+    Err(denied())
 }
 
 pub fn active_for(actor: ObjectId) -> bool {
@@ -473,14 +578,21 @@ pub fn selected() -> bool {
 }
 
 pub async fn still_active_checked(core: &Core, actor: ObjectId) -> Result<bool, ApiError> {
-    if is_trusted_workspace_for(core, actor) {
-        return Ok(true);
+    if current_browser().is_some_and(|p| p.3) {
+        return Ok(is_trusted_workspace_for(core, actor));
     }
     if !active_for(actor) {
         return Ok(false);
     }
     match status(core, actor).await {
-        Ok(s) => Ok(s.active),
+        Ok(s) if s.active => Ok(true),
+        Ok(_) => {
+            if current_browser().is_some_and(|p| p.1.is_none()) {
+                Ok(web_superadmin_home(core, actor).await.is_some())
+            } else {
+                Ok(false)
+            }
+        }
         Err(ApiError::Forbidden(_)) => Ok(false),
         Err(e) => Err(e),
     }
@@ -492,10 +604,22 @@ pub async fn still_active(core: &Core, actor: ObjectId) -> bool {
 
 /// Live watchdog check for long-lived WebSocket connections: validates both
 /// in-memory proof eligibility (live secret + super-admin binding for trusted
-/// workspace, or unexpired confirmation for standard platform mode) AND live
-/// database state (home tenant active / pairing not revoked).
+/// workspace, unexpired confirmation for standard platform mode, or live
+/// authenticated Web superadmin status on normal `:443`) AND live database
+/// state (home tenant active / pairing not revoked).
 pub async fn watchdog_active(core: &Core, actor: ObjectId) -> bool {
-    active_for(actor) && status(core, actor).await.is_ok_and(|s| s.active)
+    if !active_for(actor) {
+        return false;
+    }
+    if current_browser().is_some_and(|p| p.3) {
+        return is_trusted_workspace_for(core, actor)
+            && revalidate_trusted_superadmin(core, actor).await;
+    }
+    if status(core, actor).await.is_ok_and(|s| s.active) {
+        return true;
+    }
+    current_browser().is_some_and(|p| p.1.is_none())
+        && web_superadmin_home(core, actor).await.is_some()
 }
 
 /// Only pass the agent ID obtained from the authenticated enrollment. HTTP
@@ -524,7 +648,7 @@ pub async fn operator(core: &Core, actor: ObjectId, origin: Option<ObjectId>) ->
         return crate::guards::is_platform_admin(core, actor);
     }
     let Some(source) = origin else {
-        if is_trusted_workspace_for(core, actor) {
+        if web_superadmin_home(core, actor).await.is_some() {
             return true;
         }
         return still_active(core, actor).await;
@@ -554,6 +678,18 @@ pub(super) async fn restore_checked(
     actor: ObjectId,
     value: String,
 ) -> Result<Option<BrowserProof>, ApiError> {
+    if value == WEB_SUPERADMIN_CLAIM {
+        if web_superadmin_home(core, actor).await != Some(home) {
+            return Ok(None);
+        }
+        return Ok(Some(BrowserProof(
+            Arc::new(BTreeMap::new()),
+            None,
+            Some((actor, chrono::Utc::now().timestamp() + 60)),
+            false,
+            None,
+        )));
+    }
     if value == TRUSTED_WORKSPACE_CLAIM {
         if core
             .settings
@@ -607,16 +743,13 @@ pub(super) async fn restore_checked(
 }
 
 /// Transaction lock for policy edits initiated from a trusted operator
-/// workspace (no browser pairing cookie required; verifies live home tenant
+/// workspace or authenticated Web superadmin session (verifies live home tenant
 /// ownership under row locks).
 pub async fn lock_trusted_editor(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     home: ObjectId,
     actor: ObjectId,
 ) -> Result<(), ApiError> {
-    if !active_for(actor) || !current_browser().is_some_and(|p| p.3) {
-        return Err(denied());
-    }
     let ok: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM tenants t
@@ -631,7 +764,7 @@ pub async fn lock_trusted_editor(
     .fetch_one(&mut **tx)
     .await
     .map_err(unavailable)?;
-    if !ok || !active_for(actor) {
+    if !ok {
         return Err(denied());
     }
     Ok(())
@@ -738,6 +871,7 @@ mod tests {
             configured_admin_home: Some(home),
             origin_tenant_id: home,
             pinned_in_domain: true,
+            in_db_management_devices: true,
             policy_revision: Some(4),
             can_pair: true,
             allows_manage: true,
@@ -754,13 +888,28 @@ mod tests {
                 policy_revision: 4,
             })
         );
+        // Managed DB-configured management device (not statically pinned, but
+        // explicitly in DB `management_grants` with Manage + can_pair + revision > 0)
+        // also qualifies!
+        assert_eq!(
+            decide_superadmin_management_device(SuperadminDeviceInputs {
+                pinned_in_domain: false,
+                in_db_management_devices: true,
+                ..base_managed
+            }),
+            Some(SuperadminDeviceProof {
+                home_tenant_id: home,
+                policy_revision: 4,
+            })
+        );
 
         // Managed negative cases: every invariant must fail closed!
         let negatives: &[(&str, SuperadminDeviceInputs)] = &[
             (
-                "non-management device of superadmin (unpinned)",
+                "non-management device of superadmin (neither pinned nor in DB management devices)",
                 SuperadminDeviceInputs {
                     pinned_in_domain: false,
+                    in_db_management_devices: false,
                     ..base_managed
                 },
             ),

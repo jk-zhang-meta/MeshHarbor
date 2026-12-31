@@ -921,6 +921,10 @@
       "methods": "DELETE,GET,HEAD,PUT"
     },
     {
+      "path": "/api/tenant/{tenant_id}/management-devices",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/member",
       "methods": "GET,HEAD,POST"
     },

@@ -10483,6 +10483,7 @@ pub async fn cmd_devices(
     role: Option<String>,
     tag: Option<String>,
     scope: Option<String>,
+    owner: Option<String>,
 ) -> Result<localapi::DevicesPage, String> {
     const SURFACE: &str = "devices";
     if is_sign_out_in_progress() {
@@ -10504,6 +10505,7 @@ pub async fn cmd_devices(
         role,
         tag,
         scope,
+        owner,
     };
     match client.devices(org.as_deref().unwrap_or(""), &query).await {
         Ok(p) => {

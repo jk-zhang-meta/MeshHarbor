@@ -415,6 +415,14 @@ async fn fetch_all_devices(
     client: &mut localapi::Client,
     org: &str,
 ) -> Result<Vec<DeviceRowLite>, localapi::DirectoryError> {
+    fetch_all_devices_with_scope(client, org, None).await
+}
+
+async fn fetch_all_devices_with_scope(
+    client: &mut localapi::Client,
+    org: &str,
+    scope: Option<&str>,
+) -> Result<Vec<DeviceRowLite>, localapi::DirectoryError> {
     const PER_PAGE: u64 = 100;
     const MAX_PAGES: u64 = 50;
     let mut all = Vec::new();
@@ -423,6 +431,7 @@ async fn fetch_all_devices(
         let query = localapi::DevicesQuery {
             page,
             per_page: PER_PAGE,
+            scope: scope.map(str::to_string),
             ..Default::default()
         };
         let got = client.devices(org, &query).await?;
@@ -440,13 +449,12 @@ async fn fetch_all_devices(
 // (`docs/device-naming.md`; the rule itself is `names::resolve_selector`)
 // ────────────────────────────────────────────────────────────────────────────
 
-/// The device list of the PRIMARY enrollment — the org these commands already
-/// act in: the daemon's `ping` reads only the primary's mesh, and `exec` /
-/// `ssh` ride the primary's control WS, so the server resolves their target
-/// within that org. `None` when it cannot be had, for any reason — the
-/// commands then behave exactly as before.
+/// The device list of the PRIMARY enrollment — passes `scope=all` so verified
+/// superadmin management devices resolve cross-account and guest targets
+/// directly on `mh exec` / `mh ssh` / `mh cp` without extra flags, while
+/// non-superadmin callers are forced to their own organization server-side.
 async fn primary_devices(client: &mut localapi::Client) -> Option<Vec<DeviceRowLite>> {
-    match fetch_all_devices(client, "").await {
+    match fetch_all_devices_with_scope(client, "", Some("all")).await {
         Ok(rows) => Some(rows),
         Err(e) => {
             tracing::debug!(error = %e, "device list unavailable — the selector goes as typed");
@@ -461,7 +469,7 @@ fn resolve_agent_selector_from_rows(target: &str, rows: Option<&[DeviceRowLite]>
     };
     let own_rows: Vec<DeviceRowLite> = rows
         .iter()
-        .filter(|r| !r.is_shared && !r.is_cross_tenant)
+        .filter(|r| !r.is_shared && !r.is_cross_tenant && !r.is_guest)
         .cloned()
         .collect();
     match names::resolve_selector(target, Some(&own_rows), Need::AgentId) {
@@ -516,7 +524,7 @@ fn resolve_ssh_selector_from_rows(target: &str, rows: Option<&[DeviceRowLite]>) 
     };
     let own_rows: Vec<DeviceRowLite> = rows
         .iter()
-        .filter(|r| !r.is_shared && !r.is_cross_tenant)
+        .filter(|r| !r.is_shared && !r.is_cross_tenant && !r.is_guest)
         .cloned()
         .collect();
     match names::resolve_selector(target, Some(&own_rows), Need::AgentId) {
@@ -530,7 +538,7 @@ fn resolve_ssh_selector_from_rows(target: &str, rows: Option<&[DeviceRowLite]>) 
     }
     let cross_rows: Vec<DeviceRowLite> = rows
         .iter()
-        .filter(|r| !r.is_shared && r.is_cross_tenant)
+        .filter(|r| !r.is_shared && (r.is_cross_tenant || r.is_guest))
         .cloned()
         .collect();
     // Preserve cross-tenant selectors verbatim for authoritative server
@@ -679,8 +687,10 @@ pub struct DevicesArgs {
     pub q: Option<String>,
     /// Optional enrollment access filter (`owned` | `guest` | `invited` | `ephemeral`).
     pub access: Option<String>,
-    /// Optional visibility scope (`all` | `own`).
+    /// Optional visibility scope (`own` | `all` | `others` | `guests`).
     pub scope: Option<String>,
+    /// Optional owner filter (username, email, or tenant ID).
+    pub owner: Option<String>,
     pub sort: Option<String>,
     pub desc: bool,
     pub page: u64,
@@ -695,6 +705,7 @@ fn devices_query(args: &DevicesArgs) -> localapi::DevicesQuery {
         q: args.q.clone(),
         access: args.access.clone(),
         scope: args.scope.clone(),
+        owner: args.owner.clone(),
         sort: args.sort.clone(),
         dir: args.desc.then(|| "desc".to_string()),
         ..Default::default()
@@ -760,7 +771,8 @@ pub async fn devices(args: DevicesArgs) -> Result<()> {
     let peers = client.peers().await.unwrap_or_default();
     let peers = peers_of_org(peers, &page.org);
     let searched = args.q.as_deref().is_some_and(|q| !q.trim().is_empty())
-        || args.access.as_deref().is_some_and(|a| !a.trim().is_empty());
+        || args.access.as_deref().is_some_and(|a| !a.trim().is_empty())
+        || args.owner.as_deref().is_some_and(|o| !o.trim().is_empty());
     print_devices(&page, &peers, searched);
     Ok(())
 }
@@ -1466,7 +1478,7 @@ pub async fn strip_mesh_suffix(host: &str) -> String {
 /// local daemon's LocalAPI — the exact same inventory `ssh_target()` resolves.
 pub async fn list_primary_ssh_devices() -> Result<Vec<DeviceRowLite>> {
     let mut client = localapi::connect().await.map_err(daemon_err)?;
-    fetch_all_devices(&mut client, "")
+    fetch_all_devices_with_scope(&mut client, "", Some("all"))
         .await
         .map_err(explain_directory_error)
 }
@@ -1553,6 +1565,28 @@ pub async fn active_profile_identity() -> Result<Option<ActiveProfileIdentity>> 
             .filter(|s| !s.is_empty()),
         server_url: profile.server_url,
     }))
+}
+
+/// Fetch all devices resolvable by direct CLI commands (`mh drop`, `mh wol`,
+/// `mh forward`): requests `scope=all` so superadmin management devices can
+/// address foreign-account and unlogged-in guest devices directly without
+/// extra flags, while non-superadmin callers remain strictly scoped to own.
+pub async fn list_resolvable_devices() -> Result<Vec<DeviceRowLite>> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    let org = resolve_default_org(&mut client, None).await;
+    let mut rows = fetch_all_devices_with_scope(&mut client, &org, Some("all"))
+        .await
+        .map_err(explain_directory_error)?;
+    let peers = client.peers().await.unwrap_or_default();
+    let peers = peers_of_org(peers, &org);
+    for r in &mut rows {
+        if r.overlay_ip.as_deref().is_none_or(str::is_empty)
+            && let Some(p) = names::peer_for_device(r, &peers)
+        {
+            r.overlay_ip = p.overlay_ip.clone();
+        }
+    }
+    Ok(rows)
 }
 
 /// Fetch all devices visible in the primary enrollment for `mh ssh-config sync`,

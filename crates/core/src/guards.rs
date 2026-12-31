@@ -14,11 +14,13 @@ use meshharbor_services::dao::{agent::AgentDao, base::DaoError};
 
 use crate::{Core, error::ApiError, extractors::auth::AuthUser};
 
-/// Managed deployments require a separately confirmed, explicitly selected
-/// platform request. A personal session has no implicit operator role.
+/// Returns `true` when `user_id` is an allowlisted platform superadmin
+/// (`MESHHARBOR__STATS__PLATFORM_ADMINS`, and when `management_domain` is
+/// configured, matches the configured super-admin). Authenticated Web sessions
+/// on normal `:443` and `:57006` both share this identity check; agent tokens
+/// never call this guard and remain gated on `superadmin_management_device_checked`.
 pub fn is_platform_admin(core: &Core, user_id: ObjectId) -> bool {
-    core.platform_admins.contains(&user_id)
-        && (core.settings.auth.management_domain.is_none() || crate::grants::platform::active_for(user_id))
+    crate::grants::platform::is_configured_platform_superadmin(core, user_id)
 }
 
 /// Pure check that a tenant row exists and is active (neither soft-deleted nor
@@ -274,7 +276,7 @@ pub async fn load_live_agent_for_caller_opts(
     allow_paired_guest_admin: bool,
 ) -> Result<(Agent, bool), ApiError> {
     let is_trusted_superadmin =
-        crate::grants::platform::trusted_superadmin_home(core, user_id)
+        crate::grants::platform::web_superadmin_home(core, user_id)
             .await
             .is_some();
     let allow_paired_guest = allow_paired_guest_admin

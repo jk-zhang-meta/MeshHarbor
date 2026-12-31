@@ -64,16 +64,28 @@ impl CliTransport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "lowercase")]
 enum CliDeviceScope {
-    All,
     Own,
+    All,
+    Others,
+    Guests,
 }
 
 impl CliDeviceScope {
     fn as_word(self) -> &'static str {
         match self {
-            CliDeviceScope::All => "all",
             CliDeviceScope::Own => "own",
+            CliDeviceScope::All => "all",
+            CliDeviceScope::Others => "others",
+            CliDeviceScope::Guests => "guests",
         }
+    }
+}
+
+fn resolve_device_scope(scope: Option<CliDeviceScope>, all: bool) -> Option<String> {
+    if all {
+        Some("all".to_string())
+    } else {
+        scope.map(|s| s.as_word().to_string())
     }
 }
 
@@ -332,9 +344,15 @@ enum Command {
         /// Shorthand for `--access shared` (list received cross-account shared devices).
         #[arg(long, conflicts_with_all = ["access", "guest"])]
         shared: bool,
-        /// Visibility scope on superadmin management devices: `all` (default) | `own`.
+        /// Shorthand for `--scope all` (superadmin management devices: list all accounts and guests).
+        #[arg(long, conflicts_with = "scope")]
+        all: bool,
+        /// Visibility scope on superadmin management devices: `own` (default) | `all` | `others` | `guests`.
         #[arg(long, value_enum, value_name = "SCOPE")]
         scope: Option<CliDeviceScope>,
+        /// Filter by owner username, email, or organization ID (superadmin scope).
+        #[arg(long, value_name = "OWNER")]
+        owner: Option<String>,
         /// Sort key: name | kind | os | status | version | overlay_ip |
         /// magic_dns | last_seen_at. Default: online first, then name.
         #[arg(long)]
@@ -1778,7 +1796,9 @@ where
             access,
             guest,
             shared,
+            all,
             scope,
+            owner,
             sort,
             desc,
             page,
@@ -1789,7 +1809,8 @@ where
                 org,
                 q,
                 access: resolve_device_access(access, guest, shared),
-                scope: scope.map(|s| s.as_word().to_string()),
+                scope: resolve_device_scope(scope, all),
+                owner,
                 sort,
                 desc,
                 page,
@@ -2441,7 +2462,9 @@ mod tests {
                 access,
                 guest,
                 shared,
+                all,
                 scope,
+                owner,
                 sort,
                 desc,
                 page,
@@ -2451,7 +2474,9 @@ mod tests {
                 assert_eq!(org.as_deref(), Some("acme"));
                 assert_eq!(q.as_deref(), Some("build box"));
                 assert_eq!(access, None);
+                assert!(!all);
                 assert_eq!(scope, None);
+                assert_eq!(owner, None);
                 assert!(!guest && !shared);
                 assert_eq!(sort.as_deref(), Some("last_seen_at"));
                 assert!(desc);
@@ -2464,9 +2489,43 @@ mod tests {
             .unwrap()
             .command
         {
-            Command::Devices { scope, .. } => assert_eq!(scope, Some(CliDeviceScope::Own)),
+            Command::Devices { scope, all, .. } => {
+                assert_eq!(scope, Some(CliDeviceScope::Own));
+                assert!(!all);
+            }
             other => panic!("expected Devices, got {other:?}"),
         }
+        match Cli::try_parse_from(["mh", "devices", "--all", "--owner", "alice"])
+            .unwrap()
+            .command
+        {
+            Command::Devices {
+                all, scope, owner, ..
+            } => {
+                assert!(all);
+                assert_eq!(scope, None);
+                assert_eq!(resolve_device_scope(scope, all).as_deref(), Some("all"));
+                assert_eq!(owner.as_deref(), Some("alice"));
+            }
+            other => panic!("expected Devices, got {other:?}"),
+        }
+        for (raw, expected) in [
+            ("others", CliDeviceScope::Others),
+            ("guests", CliDeviceScope::Guests),
+            ("all", CliDeviceScope::All),
+        ] {
+            match Cli::try_parse_from(["mh", "devices", "--scope", raw])
+                .unwrap()
+                .command
+            {
+                Command::Devices { scope, all, .. } => {
+                    assert_eq!(scope, Some(expected));
+                    assert_eq!(resolve_device_scope(scope, all).as_deref(), Some(raw));
+                }
+                other => panic!("expected Devices, got {other:?}"),
+            }
+        }
+        assert!(Cli::try_parse_from(["mh", "devices", "--all", "--scope", "others"]).is_err());
         match Cli::try_parse_from(["mh", "devices"]).unwrap().command {
             Command::Devices {
                 org,
@@ -2474,7 +2533,9 @@ mod tests {
                 access,
                 guest,
                 shared,
+                all,
                 scope,
+                owner,
                 sort,
                 desc,
                 page,
@@ -2486,9 +2547,10 @@ mod tests {
                         && q.is_none()
                         && access.is_none()
                         && scope.is_none()
+                        && owner.is_none()
                         && sort.is_none()
                 );
-                assert!(!guest && !shared && !desc && !fmt.json);
+                assert!(!all && !guest && !shared && !desc && !fmt.json);
                 assert_eq!((page, per_page), (1, 50));
             }
             other => panic!("expected Devices, got {other:?}"),
@@ -4060,5 +4122,50 @@ mod tests {
             Cli::try_parse_from(["mh", "snippet", "rm", "disk-check"]).unwrap().command,
             Command::Snippet(args) if matches!(args.action, SnippetAction::Rm { ref reference, .. } if reference == "disk-check")
         ));
+
+        // 7. `mh devices` default own + `--all` / `--scope own|all|others|guests` / `--owner`.
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "devices"]).unwrap().command,
+            Command::Devices {
+                all: false,
+                scope: None,
+                owner: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "devices", "--all"]).unwrap().command,
+            Command::Devices {
+                all: true,
+                scope: None,
+                owner: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "devices", "--scope", "others", "--owner", "alice"])
+                .unwrap()
+                .command,
+            Command::Devices {
+                all: false,
+                scope: Some(CliDeviceScope::Others),
+                owner: Some(ref o),
+                ..
+            } if o == "alice"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "devices", "--scope", "guests"])
+                .unwrap()
+                .command,
+            Command::Devices {
+                all: false,
+                scope: Some(CliDeviceScope::Guests),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["mh", "devices", "--all", "--scope", "own"]).is_err(),
+            "--all must conflict with --scope"
+        );
     }
 }

@@ -14684,4 +14684,103 @@ mod tests {
             "non-contained recipient must preserve BIDIR_PEER_VISIBILITY=false behavior"
         );
     }
+
+    #[test]
+    fn finish_peer_access_enforces_one_way_reply_only_for_db_management_devices() {
+        use base64::Engine as _;
+        use meshharbor_remote_control::models::OverlayAclMode;
+
+        let tid = ObjectId::new();
+        let owner = ObjectId::new();
+        let m1_agent = ObjectId::new();
+        let m2_agent = ObjectId::new();
+        let s1_agent = ObjectId::new();
+        let s2_agent = ObjectId::new();
+
+        let make_node = |agent_id: ObjectId, ip: &str, name: &str| {
+            let mut n = node(name, ip);
+            n.id = Some(ObjectId::new());
+            n.tenant_id = tid;
+            n.node_ref = NodeRef::Agent { agent_id };
+            n.supports_p2pctl = true;
+            n.approved_routes = vec!["10.99.0.0/24".into()];
+            n
+        };
+        let m1 = make_node(m1_agent, "100.64.0.10", "mgmt-1");
+        let m2 = make_node(m2_agent, "100.64.0.11", "mgmt-2");
+        let s1 = make_node(s1_agent, "100.64.0.20", "std-1");
+        let s2 = make_node(s2_agent, "100.64.0.21", "std-2");
+
+        let src_of = |n: &OverlayNode| OverlaySource {
+            node_id: n.id.unwrap(),
+            owner_user_id: Some(owner),
+            role_ids: vec![],
+        };
+        let acl_off = AclCtx {
+            mode: OverlayAclMode::Off,
+            policies: vec![],
+        };
+        let clean = ContainmentFact {
+            contained: false,
+            exposure_epoch: 0,
+        };
+        let containment = TenantContainment {
+            facts: HashMap::new(),
+            management_devices: BTreeSet::from([m1_agent, m2_agent]),
+        };
+        let pubkey = base64::engine::general_purpose::STANDARD.encode([0x55u8; 32]);
+        let adv = |ip: &str| meshharbor_remote_control::signaling::KwgFastlaneAdvert {
+            pubkey: pubkey.clone(),
+            port: 51822,
+            ip: ip.into(),
+        };
+
+        let shape = |recip: &OverlayNode, peer: &OverlayNode, kwg_ip: &str| {
+            let mut p = shape_peer_with_containment(
+                &acl_off,
+                recip,
+                &src_of(recip),
+                peer,
+                Some(&src_of(peer)),
+                true,
+                Zones::OFF,
+                clean,
+                clean,
+            )
+            .expect("peer visible");
+            finish_peer_access(&mut p, recip, peer, Some(adv(kwg_ip)), &containment);
+            p
+        };
+
+        // 1. Management (m1) receives Standard (s1): strict L3 reply-only protection!
+        let m1_sees_s1 = shape(&m1, &s1, "100.126.0.20");
+        assert!(
+            m1_sees_s1.reply_only_peer,
+            "management node must enforce reply_only_peer against standard peer"
+        );
+        assert!(m1_sees_s1.allow_routed_replies);
+        assert_eq!(m1_sees_s1.ingress_rules, Some(Vec::new()));
+        assert!(m1_sees_s1.ingress_rules_preview.is_none());
+        assert!(
+            m1_sees_s1.kwg_ip.is_none(),
+            "kernel fast-lane must be stripped across management/standard boundary"
+        );
+
+        // 2. Standard (s1) receives Management (m1): routes & p2pctl stripped, KWG withheld.
+        let s1_sees_m1 = shape(&s1, &m1, "100.126.0.10");
+        assert!(!s1_sees_m1.reply_only_peer);
+        assert!(s1_sees_m1.routes.is_empty());
+        assert!(!s1_sees_m1.supports_p2pctl);
+        assert!(s1_sees_m1.kwg_ip.is_none());
+
+        // 3. Management (m1) <-> Management (m2): symmetric peer allowed (not reply_only).
+        let m1_sees_m2 = shape(&m1, &m2, "100.126.0.11");
+        assert!(!m1_sees_m2.reply_only_peer);
+        assert_eq!(m1_sees_m2.kwg_ip.as_deref(), Some("100.126.0.11"));
+
+        // 4. Standard (s1) <-> Standard (s2): symmetric peer allowed (not reply_only).
+        let s1_sees_s2 = shape(&s1, &s2, "100.126.0.21");
+        assert!(!s1_sees_s2.reply_only_peer);
+        assert_eq!(s1_sees_s2.kwg_ip.as_deref(), Some("100.126.0.21"));
+    }
 }
