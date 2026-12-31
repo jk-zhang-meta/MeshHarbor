@@ -3076,66 +3076,103 @@ impl Hub {
         consent_mode: ConsentMode,
         override_reason: Option<String>,
         local_relay: Option<LocalRelayDescriptor>,
-        // #1882 — the device's `AccessPolicy.rc_overlay`, resolved by the
-        // authz gate. Rides `ServerMsg::Request`, and gates whether
-        // `forward_offer` hands the agent `local_relay` at all.
         rc_overlay: bool,
         input_mode: Option<meshharbor_remote_control::models::InputMode>,
-        // Multi-org — display name of the requesting org, for the host's
-        // consent prompt. See `ServerMsg::Request::tenant_name`.
         tenant_name: Option<String>,
         may_record: bool,
-        // FR-101 P2 — the org's session policy, read by the authz gate.
         session_policy: OrgPolicy,
-        // FR-101 P4b — the org's maximum session length, armed when the
-        // session goes live. `None` = no limit.
         max_duration: Option<std::time::Duration>,
-        // FR-101 P4b-2 — the idle limit, in seconds: the shorter of the org's
-        // and the device's own, resolved by the authz gate. The device keeps
-        // it; `None` = no idle limit.
         idle_secs: Option<u32>,
-        // FR-99 P3b — what the device's access policy asks of the session's
-        // end, resolved by the authz gate. `None` = nothing asked.
         lock_on_end: Option<LockOnEnd>,
-        // FR-52 P4 — `Some` for an EXTERNAL session: the login the device must
-        // bind it to, forwarded in `ServerMsg::Request`. Passed only by the
-        // extauth relay (`meshharbor_mod_remote::extauth`), after it found the
-        // principal's verified login and checked the device advertises
-        // `external-session`; `dispatch` always passes `None`.
         external: Option<meshharbor_remote_control::signaling::ExternalGrant>,
-        // FR-115 P3 — how many remote sessions the device's organization may
-        // run at once (`DispatchCtx::org_session_cap`). `None` = no cap.
         org_session_cap: Option<u32>,
-        // FR-115 P3b — a cluster-wide slot the async caller already claimed
-        // for this session: the session is created under the lease's id, and
-        // the hub renews the lease and gives it back when the session ends.
-        // The caller passes `org_session_cap: None` with it (the slot IS the
-        // count), and releases the slot itself when no session took its id
-        // (a refusal, or a coalesced duplicate that returned another id).
         slot: Option<Lease>,
         share_grant_id: Option<ObjectId>,
-        // MeshHarbor — the share account a shared session's file operations
-        // run as (`DispatchCtx::share_files_account`); ignored without a share.
         share_files_account: Option<String>,
         origin: SessionCreationOrigin,
         initial_resolution: Option<meshharbor_remote_control::signaling::InitialResolution>,
-        // FR-129 — the person's two-factor code, relayed to the device in the Request and
-        // checked there; the hub never reads it.
         two_factor_code: Option<meshharbor_remote_control::models::Confidential>,
-        // FR-141 — validated prior session id when the viewer is auto-continuing
-        // after an agent restart (`DispatchCtx::continues`).
         continues: Option<ObjectId>,
-        // 0.5.0 — server-validated admin silent monitor (`DispatchCtx::silent_monitor`).
         silent_monitor: bool,
-        // 0.5.0 — optional specific active regular session bound to this silent monitor.
         monitor_target_session_id: Option<ObjectId>,
     ) -> Result<ObjectId> {
-        // Codex P0-4 — hard server-side mobile ceilings.
-        // Mobile targets (iOS and Android) MUST never allow silent monitoring
-        // or unattended admin override: sessions are always explicitly attended
-        // and consented on-device. Checked both here (before silent_monitor
-        // clamps override_reason) and under the mutable agent entry lock below.
+        self.create_session_full_scoped_inner(
+            agent_id,
+            controller_user_id,
+            controller_name,
+            controller_tx,
+            permissions,
+            browser_caps,
+            preferred_transport,
+            chroma_pref,
+            chunk_framing,
+            audio_enabled,
+            consent_mode,
+            override_reason,
+            local_relay,
+            rc_overlay,
+            input_mode,
+            tenant_name,
+            may_record,
+            session_policy,
+            max_duration,
+            idle_secs,
+            lock_on_end,
+            external,
+            org_session_cap,
+            slot,
+            share_grant_id,
+            share_files_account,
+            origin,
+            initial_resolution,
+            two_factor_code,
+            continues,
+            silent_monitor,
+            monitor_target_session_id,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_session_full_scoped_inner(
+        &self,
+        agent_id: ObjectId,
+        controller_user_id: ObjectId,
+        controller_name: String,
+        controller_tx: ClientTx,
+        permissions: Permissions,
+        browser_caps: Vec<String>,
+        preferred_transport: Option<String>,
+        chroma_pref: Option<String>,
+        chunk_framing: Option<bool>,
+        audio_enabled: bool,
+        consent_mode: ConsentMode,
+        override_reason: Option<String>,
+        local_relay: Option<LocalRelayDescriptor>,
+        rc_overlay: bool,
+        input_mode: Option<meshharbor_remote_control::models::InputMode>,
+        tenant_name: Option<String>,
+        may_record: bool,
+        session_policy: OrgPolicy,
+        max_duration: Option<std::time::Duration>,
+        idle_secs: Option<u32>,
+        lock_on_end: Option<LockOnEnd>,
+        external: Option<meshharbor_remote_control::signaling::ExternalGrant>,
+        org_session_cap: Option<u32>,
+        slot: Option<Lease>,
+        share_grant_id: Option<ObjectId>,
+        share_files_account: Option<String>,
+        origin: SessionCreationOrigin,
+        initial_resolution: Option<meshharbor_remote_control::signaling::InitialResolution>,
+        two_factor_code: Option<meshharbor_remote_control::models::Confidential>,
+        continues: Option<ObjectId>,
+        silent_monitor: bool,
+        monitor_target_session_id: Option<ObjectId>,
+        superadmin_override: bool,
+    ) -> Result<ObjectId> {
         let early_agent_os = self.inner.agents.get(&agent_id).map(|a| a.os);
+        let superadmin_override =
+            superadmin_override && !matches!(early_agent_os, Some(OsKind::Ios | OsKind::Android));
         if matches!(early_agent_os, Some(OsKind::Ios | OsKind::Android)) {
             if silent_monitor {
                 return Err(Error::PermissionDenied(
@@ -3870,6 +3907,7 @@ impl Hub {
             initial_resolution,
             continues: continues.filter(|_| agent_rc_continue && !live_external),
             silent_monitor,
+            superadmin_override,
         };
         // Keep the Request while consent is pending so `register_agent` can
         // re-push it if the agent's control WS flaps before `rc:consent`
@@ -7311,6 +7349,8 @@ pub struct DispatchCtx {
     /// optional takeover of an active RC session). Never trusted directly from
     /// `ClientMsg::SessionRequest::silent_monitor`.
     pub silent_monitor: bool,
+    /// Server-attested superadmin remote desktop override (never client-settable).
+    pub superadmin_override: bool,
 }
 
 /// Snapshot of one active non-monitor RC session for the unified live
@@ -7511,7 +7551,7 @@ impl Hub {
                 let user_id = ctx.user_id.ok_or(Error::PermissionDenied("no user"))?;
                 let name = ctx.controller_name.clone().unwrap_or_default();
                 let tx = ctx.controller_tx.clone().ok_or(Error::SendFailed)?;
-                let session_id = self.create_session_full_scoped(
+                let session_id = self.create_session_full_scoped_inner(
                     agent_id,
                     user_id,
                     name,
@@ -7559,6 +7599,7 @@ impl Hub {
                     } else {
                         None
                     },
+                    ctx.superadmin_override,
                 )?;
                 *created = Some(session_id);
                 Ok(())
@@ -8728,6 +8769,7 @@ mod tests {
             share_files_account: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         hub.dispatch(
             &device,
@@ -8883,6 +8925,7 @@ mod tests {
             share_files_account: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         let offer = || ClientMsg::SdpOffer {
             session_id: sid,
@@ -9000,6 +9043,7 @@ mod tests {
             share_files_account: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         assert!(matches!(
             ctl_rx.recv().await,
@@ -9184,6 +9228,7 @@ mod tests {
                 share_files_account: None,
                 continues: None,
                 silent_monitor: false,
+                superadmin_override: false,
             }
         }
         fn ctx(&self) -> DispatchCtx {
@@ -9665,6 +9710,7 @@ mod tests {
             share_files_account: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         let owner_ctx = context(Role::Controller, Some(owner), None, Some(ctl_tx.clone()));
         hub.dispatch_local_pdp_session_request(&owner_ctx, file_child_session_request(agent), None)
@@ -9964,6 +10010,7 @@ mod tests {
             share_files_account: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         f.hub
             .dispatch(
@@ -10350,6 +10397,7 @@ mod tests {
             share_files_account: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         let stranger = ctx_for(Role::Controller, Some(ObjectId::new()), None);
         let owner_ctx = ctx_for(Role::Controller, Some(owner), None);
@@ -10527,6 +10575,7 @@ mod tests {
             share_files_account: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         let device = ctx_for(Role::Agent, None, Some(agent_id));
         let viewer = ctx_for(Role::Controller, Some(owner), None);
@@ -12691,6 +12740,7 @@ mod tests {
             env_bindings: None,
             issued_at_unix_ms: None,
             expires_at_unix_ms: None,
+            superadmin_override: false,
         }
     }
 
@@ -14130,6 +14180,7 @@ mod ice_zone_gate_tests {
             share_files_account: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         hub.dispatch(
             &ctx,

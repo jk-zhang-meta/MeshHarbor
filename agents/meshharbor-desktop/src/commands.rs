@@ -8019,6 +8019,7 @@ pub async fn cmd_open_remote(
     app: tauri::AppHandle,
     agent_id: String,
     org: Option<String>,
+    tenant_id: Option<String>,
 ) -> Result<WebSurface, String> {
     let active_device_id = ensure_personal_web_access_live()
         .await
@@ -8032,9 +8033,29 @@ pub async fn cmd_open_remote(
             Some("invalid agent id"),
         ));
     }
-    let (server, tenant_id) = enrollment_target(org)
+    let explicit_tid = match tenant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let tid = raw.to_ascii_lowercase();
+            if tid.len() != 24 || !tid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(gui_err(
+                    crate::error_map::CODE_NOT_ALLOWED,
+                    "open_remote",
+                    false,
+                    Some("invalid tenant id"),
+                ));
+            }
+            Some(tid)
+        }
+        None => None,
+    };
+    let (server, own_tenant_id) = enrollment_target(org)
         .await
         .map_err(|e| gui_text_err("open_remote", &e))?;
+    let tenant_id = explicit_tid.unwrap_or(own_tenant_id);
     open_authenticated_web(
         &app,
         &server,
@@ -10461,6 +10482,7 @@ pub async fn cmd_devices(
     os: Option<String>,
     role: Option<String>,
     tag: Option<String>,
+    scope: Option<String>,
 ) -> Result<localapi::DevicesPage, String> {
     const SURFACE: &str = "devices";
     if is_sign_out_in_progress() {
@@ -10481,6 +10503,7 @@ pub async fn cmd_devices(
         os,
         role,
         tag,
+        scope,
     };
     match client.devices(org.as_deref().unwrap_or(""), &query).await {
         Ok(p) => {

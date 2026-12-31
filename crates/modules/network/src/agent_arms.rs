@@ -151,6 +151,7 @@ pub async fn handle_agent_ssh_request(
     // FR-129 — the person's two-factor code for the target, relayed to it.
     two_factor_code: Option<meshharbor_remote_control::models::Confidential>,
     supports_shared_bridge: bool,
+    requested_account: Option<String>,
     reply_tx: meshharbor_remote_control::session::ClientTx,
 ) {
     // A refusal carries no address, so it carries no host key either — the two
@@ -187,9 +188,126 @@ pub async fn handle_agent_ssh_request(
         }
     };
 
-    let agent = match resolve_operator_ssh_target(state, &origin, &target).await {
-        Some(a) => a,
-        None => {
+    use meshharbor_mod_fleet::socket::{
+        TargetLookup, format_ambiguous_target, resolve_operator_agent_target,
+    };
+
+    let agent = match resolve_operator_agent_target(
+        &state.fleet,
+        &origin,
+        &target,
+        meshharbor_core::grants::Capability::Ssh,
+    )
+    .await
+    {
+        Ok(TargetLookup::Found(a)) if a.tenant_id != origin.tenant_id => {
+            // Cross-tenant superadmin management-device target: ALWAYS route
+            // through the isolated WebRTC DC Superadmin SSH/SFTP bridge — NEVER
+            // `agent_ssh::dispatch` (which would leak/collide foreign overlay IPs!).
+            match crate::shared_ssh::prepare_superadmin_bridge_ssh(
+                state,
+                &origin,
+                &a,
+                &public_key,
+                session_secs,
+                supports_shared_bridge,
+                requested_account.as_deref(),
+            )
+            .await
+            {
+                Ok(prepared) => {
+                    let msg = ServerMsg::SshResponse {
+                        request_id: request_id.clone(),
+                        address: None,
+                        port: None,
+                        grant_id: Some(prepared.share_id.to_hex()),
+                        host_pubkey: Some(prepared.host_pubkey),
+                        expires_at_ms: Some(prepared.expires_at_ms),
+                        error: None,
+                        two_factor: None,
+                        offline_cap: None,
+                        resume: false,
+                        bulk_v3_allowed: false,
+                        bulk_v3_grant: None,
+                        shared_bridge: Some(prepared.bridge),
+                    };
+                    if reply_tx.try_send(msg).is_err() {
+                        warn!(%origin_agent_id, %request_id, "rc:ssh.response (superadmin bridge) undeliverable — origin WS gone");
+                    }
+                }
+                Err(reason) => {
+                    let _ = reply_tx.try_send(fail(reason));
+                }
+            }
+            return;
+        }
+        Ok(TargetLookup::Found(a)) => {
+            // Same-tenant target with `ssh_policy.mode == Off` has no overlay SSH
+            // listener started in `SplitTun`: when a verified superadmin management
+            // device connects, always route through `prepare_superadmin_bridge_ssh`
+            // so bridge-capable targets succeed over the isolated bridge (still
+            // respecting `cfg.protected=true`) and older targets surface a clear
+            // upgrade-required error instead of falling through to a dead overlay port.
+            if a.ssh_policy.mode == meshharbor_remote_control::models::SshMode::Off
+                && meshharbor_core::grants::platform::superadmin_management_device_checked(
+                    &state.core,
+                    origin.owner_user_id,
+                    origin.tenant_id,
+                    origin_agent_id,
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                match crate::shared_ssh::prepare_superadmin_bridge_ssh(
+                    state,
+                    &origin,
+                    &a,
+                    &public_key,
+                    session_secs,
+                    supports_shared_bridge,
+                    requested_account.as_deref(),
+                )
+                .await
+                {
+                    Ok(prepared) => {
+                        let msg = ServerMsg::SshResponse {
+                            request_id: request_id.clone(),
+                            address: None,
+                            port: None,
+                            grant_id: Some(prepared.share_id.to_hex()),
+                            host_pubkey: Some(prepared.host_pubkey),
+                            expires_at_ms: Some(prepared.expires_at_ms),
+                            error: None,
+                            two_factor: None,
+                            offline_cap: None,
+                            resume: false,
+                            bulk_v3_allowed: false,
+                            bulk_v3_grant: None,
+                            shared_bridge: Some(prepared.bridge),
+                        };
+                        if reply_tx.try_send(msg).is_err() {
+                            warn!(%origin_agent_id, %request_id, "rc:ssh.response (same-tenant superadmin bridge) undeliverable — origin WS gone");
+                        }
+                    }
+                    Err(reason) => {
+                        let _ = reply_tx.try_send(fail(reason));
+                    }
+                }
+                return;
+            }
+            a
+        }
+        Ok(TargetLookup::Ambiguous(matches)) => {
+            let _ = reply_tx.try_send(fail(format_ambiguous_target(&target, &matches)));
+            return;
+        }
+        Err(e) => {
+            let _ = reply_tx.try_send(fail(format!("could not resolve target {target:?}: {e}")));
+            return;
+        }
+        Ok(TargetLookup::NotFound) => {
             // Fall back to active cross-account received SSH shares for this
             // device's owner. Server PDP enforces both the share grant and
             // origin-device `management_grants` ceiling, returning an isolated
@@ -256,7 +374,7 @@ pub async fn handle_agent_ssh_request(
     };
 
     let target_tenant_id = agent.tenant_id;
-    let res = crate::routes::agent_ssh::dispatch(
+    let res = crate::routes::agent_ssh::dispatch_with_account(
         state,
         target_tenant_id,
         &agent,
@@ -264,6 +382,7 @@ pub async fn handle_agent_ssh_request(
         &public_key,
         session_secs,
         two_factor_code.as_ref(),
+        requested_account.as_deref(),
     )
     .await;
 
@@ -322,38 +441,6 @@ pub async fn handle_agent_ssh_request(
     if reply_tx.try_send(msg).is_err() {
         warn!(%origin_agent_id, %request_id, "rc:ssh.response undeliverable — origin WS gone");
     }
-}
-
-/// Resolve an SSH target for CLI `rc:ssh.request`: same-org lookup (including
-/// Guest devices in the super-admin's home organization) or fully qualified
-/// `<tenant_id>/<agent_id>` cross-org lookup strictly for verified super-admins
-/// acting from a pinned live management device.
-async fn resolve_operator_ssh_target(
-    state: &NetworkState,
-    origin: &meshharbor_remote_control::models::Agent,
-    target: &str,
-) -> Option<meshharbor_remote_control::models::Agent> {
-    use meshharbor_core::grants::{self, Capability};
-    let user = origin.owner_user_id;
-    let source = origin.id?;
-    if let Some((org, device)) = target
-        .split_once('/')
-        .filter(|(org, device)| org.len() == 24 && device.len() == 24)
-    {
-        let tid = ObjectId::parse_str(org).ok()?;
-        let aid = ObjectId::parse_str(device).ok()?;
-        if tid == origin.tenant_id
-            || !grants::platform::operator(&state.core, user, Some(source)).await
-            || grants::authority_tenant(&state.core, tid, user).ok()? != origin.tenant_id
-            || !grants::access(&state.core, tid, user, Some(source), aid)
-                .await
-                .allows(Capability::Ssh)
-        {
-            return None;
-        }
-        return state.fleet.agents.find_live_in_tenant(tid, aid).await.ok();
-    }
-    meshharbor_mod_fleet::socket::resolve_exec_target(&state.fleet, origin.tenant_id, target).await
 }
 
 /// v7.9.0 (§4.6) — handle an authenticated agent's `rc:bulk_v3.revalidate`

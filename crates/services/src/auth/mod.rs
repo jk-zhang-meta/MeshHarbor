@@ -11,7 +11,8 @@ use thiserror::Error;
 
 mod shared_login;
 pub use shared_login::{
-    SHARED_SSH_BRIDGE_TTL_SECS, SharedSshBridgeClaims, SharedSshBridgeMint, sha256_hex,
+    SHARED_SSH_BRIDGE_TTL_SECS, SUPERADMIN_SSH_BRIDGE_TTL_SECS, SharedSshBridgeClaims,
+    SharedSshBridgeMint, SuperadminSshBridgeClaims, SuperadminSshBridgeMint, sha256_hex,
 };
 
 #[derive(Debug, Error)]
@@ -48,6 +49,10 @@ pub enum TokenType {
     Access,
     /// One named SSH share only. Never accepted by account extractors.
     SharedSsh,
+    /// Single-use, key-bound ticket for the isolated cross-tenant superadmin
+    /// management-device SSH/SFTP bridge (`GET /api/superadmin/devices/{id}/ssh/ws`).
+    /// Never accepted by account, agent, or share-grant extractors.
+    SuperadminSsh,
     Refresh,
     /// Single-use, short-lived token used to enroll a remote-control agent.
     Enrollment,

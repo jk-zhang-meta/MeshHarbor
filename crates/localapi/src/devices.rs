@@ -76,6 +76,10 @@ pub struct DevicesQuery {
     /// Case-insensitive tag filter (comma-separated multi-tag AND match).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// Optional visibility scope (`"all"` | `"own"` | `"tenant"`).
+    /// Non-superadmin callers are always forced to their own organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// Leaf mirror of the server's `FacetBucket`.
@@ -305,6 +309,21 @@ pub struct DeviceRowLite {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub is_outdated: bool,
+    /// Cross-organization device visible only on a superadmin management device.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_cross_tenant: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
 }
 
 /// One page of [`DeviceRowLite`]s plus the envelope — the answer to
@@ -345,6 +364,14 @@ pub struct DevicesPage {
     /// Pre-pagination fleet counts (omitted by older servers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facets: Option<DeviceListFacetsLite>,
+    /// Display-only hint: true when the calling device is a verified superadmin
+    /// management device.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub superadmin_device: bool,
 }
 
 /// The centre of the mesh graph — the control plane.
@@ -617,6 +644,11 @@ mod tests {
             is_relay: false,
             gpu_server: false,
             is_outdated: false,
+            is_cross_tenant: false,
+            tenant_id: None,
+            tenant_name: None,
+            owner_username: None,
+            owner_display_name: None,
         }
     }
 
@@ -633,6 +665,7 @@ mod tests {
             self_node_id: Some("aaaaaaaaaaaaaaaaaaaaaaaa".into()),
             org_name: None,
             facets: None,
+            superadmin_device: false,
         }
     }
 
@@ -654,6 +687,7 @@ mod tests {
                 os: None,
                 role: None,
                 tag: None,
+                scope: None,
             })
             .unwrap(),
             r#"{"t":"devices","d":{"page":2,"per_page":10,"q":"kilo","sort":"name","dir":"desc"}}"#
@@ -671,9 +705,10 @@ mod tests {
                 os: Some("linux".into()),
                 role: Some("vpn".into()),
                 tag: Some("prod".into()),
+                scope: Some("all".into()),
             })
             .unwrap(),
-            r#"{"t":"devices","d":{"page":1,"per_page":25,"presence":"online","access":"owned","os":"linux","role":"vpn","tag":"prod"}}"#
+            r#"{"t":"devices","d":{"page":1,"per_page":25,"presence":"online","access":"owned","os":"linux","role":"vpn","tag":"prod","scope":"all"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Request::Mesh { org: "acme".into() }).unwrap(),
@@ -694,6 +729,7 @@ mod tests {
                 os: None,
                 role: None,
                 tag: None,
+                scope: None,
             }
         );
         assert_eq!(
@@ -902,6 +938,7 @@ mod tests {
             os: Some("linux".into()),
             role: Some("gpu".into()),
             tag: Some("prod".into()),
+            scope: None,
         };
         let got = client.devices("acme", &query).await.unwrap();
         assert_eq!(got.org, "acme");

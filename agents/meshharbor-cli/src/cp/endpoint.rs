@@ -134,12 +134,55 @@ pub fn parse_endpoint(raw: &str) -> Result<Endpoint> {
         }));
     }
 
-    // Standard `[user@]device:path`: colon must appear before any `/` or `\`.
+    // Standard `[user@]device:path` or qualified `[user@]<qualifier>/<device>:path`
+    // (including email-qualified `alice@example.org/device:path` and `<tid>/<aid>:path`).
     if let Some(colon) = raw.find(':') {
         let before = &raw[..colon];
-        if !before.is_empty() && !before.contains('/') && !before.contains('\\') {
+        let valid_single_slash_qualified = before.contains('/')
+            && !before.starts_with('/')
+            && !before.starts_with('.')
+            && !before.starts_with('~')
+            && before.split_once('/').is_some_and(|(left, right)| {
+                !left.is_empty()
+                    && !right.is_empty()
+                    && !right.contains('/')
+                    && !right.contains('@')
+                    && left != "."
+                    && left != ".."
+                    && right != "."
+                    && right != ".."
+                    && !left
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            });
+        if !before.is_empty() && !before.contains('\\') && (!before.contains('/') || valid_single_slash_qualified) {
             let rpath = &raw[colon + 1..];
-            let (user, device) = if let Some((u, d)) = before.split_once('@') {
+            let (user, device) = if valid_single_slash_qualified {
+                let (qual, _) = before.split_once('/').expect("verified single slash");
+                if let Some((first_user, rest_qual)) = qual.split_once('@') {
+                    if first_user.is_empty() {
+                        bail!("{raw:?}: empty username before '@'");
+                    }
+                    if rest_qual.contains('@') {
+                        // `root@alice@example.org/device:path`
+                        (
+                            Some(first_user.to_string()),
+                            before[first_user.len() + 1..].to_string(),
+                        )
+                    } else if rest_qual.contains('.') {
+                        // `alice@example.org/device:path` (owner email qualifier)
+                        (None, before.to_string())
+                    } else {
+                        // `root@owner/device:path`
+                        (
+                            Some(first_user.to_string()),
+                            before[first_user.len() + 1..].to_string(),
+                        )
+                    }
+                } else {
+                    (None, before.to_string())
+                }
+            } else if let Some((u, d)) = before.split_once('@') {
                 if u.is_empty() {
                     bail!("{raw:?}: empty username before '@'");
                 }
@@ -332,6 +375,58 @@ mod tests {
         );
         assert!(parse_endpoint("@gpu-box:/tmp").is_err());
         assert!(parse_endpoint("[]:/tmp").is_err());
+    }
+
+    #[test]
+    fn parses_qualified_and_email_qualified_remote_endpoints() {
+        assert_eq!(
+            parse_endpoint("chentaocao/cs9242a:/tmp/a.bin").unwrap(),
+            Endpoint::Remote(RemoteEndpoint {
+                user: None,
+                device: "chentaocao/cs9242a".into(),
+                path: "/tmp/a.bin".into(),
+                raw_path: "/tmp/a.bin".into(),
+            })
+        );
+        assert_eq!(
+            parse_endpoint("alice@example.org/cs9242a:/tmp/a.bin").unwrap(),
+            Endpoint::Remote(RemoteEndpoint {
+                user: None,
+                device: "alice@example.org/cs9242a".into(),
+                path: "/tmp/a.bin".into(),
+                raw_path: "/tmp/a.bin".into(),
+            })
+        );
+        assert_eq!(
+            parse_endpoint("root@chentaocao/cs9242a:~/f.txt").unwrap(),
+            Endpoint::Remote(RemoteEndpoint {
+                user: Some("root".into()),
+                device: "chentaocao/cs9242a".into(),
+                path: "f.txt".into(),
+                raw_path: "~/f.txt".into(),
+            })
+        );
+        assert_eq!(
+            parse_endpoint("6b2124830000000000000001/6b2127850c89c89734166727:/etc/hosts").unwrap(),
+            Endpoint::Remote(RemoteEndpoint {
+                user: None,
+                device: "6b2124830000000000000001/6b2127850c89c89734166727".into(),
+                path: "/etc/hosts".into(),
+                raw_path: "/etc/hosts".into(),
+            })
+        );
+        assert!(matches!(
+            parse_endpoint("./owner/dev:file").unwrap(),
+            Endpoint::Local { .. }
+        ));
+        assert!(matches!(
+            parse_endpoint("a/b/c:file").unwrap(),
+            Endpoint::Local { .. }
+        ));
+        assert!(matches!(
+            parse_endpoint("alice/bob@devbox:/tmp/x").unwrap(),
+            Endpoint::Local { .. }
+        ));
     }
 
     #[test]

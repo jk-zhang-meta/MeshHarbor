@@ -49,7 +49,7 @@ use sha2::{Digest, Sha256};
 use crate::localclient;
 
 /// Default username presented to the target when no `<user>@` prefix is given.
-const SSH_USER: &str = "meshharbor";
+pub(crate) const SSH_USER: &str = "meshharbor";
 
 /// Parsed `mh ssh` target (`[user@]<device>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,33 +60,68 @@ pub struct SshTarget<'a> {
 
 /// Split `[user@]<device>` into optional requested SSH username and device selector.
 ///
-/// Uses `rsplit_once('@')` so usernames containing `@` (e.g. `alice@corp@devbox`)
-/// keep the full user part. Rejects empty user/device, leading `-`, `/`,
-/// whitespace, or control characters in `user` to prevent option/arg injection.
+/// Supports:
+/// - `devbox` -> `(None, "devbox")`
+/// - `root@devbox` -> `(Some("root"), "devbox")`
+/// - `alice@corp@devbox` -> `(Some("alice@corp"), "devbox")`
+/// - `owner/devbox` -> `(None, "owner/devbox")`
+/// - `root@owner/devbox` -> `(Some("root"), "owner/devbox")`
+/// - `alice@example.org/devbox` -> `(None, "alice@example.org/devbox")` (email qualifier)
+/// - `root@alice@example.org/devbox` -> `(Some("root"), "alice@example.org/devbox")`
+///
+/// Rejects empty user/device, leading `-`, `/`, whitespace, or control
+/// characters in `user` to prevent option/arg injection.
 pub fn parse_ssh_target(raw: &str) -> Result<SshTarget<'_>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("SSH target cannot be empty");
     }
-    let (requested_user, raw_device) = match trimmed.rsplit_once('@') {
-        Some((user, dev)) => {
-            if user.is_empty() {
-                bail!("empty username before `@` in SSH target {raw:?}");
+    let (requested_user, raw_device) = if let Some((qual, dev_after_slash)) = trimmed.split_once('/')
+        && !qual.is_empty()
+        && !dev_after_slash.is_empty()
+        && !dev_after_slash.contains('/')
+        && !dev_after_slash.contains('@')
+    {
+        // Qualified `<qualifier>/<device>` target: distinguish
+        // `alice@example.org/dev` (email qualifier, no OS user) from
+        // `root@owner/dev` or `root@alice@example.org/dev`.
+        if let Some((first_user, rest_qual)) = qual.split_once('@') {
+            if rest_qual.contains('@') {
+                // `root@alice@example.org/dev`: explicit OS user + email qualifier.
+                let dev_slice = &trimmed[first_user.len() + 1..];
+                (Some(first_user), dev_slice)
+            } else if rest_qual.contains('.') && !first_user.is_empty() {
+                // `alice@example.org/dev`: email-qualified owner without OS user prefix.
+                (None, trimmed)
+            } else {
+                // `root@owner/dev`: OS user prefix + owner/tenant qualifier.
+                let dev_slice = &trimmed[first_user.len() + 1..];
+                (Some(first_user), dev_slice)
             }
-            if dev.is_empty() {
-                bail!("missing device after `@` in SSH target {raw:?}");
-            }
-            if user.starts_with('-')
-                || user
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/')
-            {
-                bail!("invalid SSH username {user:?} in target {raw:?}");
-            }
-            (Some(user), dev)
+        } else {
+            (None, trimmed)
         }
-        None => (None, trimmed),
+    } else {
+        match trimmed.rsplit_once('@') {
+            Some((user, dev)) => (Some(user), dev),
+            None => (None, trimmed),
+        }
     };
+    if let Some(user) = requested_user {
+        if user.is_empty() {
+            bail!("empty username before `@` in SSH target {raw:?}");
+        }
+        if raw_device.is_empty() {
+            bail!("missing device after `@` in SSH target {raw:?}");
+        }
+        if user.starts_with('-')
+            || user
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/')
+        {
+            bail!("invalid SSH username {user:?} in target {raw:?}");
+        }
+    }
     let device = if let Some(inner) = raw_device.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
         && inner.parse::<std::net::Ipv6Addr>().is_ok()
     {
@@ -258,7 +293,13 @@ async fn run_open_impl(
             .public_key()
             .to_openssh()
             .context("encoding the session public key")?;
-        let grant = localclient::ssh_session(&node, &public_openssh, session_secs).await?;
+        let grant = localclient::ssh_session_for_user(
+            &node,
+            &public_openssh,
+            session_secs,
+            parsed.requested_user,
+        )
+        .await?;
         if let Some(err) = grant.error {
             bail!("{err}");
         }
@@ -390,7 +431,13 @@ impl ObtainedSsh {
             .public_key()
             .to_openssh()
             .context("encoding the session public key")?;
-        let grant = localclient::ssh_session(&node, &public_openssh, session_secs).await?;
+        let grant = localclient::ssh_session_for_user(
+            &node,
+            &public_openssh,
+            session_secs,
+            requested_user,
+        )
+        .await?;
         if let Some(err) = grant.error {
             bail!("{err}");
         }
@@ -740,9 +787,12 @@ fn prune_expired_mux_sockets(dir: &Path, now_secs: u64) {
     }
 }
 
-/// `device:path` → `Some(("device", "path"))`, by OpenSSH's own rule: a colon
-/// before any slash. A leading colon, or a Windows drive (`C:\x`, `C:/x`), is
-/// local. `[addr]:path` names a device by its overlay IPv6 address.
+/// `device:path` → `Some(("device", "path"))`, by OpenSSH's own rule plus
+/// MeshHarbor qualified cross-tenant device selectors (`owner/device:path` and
+/// `<24-hex-tid>/<24-hex-aid>:path`). A leading colon, absolute/relative local
+/// path (`./x:y`, `../x:y`, `/x:y`, `~/x:y`), backslash path, multi-slash path,
+/// or Windows drive (`C:\x`, `C:/x`) stays local. `[addr]:path` names a device
+/// by its overlay IPv6 address.
 pub(crate) fn remote_part(arg: &str) -> Option<(&str, &str)> {
     if let Some(rest) = arg.strip_prefix('[') {
         let (inside, after) = rest.split_once(']')?;
@@ -750,11 +800,30 @@ pub(crate) fn remote_part(arg: &str) -> Option<(&str, &str)> {
     }
     let colon = arg.find(':')?;
     let before = &arg[..colon];
-    if before.is_empty() || before.contains('/') || before.contains('\\') {
+    if before.is_empty() || before.contains('\\') {
         return None;
     }
     if cfg!(windows) && before.len() == 1 && before.as_bytes()[0].is_ascii_alphabetic() {
         return None;
+    }
+    if before.contains('/') {
+        if before.starts_with('/') || before.starts_with('.') || before.starts_with('~') {
+            return None;
+        }
+        let (left, right) = before.split_once('/')?;
+        if left.is_empty()
+            || right.is_empty()
+            || right.contains('/')
+            || left == "."
+            || left == ".."
+            || right == "."
+            || right == ".."
+            || left
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return None;
+        }
     }
     Some((before, &arg[colon + 1..]))
 }
@@ -1865,6 +1934,34 @@ mod tests {
                 device: "fd72:6f6f:6d6c::1",
             }
         );
+        assert_eq!(
+            parse_ssh_target("chentaocao/cs9242a").unwrap(),
+            SshTarget {
+                requested_user: None,
+                device: "chentaocao/cs9242a",
+            }
+        );
+        assert_eq!(
+            parse_ssh_target("root@chentaocao/cs9242a").unwrap(),
+            SshTarget {
+                requested_user: Some("root"),
+                device: "chentaocao/cs9242a",
+            }
+        );
+        assert_eq!(
+            parse_ssh_target("alice@example.org/cs9242a").unwrap(),
+            SshTarget {
+                requested_user: None,
+                device: "alice@example.org/cs9242a",
+            }
+        );
+        assert_eq!(
+            parse_ssh_target("root@alice@example.org/cs9242a").unwrap(),
+            SshTarget {
+                requested_user: Some("root"),
+                device: "alice@example.org/cs9242a",
+            }
+        );
         for bad in [
             "",
             "   ",
@@ -1918,7 +2015,22 @@ mod tests {
     fn remote_part_reads_operands_by_openssh_rules() {
         assert_eq!(remote_part("box:/tmp/x"), Some(("box", "/tmp/x")));
         assert_eq!(remote_part("box:"), Some(("box", "")));
-        assert_eq!(remote_part("./a:b"), None, "a colon after a slash is local");
+        assert_eq!(
+            remote_part("chentaocao/cs9242a:/tmp/x"),
+            Some(("chentaocao/cs9242a", "/tmp/x"))
+        );
+        assert_eq!(
+            remote_part("6b2124830c89c89734166720/6b2127850c89c89734166727:/tmp/x"),
+            Some((
+                "6b2124830c89c89734166720/6b2127850c89c89734166727",
+                "/tmp/x"
+            ))
+        );
+        assert_eq!(remote_part("./a:b"), None, "a relative path with colon is local");
+        assert_eq!(remote_part("../a:b"), None);
+        assert_eq!(remote_part("/abs/a:b"), None);
+        assert_eq!(remote_part("~/a:b"), None);
+        assert_eq!(remote_part("a/b/c:d"), None);
         assert_eq!(remote_part(":x"), None);
         assert_eq!(remote_part("plain.txt"), None);
         assert_eq!(remote_part("[2001:db8::5]:/x"), Some(("2001:db8::5", "/x")));

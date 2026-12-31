@@ -30,13 +30,17 @@ use meshharbor_core::{
 use meshharbor_db::models::DeviceShareOperation;
 use meshharbor_id::{ObjectId, now_ms_truncated};
 use meshharbor_remote_control::{
-    models::{Agent, ConsentMode, OsKind, RpcCap, SshAccountMode, SshMode, SshPolicy, ssh_limits},
+    models::{
+        Agent, AgentStatus, ConsentMode, OsKind, RpcCap, SshAccountMode, SshMode, SshPolicy,
+        ssh_limits,
+    },
     signaling::{
         ClientMsg, CloseReason, ServerMsg, SharedSessionLease, SharedSshBridgeInfo, SharedSshSetup,
+        SshBridgeKind,
     },
 };
 use meshharbor_services::{
-    auth::{SharedSshBridgeMint, sha256_hex},
+    auth::{SharedSshBridgeMint, SuperadminSshBridgeMint, sha256_hex},
     dao::device_share::DeviceShareDao,
 };
 use serde::{Deserialize, Serialize};
@@ -57,19 +61,31 @@ pub(crate) struct AgentOriginAuthority {
 }
 
 #[derive(Clone)]
+pub(crate) enum BridgeAuth {
+    ShareGrant {
+        grant: ObjectId,
+        revision: u32,
+        policy: SshPolicy,
+    },
+    SuperadminDevice {
+        grants_revision: i64,
+        allow_file_transfer: bool,
+        requested_account: Option<String>,
+    },
+}
+
+#[derive(Clone)]
 pub(crate) struct SharedSshSession {
     pub id: ObjectId,
     pub tenant_id: ObjectId,
     pub ssh_grant_id: String,
     pub device: ObjectId,
     pub recipient: ObjectId,
-    pub grant: ObjectId,
-    pub revision: u32,
+    pub auth: BridgeAuth,
     pub session_end_ms: i64,
     pub origin: AgentOriginAuthority,
     pub(crate) connection: Option<meshharbor_mod_fleet::hub::ControlConnection>,
     pub lease: SharedSessionLease,
-    pub policy: SshPolicy,
     pub outbound: mpsc::Sender<ServerMsg>,
     pub last_challenge: Arc<AtomicU64>,
     pub prepared: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
@@ -132,6 +148,16 @@ pub struct SharedSshDevice {
 
 #[derive(Deserialize)]
 pub struct ConnectQuery {
+    pub public_key: String,
+    #[serde(default)]
+    pub session_secs: u64,
+}
+
+#[derive(Deserialize)]
+pub struct SuperadminConnectQuery {
+    /// Target tenant ID (24-hex ObjectId) — keeps multi-pod LB routing pinned
+    /// directly to the target device's pod.
+    pub tid: String,
     pub public_key: String,
     #[serde(default)]
     pub session_secs: u64,
@@ -593,12 +619,249 @@ pub(crate) async fn prepare_agent_shared_ssh(
         host_pubkey: access.agent.ssh_host_pubkey.clone(),
         expires_at_ms: session_end_ms.max(0) as u64,
         bridge: SharedSshBridgeInfo {
+            kind: SshBridgeKind::Share,
             share_id: share_id.to_hex(),
             device_id: access.grant.device_id.to_hex(),
+            target_tenant_id: None,
             account,
             token,
         },
     }))
+}
+
+struct SuperadminBridgeAccess {
+    agent: Agent,
+    grants_revision: i64,
+    allow_file_transfer: bool,
+    account_mode: SshAccountMode,
+    account: Option<String>,
+}
+
+/// Live PDP for the isolated cross-tenant Superadmin SSH/SFTP bridge.
+/// Enforces canonical `superadmin_management_device_checked`, origin
+/// `can_originate`, `Capability::Ssh` (and `Capability::Files` for SFTP),
+/// active target tenant, non-quarantined live target, and pod affinity.
+#[allow(clippy::too_many_arguments)]
+async fn pdp_superadmin_bridge(
+    state: &NetworkState,
+    operator: ObjectId,
+    origin_tenant_id: ObjectId,
+    origin_agent_id: ObjectId,
+    target_tenant_id: ObjectId,
+    device_id: ObjectId,
+    expected_grants_revision: Option<i64>,
+    requested_account: Option<&str>,
+    require_local_hub_online: bool,
+) -> Result<SuperadminBridgeAccess, ApiError> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let now = now_ms_truncated();
+        let origin_agent = state
+            .fleet
+            .agents
+            .find_live_in_tenant(origin_tenant_id, origin_agent_id)
+            .await
+            .map_err(|_| deny("Originating device is not active"))?;
+        if origin_agent.owner_user_id != operator
+            || origin_agent.external_contained
+            || origin_agent.is_guest
+            || origin_agent.ephemeral
+            || !origin_agent.ssh_policy.can_originate
+            || !matches!(
+                meshharbor_core::containment::is_agent_contained(
+                    &state.core,
+                    origin_agent_id,
+                    now,
+                )
+                .await,
+                Ok(false)
+            )
+            || !matches!(
+                meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, origin_agent_id)
+                    .await,
+                Ok(None)
+            )
+        {
+            return Err(deny(
+                "This device is not permitted to originate superadmin SSH bridge sessions",
+            ));
+        }
+
+        let Some(proof) = grants::platform::superadmin_management_device_checked(
+            &state.core,
+            operator,
+            origin_tenant_id,
+            origin_agent_id,
+        )
+        .await?
+        else {
+            return Err(deny(
+                "Superadmin management device verification failed",
+            ));
+        };
+        if let Some(exp) = expected_grants_revision
+            && proof.policy_revision != exp
+        {
+            return Err(deny("Management policy revision has changed"));
+        }
+
+        let target_tenant = state
+            .tenants
+            .find_by_id(target_tenant_id)
+            .await
+            .map_err(|_| deny("Target organization is not active"))?;
+        if target_tenant.deleted_at.is_some() || target_tenant.is_archived {
+            return Err(deny("Target organization is not active"));
+        }
+
+        let agent = state
+            .fleet
+            .agents
+            .find_live_in_tenant(target_tenant_id, device_id)
+            .await
+            .map_err(|_| deny("Target device is not active"))?;
+        if agent.status == AgentStatus::Quarantined {
+            return Err(deny("Target device is quarantined"));
+        }
+
+        let decision = grants::access(
+            &state.core,
+            target_tenant_id,
+            operator,
+            Some(origin_agent_id),
+            device_id,
+        )
+        .await;
+        if !decision.allows(grants::Capability::Ssh) {
+            return Err(deny("Superadmin SSH capability denied for this target"));
+        }
+        let allow_file_transfer = decision.allows(grants::Capability::Files);
+
+        if require_local_hub_online
+            && (!state.fleet.rc_hub.is_agent_online(device_id)
+                || state.fleet.rc_hub.agent_org(device_id) != Some(target_tenant_id))
+        {
+            return Err(deny(
+                "Target device is not currently connected on this server",
+            ));
+        }
+        for cap in [
+            RpcCap::Ssh,
+            RpcCap::SharedSessionLease,
+            RpcCap::SharedSshStream,
+        ] {
+            if !agent.capabilities.has_rpc(cap) {
+                return Err(deny(
+                    "Target agent version does not support isolated superadmin SSH/SFTP bridge — upgrade target agent to 9.6.0+",
+                ));
+            }
+        }
+        if agent.ssh_host_pubkey.is_empty() {
+            return Err(deny("Target device has not published an SSH host key"));
+        }
+
+        let (account_mode, account) = match requested_account
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(acc) => {
+                if !meshharbor_db::models::device_share::valid_share_account(acc) {
+                    return Err(deny("Requested SSH account name is invalid"));
+                }
+                (SshAccountMode::Named, Some(acc.to_string()))
+            }
+            None => (SshAccountMode::Daemon, None),
+        };
+
+        Ok(SuperadminBridgeAccess {
+            agent,
+            grants_revision: proof.policy_revision,
+            allow_file_transfer,
+            account_mode,
+            account,
+        })
+    })
+    .await
+    .map_err(|_| deny("Superadmin SSH bridge policy lookup timed out"))?
+}
+
+/// Prepare an isolated cross-tenant WebRTC DC Superadmin SSH/SFTP bridge ticket
+/// for a verified superadmin management device (`mh ssh` / `mh cp`).
+pub(crate) async fn prepare_superadmin_bridge_ssh(
+    state: &NetworkState,
+    origin: &Agent,
+    target: &Agent,
+    public_key: &str,
+    session_secs: u64,
+    supports_shared_bridge: bool,
+    requested_account: Option<&str>,
+) -> Result<PreparedAgentSharedSsh, String> {
+    if !supports_shared_bridge {
+        return Err(
+            "cross-org superadmin SSH/SFTP bridge requires updating MeshHarbor on this device"
+                .into(),
+        );
+    }
+    let Some(origin_agent_id) = origin.id else {
+        return Err("origin device missing id".into());
+    };
+    let Some(target_agent_id) = target.id else {
+        return Err("target device missing id".into());
+    };
+    if public_key.len() > 1024 || !crate::routes::agent_ssh::is_supported_public_key(public_key) {
+        return Err("a valid Ed25519 ephemeral public key is required".into());
+    }
+
+    // Ticket issuance may run on the origin tenant's pod while the target is
+    // connected to the target tenant's pod; the client connects to
+    // `/api/superadmin/devices/{device_id}/ssh/ws?tid={target_tenant_id}`
+    // where `connect_superadmin` enforces `require_local_hub_online = true`.
+    let access = pdp_superadmin_bridge(
+        state,
+        origin.owner_user_id,
+        origin.tenant_id,
+        origin_agent_id,
+        target.tenant_id,
+        target_agent_id,
+        None,
+        requested_account,
+        false,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let clamped_secs = ssh_limits::clamp_session_secs(session_secs);
+    let now_ms = now_ms_truncated().timestamp_millis();
+    let session_end_ms = now_ms.saturating_add((clamped_secs as i64).saturating_mul(1_000));
+
+    let (token, _) = state
+        .core
+        .auth
+        .issue_superadmin_ssh_bridge_token(SuperadminSshBridgeMint {
+            operator_user_id: origin.owner_user_id,
+            device_id: target_agent_id,
+            target_tenant_id: target.tenant_id,
+            origin_agent_id,
+            origin_tenant_id: origin.tenant_id,
+            public_key: public_key.to_string(),
+            session_secs: clamped_secs,
+            grants_revision: access.grants_revision,
+            requested_account: access.account.clone(),
+        })
+        .map_err(|e| format!("failed to mint superadmin SSH bridge token: {e}"))?;
+
+    Ok(PreparedAgentSharedSsh {
+        share_id: target_agent_id,
+        host_pubkey: access.agent.ssh_host_pubkey.clone(),
+        expires_at_ms: session_end_ms.max(0) as u64,
+        bridge: SharedSshBridgeInfo {
+            kind: SshBridgeKind::Superadmin,
+            share_id: String::new(),
+            device_id: target_agent_id.to_hex(),
+            target_tenant_id: Some(target.tenant_id.to_hex()),
+            account: access.account.unwrap_or_default(),
+            token,
+        },
+    })
 }
 
 /// Web UI metadata lookup for a received SSH share (`GET /api/device-shares/{id}/ssh`).
@@ -740,6 +1003,129 @@ pub async fn connect(
     }))
 }
 
+/// Isolated cross-tenant Superadmin SSH/SFTP WebSocket bridge
+/// (`GET /api/superadmin/devices/{device_id}/ssh/ws?tid=...`).
+///
+/// Accepts ONLY a single-use, 60-second, key-bound `TokenType::SuperadminSsh`
+/// bridge ticket (`sasb_` jti) minted by [`prepare_superadmin_bridge_ssh`].
+pub async fn connect_superadmin(
+    State(state): State<NetworkState>,
+    Path(device_id): Path<String>,
+    Query(q): Query<SuperadminConnectQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let Some(bearer) = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return Err(ApiError::Unauthorized(
+            "Superadmin SSH bridge requires an explicit bridge bearer".into(),
+        ));
+    };
+    let device_id = ObjectId::parse_str(&device_id)
+        .map_err(|_| ApiError::BadRequest("Invalid device ID".into()))?;
+    let target_tenant_id = ObjectId::parse_str(&q.tid)
+        .map_err(|_| ApiError::BadRequest("Invalid target tenant ID".into()))?;
+    if q.public_key.len() > 1024
+        || !crate::routes::agent_ssh::is_supported_public_key(&q.public_key)
+    {
+        return Err(ApiError::BadRequest(
+            "A valid Ed25519 ephemeral public key is required".into(),
+        ));
+    }
+
+    let claims = state
+        .core
+        .auth
+        .verify_superadmin_ssh_bridge_token(bearer)
+        .map_err(|_| {
+            ApiError::Unauthorized("Invalid or expired superadmin SSH bridge token".into())
+        })?;
+    let operator = ObjectId::parse_str(&claims.sub)
+        .map_err(|_| ApiError::Unauthorized("Invalid operator in bridge token".into()))?;
+
+    if claims.device_id != device_id
+        || claims.target_tenant_id != target_tenant_id
+        || sha256_hex(&q.public_key) != claims.public_key_sha256
+    {
+        return Err(deny("Superadmin SSH bridge token binding mismatch"));
+    }
+
+    let _access = pdp_superadmin_bridge(
+        &state,
+        operator,
+        claims.origin_tenant_id,
+        claims.origin_agent_id,
+        target_tenant_id,
+        device_id,
+        Some(claims.grants_revision),
+        claims.requested_account.as_deref(),
+        true,
+    )
+    .await?;
+
+    let slot = state
+        .shared_ssh_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| deny("Bridge SSH session capacity reached"))?;
+
+    if !state.ssh_rate_limiter.check_bounded(
+        operator,
+        device_id,
+        ssh_limits::RATE_LIMIT_PER_MINUTE,
+    ) {
+        return Err(deny("Superadmin SSH bridge request rate exceeded"));
+    }
+
+    match state
+        .core
+        .used_tokens
+        .try_claim(&claims.jti, "superadmin_ssh_bridge")
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ApiError::Unauthorized(
+                "Superadmin SSH bridge token has already been used".into(),
+            ));
+        }
+        Err(_) => {
+            return Err(ApiError::ServiceUnavailable(
+                "Token replay ledger unavailable".into(),
+            ));
+        }
+    }
+
+    let origin = AgentOriginAuthority {
+        origin_agent_id: claims.origin_agent_id,
+        origin_tenant_id: claims.origin_tenant_id,
+        grants_revision: Some(claims.grants_revision),
+    };
+    let max_session_secs = claims.session_secs;
+    let grants_revision = claims.grants_revision;
+    let requested_account = claims.requested_account;
+    let sid = ObjectId::new();
+    Ok(ws.max_message_size(64 * 1024).on_upgrade(move |socket| {
+        run_superadmin(
+            state,
+            socket,
+            operator,
+            origin,
+            target_tenant_id,
+            device_id,
+            grants_revision,
+            requested_account,
+            max_session_secs,
+            q,
+            slot,
+            sid,
+        )
+    }))
+}
+
 impl SharedSshSession {
     fn connected(&self, state: &NetworkState) -> bool {
         self.connection
@@ -776,21 +1162,48 @@ async fn valid(state: &NetworkState, s: &SharedSshSession) -> bool {
     if now_ms >= s.session_end_ms || !s.connected(state) {
         return false;
     }
-    pdp_agent_origin(
-        state,
-        s.recipient,
-        s.grant,
-        s.origin.origin_tenant_id,
-        s.origin.origin_agent_id,
-        Some(s.origin.grants_revision),
-        Some(s.revision),
-    )
-    .await
-    .is_ok_and(|(a, _)| {
-        a.grant.revision == s.revision
-            && a.grant.device_id == s.device
-            && a.agent.ssh_policy == s.policy
-    })
+    match &s.auth {
+        BridgeAuth::ShareGrant {
+            grant,
+            revision,
+            policy,
+        } => pdp_agent_origin(
+            state,
+            s.recipient,
+            *grant,
+            s.origin.origin_tenant_id,
+            s.origin.origin_agent_id,
+            Some(s.origin.grants_revision),
+            Some(*revision),
+        )
+        .await
+        .is_ok_and(|(a, _)| {
+            a.grant.revision == *revision
+                && a.grant.device_id == s.device
+                && a.agent.ssh_policy == *policy
+        }),
+        BridgeAuth::SuperadminDevice {
+            grants_revision,
+            allow_file_transfer,
+            requested_account,
+        } => pdp_superadmin_bridge(
+            state,
+            s.recipient,
+            s.origin.origin_tenant_id,
+            s.origin.origin_agent_id,
+            s.tenant_id,
+            s.device,
+            Some(*grants_revision),
+            requested_account.as_deref(),
+            true,
+        )
+        .await
+        .is_ok_and(|a| {
+            a.grants_revision == *grants_revision
+                && a.agent.id == Some(s.device)
+                && (!*allow_file_transfer || a.allow_file_transfer)
+        }),
+    }
 }
 
 fn terminate(state: &NetworkState, sid: ObjectId, s: &SharedSshSession) {
@@ -852,17 +1265,21 @@ pub(crate) async fn handle_lease_challenge(
     let Some(s) = state.shared_ssh_sessions.get(&sid).map(|e| e.clone()) else {
         return;
     };
-    if !s.accepts(state, ctx) || s.grant != grant || s.lease.lease_epoch != epoch {
+    if !s.accepts(state, ctx) || s.lease.grant_id != grant || s.lease.lease_epoch != epoch {
         return;
     }
     let now = now_ms_truncated().timestamp_millis().max(0) as u64;
     let prev = s.last_challenge.load(Ordering::Relaxed);
-    if now.saturating_sub(prev) < 5_000
-        || !state.ssh_shared_lease_limiter.check_bounded(
-            s.device,
-            s.id,
-            ssh_limits::RATE_LIMIT_PER_MINUTE,
-        )
+    let (min_gap_ms, max_per_minute) = match s.auth {
+        // Superadmin bridges emit 2s lease challenges (30/min) against a 12s
+        // dead-man's switch; keep the limiter bounded yet safely above 30/min.
+        BridgeAuth::SuperadminDevice { .. } => (1_000, ssh_limits::RATE_LIMIT_PER_MINUTE.max(60)),
+        BridgeAuth::ShareGrant { .. } => (5_000, ssh_limits::RATE_LIMIT_PER_MINUTE),
+    };
+    if now.saturating_sub(prev) < min_gap_ms
+        || !state
+            .ssh_shared_lease_limiter
+            .check_bounded(s.device, s.id, max_per_minute)
     {
         return;
     }
@@ -934,16 +1351,102 @@ async fn run(
             sid,
             origin,
             user: recipient,
-            grant,
+            lease_grant_id: grant,
+            auth: BridgeAuth::ShareGrant {
+                grant,
+                revision: access.grant.revision,
+                policy: access.agent.ssh_policy.clone(),
+            },
             session_end_ms,
             session_secs,
-            account,
+            account_mode: SshAccountMode::Named,
+            account: Some(account),
+            consent_mode: if access.agent.ssh_policy.clone().split().1.consent_mode
+                == Some(ConsentMode::Auto)
+            {
+                ConsentMode::Auto
+            } else {
+                ConsentMode::Prompt
+            },
+            superadmin_override: false,
+            allow_file_transfer: false,
             public_key: q.public_key,
             tenant_id: access.agent.tenant_id,
             device: access.grant.device_id,
             owner: access.grant.owner_user_id,
-            revision: access.grant.revision,
-            policy: access.agent.ssh_policy,
+        },
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_superadmin(
+    state: NetworkState,
+    socket: WebSocket,
+    operator: ObjectId,
+    origin: AgentOriginAuthority,
+    target_tenant_id: ObjectId,
+    device_id: ObjectId,
+    grants_revision: i64,
+    requested_account: Option<String>,
+    max_session_secs: u64,
+    q: SuperadminConnectQuery,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    sid: ObjectId,
+) {
+    let Ok(access) = pdp_superadmin_bridge(
+        &state,
+        operator,
+        origin.origin_tenant_id,
+        origin.origin_agent_id,
+        target_tenant_id,
+        device_id,
+        Some(grants_revision),
+        requested_account.as_deref(),
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    let requested = if q.session_secs == 0 {
+        max_session_secs
+    } else {
+        q.session_secs.min(max_session_secs)
+    };
+    let session_secs = ssh_limits::clamp_session_secs(requested).min(max_session_secs);
+    if session_secs == 0 {
+        return;
+    }
+    let start_now_ms = now_ms_truncated().timestamp_millis();
+    let session_end_ms = start_now_ms.saturating_add((session_secs as i64).saturating_mul(1_000));
+    deliver(
+        state,
+        socket,
+        _slot,
+        Dispatch {
+            sid,
+            origin,
+            user: operator,
+            // Synthetic session-bound lease ID verified identically on SharedSshSetup
+            // and TunnelSdpOffer by target shared_lease.rs.
+            lease_grant_id: sid,
+            auth: BridgeAuth::SuperadminDevice {
+                grants_revision: access.grants_revision,
+                allow_file_transfer: access.allow_file_transfer,
+                requested_account,
+            },
+            session_end_ms,
+            session_secs,
+            account_mode: access.account_mode,
+            account: access.account,
+            consent_mode: ConsentMode::Auto,
+            superadmin_override: true,
+            allow_file_transfer: access.allow_file_transfer,
+            public_key: q.public_key,
+            tenant_id: target_tenant_id,
+            device: device_id,
+            owner: access.agent.owner_user_id,
         },
     )
     .await;
@@ -953,16 +1456,19 @@ struct Dispatch {
     sid: ObjectId,
     origin: AgentOriginAuthority,
     user: ObjectId,
-    grant: ObjectId,
+    lease_grant_id: ObjectId,
+    auth: BridgeAuth,
     session_end_ms: i64,
     session_secs: u64,
-    account: String,
+    account_mode: SshAccountMode,
+    account: Option<String>,
+    consent_mode: ConsentMode,
+    superadmin_override: bool,
+    allow_file_transfer: bool,
     public_key: String,
     tenant_id: ObjectId,
     device: ObjectId,
     owner: ObjectId,
-    revision: u32,
-    policy: SshPolicy,
 }
 
 async fn deliver(
@@ -975,22 +1481,25 @@ async fn deliver(
         sid,
         origin,
         user,
-        grant,
+        lease_grant_id,
+        auth,
         session_end_ms,
         session_secs,
+        account_mode,
         account,
+        consent_mode,
+        superadmin_override,
+        allow_file_transfer,
         public_key,
         tenant_id,
         device,
         owner,
-        revision,
-        policy,
     } = d;
     let start_now_ms = now_ms_truncated().timestamp_millis();
     let (out, mut rx) = mpsc::channel(64);
     let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel();
     let lease = SharedSessionLease {
-        grant_id: grant,
+        grant_id: lease_grant_id,
         lease_epoch: uuid::Uuid::new_v4().to_string(),
         account: None,
     };
@@ -998,6 +1507,10 @@ async fn deliver(
     let connection = state.fleet.rc_hub.control_connection(device, tenant_id);
     let origin_agent_id = origin.origin_agent_id;
     let origin_tenant_id = origin.origin_tenant_id;
+    let share_grant_opt = match &auth {
+        BridgeAuth::ShareGrant { grant, .. } => Some(*grant),
+        BridgeAuth::SuperadminDevice { .. } => None,
+    };
     let s = SharedSshSession {
         connection,
         id: sid,
@@ -1006,11 +1519,9 @@ async fn deliver(
         origin,
         device,
         recipient: user,
-        grant,
-        revision,
+        auth,
         session_end_ms,
         lease: lease.clone(),
-        policy,
         outbound: out.clone(),
         last_challenge: Arc::new(AtomicU64::new(0)),
         prepared: Arc::new(Mutex::new(Some(prepared_tx))),
@@ -1037,7 +1548,6 @@ async fn deliver(
         .entry(s.device)
         .or_default()
         .insert(sid);
-    let (_, spec) = s.policy.clone().split();
     let who = state
         .users
         .find_by_id(user)
@@ -1057,7 +1567,18 @@ async fn deliver(
         .await
         .map(|a| a.name)
         .unwrap_or_else(|_| origin_agent_id.to_hex());
-    let caller = format!("{who} (via {origin_name} / share {grant})");
+    let (caller, audit_source, ran_as_label) = match share_grant_opt {
+        Some(grant) => (
+            format!("{who} (via {origin_name} / share {grant})"),
+            "device_share",
+            "embedded_shared_stream",
+        ),
+        None => (
+            format!("{who} (via {origin_name} / superadmin)"),
+            "superadmin_bridge",
+            "embedded_superadmin_bridge",
+        ),
+    };
     let setup = SharedSshSetup {
         device_id: s.device,
         owner_user_id: owner,
@@ -1067,17 +1588,15 @@ async fn deliver(
         ssh_grant_id: ssh_grant_id.clone(),
         public_key,
         caller,
-        account_mode: SshAccountMode::Named,
-        account: Some(account),
-        consent_mode: Some(if spec.consent_mode == Some(ConsentMode::Auto) {
-            ConsentMode::Auto
-        } else {
-            ConsentMode::Prompt
-        }),
+        account_mode,
+        account,
+        consent_mode: Some(consent_mode),
         expires_at_ms: (start_now_ms.max(0) as u64)
             .saturating_add(ssh_limits::GRANT_TTL_SECS * 1000)
             .min(session_end_ms.max(0) as u64),
         session_secs,
+        superadmin_override,
+        allow_file_transfer,
     };
     let audit = meshharbor_remote_control::models::SshAuditEvent {
         id: None,
@@ -1086,14 +1605,14 @@ async fn deliver(
         user_id: user,
         origin_agent_id: Some(origin_agent_id),
         grant_id: Some(setup.ssh_grant_id.clone()),
-        source: "device_share".into(),
+        source: audit_source.into(),
         session_id: Some(sid),
         caller: setup.caller.clone(),
         account_mode: Some(setup.account_mode.wire().into()),
         session_secs: Some(session_secs),
         at: now_ms_truncated(),
         denied: None,
-        ran_as: Some("embedded_shared_stream".into()),
+        ran_as: Some(ran_as_label.into()),
     };
     if !s.send(
         &state,
@@ -1126,8 +1645,8 @@ async fn deliver(
             origin_agent_id: Some(origin_agent_id),
             grant_id: Some(ssh_grant_id.clone()),
             shared_session_id: Some(sid),
-            share_grant_id: Some(grant),
-            source: "device_share".into(),
+            share_grant_id: share_grant_opt,
+            source: audit_source.into(),
             caller: audit.caller,
             account_mode: audit.account_mode,
             ran_as: audit.ran_as,
@@ -1176,7 +1695,7 @@ async fn deliver(
                 let ended = matches!(msg, ServerMsg::TunnelTerminate { .. } | ServerMsg::TcpClosed { .. });
                 if !matches!(
                     tokio::time::timeout(
-                        Duration::from_secs(3),
+                        Duration::from_millis(750),
                         socket.send(Message::Text(serde_json::to_string(&msg).unwrap_or_default().into())),
                     )
                     .await,

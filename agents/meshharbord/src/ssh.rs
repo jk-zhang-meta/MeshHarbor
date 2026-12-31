@@ -1588,6 +1588,25 @@ pub(crate) mod sshd {
         }
     }
 
+    /// Explicit authentication & capability mode of an embedded SSH connection.
+    /// Replaces a coarse `shared_stream: bool` so `SharedGrant` strictly blocks
+    /// SFTP while `SuperadminBridge` permits SFTP only when server-attested.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum StreamAuthMode {
+        /// Normal same-org overlay SSH listener.
+        Overlay,
+        /// Cross-account device share bridge: shell/exec/PTY only; SFTP blocked.
+        SharedGrant,
+        /// Isolated cross-tenant superadmin bridge: permits SFTP when attested.
+        SuperadminBridge { allow_file_transfer: bool },
+    }
+
+    impl StreamAuthMode {
+        pub(crate) const fn is_scoped_stream(self) -> bool {
+            !matches!(self, Self::Overlay)
+        }
+    }
+
     /// Per-connection state.
     pub struct Handler {
         ctx: Arc<Ctx>,
@@ -1608,8 +1627,8 @@ pub(crate) mod sshd {
         /// auth succeeded, so the handlers treat its absence as a refusal
         /// rather than a reachable state.
         policy: Option<ResolvedSessionPolicy>,
-        /// A share stream owns precisely one grant, never the global/key-list fallback.
-        shared_stream: bool,
+        /// Mutually exclusive stream auth mode (`Overlay`, `SharedGrant`, or `SuperadminBridge`).
+        stream_mode: StreamAuthMode,
         shared_refresh: Option<super::access_revocation::SharedRefresh>,
         shared_cancel: Option<tokio_util::sync::CancellationToken>,
         /// Cross-org share-lease revocation token ONLY (`Some` exclusively on
@@ -1714,7 +1733,7 @@ pub(crate) mod sshd {
                 peer,
                 local_os_tun_ip: None,
                 policy: None,
-                shared_stream: false,
+                stream_mode: StreamAuthMode::Overlay,
                 shared_refresh: None,
                 shared_cancel: Some(generation.cancel.child_token()),
                 shared_lease_cancel: None,
@@ -1757,9 +1776,11 @@ pub(crate) mod sshd {
             grant: super::Grant,
             cancel: tokio_util::sync::CancellationToken,
             refresh: Option<super::access_revocation::SharedRefresh>,
+            stream_mode: StreamAuthMode,
         ) -> Self {
+            debug_assert!(stream_mode.is_scoped_stream());
             let mut handler = Self::new(ctx, peer);
-            handler.shared_stream = true;
+            handler.stream_mode = stream_mode;
             handler.shared_refresh = refresh;
             handler.shared_lease_cancel = Some(cancel.clone());
             let own = handler.shared_cancel.as_ref().unwrap().clone();
@@ -2826,7 +2847,7 @@ pub(crate) mod sshd {
                 .authorized
                 .iter()
                 .any(|k| k.key_data() == key.key_data());
-            let (grant, _redeeming_guard) = if self.shared_stream {
+            let (grant, _redeeming_guard) = if self.stream_mode.is_scoped_stream() {
                 if !self.stream_grant.as_ref().is_some_and(|g| {
                     g.deadline > std::time::Instant::now()
                         && PublicKey::from_openssh(&g.public_key)
@@ -2872,14 +2893,14 @@ pub(crate) mod sshd {
                 policy.apply_requested_user(user, self.ctx.deny_daemon_grants);
                 self.policy = Some(policy);
                 self.register_live_classic();
-                if self.shared_stream && self.cancellation().is_cancelled() {
+                if self.stream_mode.is_scoped_stream() && self.cancellation().is_cancelled() {
                     return Ok(Auth::reject());
                 }
                 self.report(SshActivityKind::SessionOpen, None, None, true);
                 return Ok(Auth::Accept);
             }
 
-            if self.shared_stream {
+            if self.stream_mode.is_scoped_stream() {
                 return Ok(Auth::reject());
             }
 
@@ -3009,7 +3030,7 @@ pub(crate) mod sshd {
             session: &mut Session,
         ) -> Result<(), Self::Error> {
             use russh::ChannelOpenFailure;
-            if self.shared_stream || self.resume_only.is_some() {
+            if self.stream_mode.is_scoped_stream() || self.resume_only.is_some() {
                 reply
                     .reject(ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
@@ -3266,7 +3287,7 @@ pub(crate) mod sshd {
                 stdin,
                 abort,
                 // The legacy buffered engine has no abort or child environment input.
-                streaming: self.ctx.exec_streaming || self.shared_stream,
+                streaming: self.ctx.exec_streaming || self.stream_mode.is_scoped_stream(),
                 env_vars,
                 pgids: self.channel_pgids.clone(),
             };
@@ -3344,7 +3365,7 @@ pub(crate) mod sshd {
             session: &mut Session,
         ) -> Result<bool, Self::Error> {
             if !self.ctx.agent_forward_enabled
-                || self.shared_stream
+                || self.stream_mode.is_scoped_stream()
                 || self.resume_only.is_some()
                 || self.one_command()
                 || self.ctx.via_service
@@ -3405,7 +3426,7 @@ pub(crate) mod sshd {
             port: &mut u32,
             session: &mut Session,
         ) -> Result<bool, Self::Error> {
-            if self.shared_stream
+            if self.stream_mode.is_scoped_stream()
                 || self.resume_only.is_some()
                 || self.one_command()
                 || self.ctx.forward_refusal.is_some()
@@ -3568,7 +3589,7 @@ pub(crate) mod sshd {
             session: &mut Session,
         ) -> Result<(), Self::Error> {
             use russh::ChannelOpenFailure;
-            if self.shared_stream
+            if self.stream_mode.is_scoped_stream()
                 || self.resume_only.is_some()
                 || self.one_command()
                 || self.ctx.forward_refusal.is_some()
@@ -3636,7 +3657,7 @@ pub(crate) mod sshd {
             socket_path: &str,
             session: &mut Session,
         ) -> Result<bool, Self::Error> {
-            if self.shared_stream
+            if self.stream_mode.is_scoped_stream()
                 || self.resume_only.is_some()
                 || self.one_command()
                 || self.ctx.forward_refusal.is_some()
@@ -3932,14 +3953,34 @@ pub(crate) mod sshd {
             let is_pty_v1 = name == meshharbor_node_core::pty_resume::SUBSYSTEM_NAME;
             let is_pty_v2 = name == meshharbor_node_core::pty_resume::v2::SUBSYSTEM_NAME_V2;
             let is_pty_resume = is_pty_v1 || is_pty_v2;
-            if self.shared_stream && !is_pty_resume {
-                return refuse(
-                    session,
-                    channel,
-                    self.peer,
-                    name,
-                    "device sharing grants SSH shell/exec only, not subsystems or file transfer",
-                );
+            let is_sftp = name == "sftp" || name == MH_SFTP_SUBSYSTEM;
+            match self.stream_mode {
+                StreamAuthMode::Overlay => {}
+                StreamAuthMode::SharedGrant if !is_pty_resume => {
+                    return refuse(
+                        session,
+                        channel,
+                        self.peer,
+                        name,
+                        "device sharing grants SSH shell/exec only, not subsystems or file transfer",
+                    );
+                }
+                StreamAuthMode::SuperadminBridge { allow_file_transfer }
+                    if !is_pty_resume && (!is_sftp || !allow_file_transfer) =>
+                {
+                    return refuse(
+                        session,
+                        channel,
+                        self.peer,
+                        name,
+                        if is_sftp {
+                            "file transfer is not authorized for this superadmin bridge session"
+                        } else {
+                            "superadmin bridge grants SSH shell/exec and SFTP only"
+                        },
+                    );
+                }
+                _ => {}
             }
             // FR-90 P3-8-2a — nor a subsystem, `sftp` included.
             if self.one_command() {
@@ -3955,7 +3996,7 @@ pub(crate) mod sshd {
                 // Gate BEFORE `channel_success` so ineligible sessions receive
                 // an explicit SSH channel refusal naming the policy reason (never
                 // silent downgrade).
-                if self.shared_stream {
+                if self.stream_mode.is_scoped_stream() {
                     let allowed = self
                         .policy
                         .as_ref()
@@ -6142,6 +6183,9 @@ pub struct SshGrantAdmitInput {
     pub bulk_v3_allowed: bool,
     /// MeshHarbor v7.9.0 — server-issued bounded Bulk V3 capability grant.
     pub bulk_v3_grant: Option<meshharbor_remote_control::signaling::BulkV3Grant>,
+    /// Server-attested superadmin override (Rule 8). Honored ONLY on the online
+    /// control WS (`allow_via_service == true`) when `!agent_cfg.protected`.
+    pub superadmin_override: bool,
 }
 
 /// Result of [`admit_grant`].
@@ -6182,11 +6226,19 @@ pub fn admit_grant(
         resume_allowed,
         bulk_v3_allowed,
         bulk_v3_grant,
+        superadmin_override,
     } = input;
+
+    if superadmin_override && agent_cfg.protected {
+        tracing::warn!(%grant_id, %caller, "rc:ssh.grant refused — device is protected (FR-127)");
+        return SshGrantAdmitOutcome::Refused(SshGrantRefusal::Other);
+    }
+    let effective_override = superadmin_override && allow_via_service && !agent_cfg.protected;
 
     // FR-129 — two-factor, checked before the grant is recorded or handed to
     // the service, and only when SSH is on (a refused grant spends no code).
-    if agent_cfg.ssh_enabled
+    if !effective_override
+        && agent_cfg.ssh_enabled
         && let Err(r) = meshharbor_node_core::two_factor::check(two_factor_code.as_deref())
     {
         tracing::warn!(%grant_id, %caller, reason = r.wire(), "rc:ssh.grant refused — two-factor");
@@ -6203,7 +6255,7 @@ pub fn admit_grant(
                 );
                 return SshGrantAdmitOutcome::Refused(SshGrantRefusal::Other);
             }
-            let refusal = if !agent_cfg.ssh_enabled {
+            let refusal = if !effective_override && !agent_cfg.ssh_enabled {
                 Some((
                     SshGrantRefusal::SshDisabled,
                     "ssh_enabled is off on this device",
@@ -6244,7 +6296,7 @@ pub fn admit_grant(
                 None => SshGrantAdmitOutcome::HandToService,
             }
         } else {
-            if !agent_cfg.ssh_enabled {
+            if !effective_override && !agent_cfg.ssh_enabled {
                 warn!(
                     %grant_id, %caller,
                     "rc:ssh.grant refused — ssh_enabled is off on this device"
@@ -6339,6 +6391,7 @@ mod fr139_ssh_admit_tests {
             resume_allowed: Some(true),
             bulk_v3_allowed: false,
             bulk_v3_grant: None,
+            superadmin_override: false,
         };
 
         // 1. ssh_enabled=false -> SshDisabled.
@@ -6346,6 +6399,28 @@ mod fr139_ssh_admit_tests {
             admit_grant(&cfg, mk(false, false)),
             SshGrantAdmitOutcome::Refused(SshGrantRefusal::SshDisabled)
         );
+
+        // 1b. superadmin_override on server WS (`allow_via_service=true`) bypasses `ssh_enabled=false`
+        //     when `!cfg.protected`, but NEVER when `cfg.protected=true` or offline (`allow_via_service=false`).
+        let mut sa_ws = mk(false, true);
+        sa_ws.superadmin_override = true;
+        assert_eq!(admit_grant(&cfg, sa_ws), SshGrantAdmitOutcome::Recorded);
+
+        let mut sa_offline = mk(false, false);
+        sa_offline.superadmin_override = true;
+        assert_eq!(
+            admit_grant(&cfg, sa_offline),
+            SshGrantAdmitOutcome::Refused(SshGrantRefusal::SshDisabled)
+        );
+
+        cfg.protected = true;
+        let mut sa_protected = mk(false, true);
+        sa_protected.superadmin_override = true;
+        assert_eq!(
+            admit_grant(&cfg, sa_protected),
+            SshGrantAdmitOutcome::Refused(SshGrantRefusal::Other)
+        );
+        cfg.protected = false;
 
         // 2. Offline via_service -> refused fail-closed.
         cfg.ssh_enabled = true;

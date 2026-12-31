@@ -1400,29 +1400,48 @@ pub struct ExternalPasswordState {
     pub max_permissions: Option<String>,
 }
 
-/// LocalAPI projection of a server-authorized single-device shared SSH bridge.
-/// Returned on [`Response::SshSession`] when `mh ssh <device>` resolves to a
-/// cross-account received share rather than an overlay peer.
+/// Discriminator for isolated single-device SSH WebSocket bridges over LocalAPI.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalSshBridgeKind {
+    /// Cross-account device share bridge (`/api/device-shares/{share_id}/ssh/ws`).
+    #[default]
+    Share,
+    /// Cross-tenant superadmin management-device SSH/SFTP bridge
+    /// (`/api/superadmin/devices/{device_id}/ssh/ws?tid={target_tenant_id}&...`).
+    Superadmin,
+}
+
+/// LocalAPI projection of a server-authorized single-device SSH WebSocket bridge.
+/// Returned on [`Response::SshSession`] when `mh ssh`/`mh cp` resolves to a
+/// cross-account received share or cross-tenant superadmin target.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalSharedSshBridge {
-    /// Active `device_share_grants` ID (24-hex ObjectId).
+    /// Which bridge endpoint to dial (`share` default for back-compat).
+    #[serde(default)]
+    pub kind: LocalSshBridgeKind,
+    /// Active `device_share_grants` ID (for `Share`) or empty/session id (for `Superadmin`).
     pub share_id: String,
     /// Target device's agent ID (24-hex ObjectId).
     pub device_id: String,
-    /// Authorized OS login account on the shared device.
+    /// Target tenant ID (24-hex ObjectId) for `Superadmin` bridge routing (`?tid=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tenant_id: Option<String>,
+    /// Authorized OS login account on the target device (empty for daemon default).
     pub account: String,
     /// Single-use, short-lived, key-bound bearer ticket for the WS bridge.
     pub token: String,
-    /// Base HTTPS server URL (from the local daemon's enrollment) to dial
-    /// `{server_url}/api/device-shares/{share_id}/ssh/ws`.
+    /// Base HTTPS server URL (from the local daemon's enrollment).
     pub server_url: String,
 }
 
 impl std::fmt::Debug for LocalSharedSshBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalSharedSshBridge")
+            .field("kind", &self.kind)
             .field("share_id", &self.share_id)
             .field("device_id", &self.device_id)
+            .field("target_tenant_id", &self.target_tenant_id)
             .field("account", &self.account)
             .field("server_url", &self.server_url)
             .field("token", &"[redacted]")
@@ -1678,6 +1697,10 @@ pub enum Request {
         /// `Response::SshSession.shared_bridge`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_shared_bridge: bool,
+        /// Optional target OS username requested via `mh ssh <user>@<device>`,
+        /// validated server-side before minting a Superadmin SSH/SFTP bridge ticket.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_account: Option<String>,
     },
     /// MeshHarbor v7.9.0 — plan a `BulkProtocol::V3` HarborFabric split-TCP trunk path
     /// for an already-authorized origin SSH session (`session_ref`). Never carries `fabricd`
@@ -1791,6 +1814,8 @@ pub enum Request {
         role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
     },
     /// FR-84 D5b — the org mesh graph restricted to the same set
     /// (`GET /api/agent/self/mesh`). Returns [`Response::Mesh`] (whose
@@ -5062,6 +5087,28 @@ pub trait LocalApiState: Send + Sync {
             message: "this node cannot originate SSH sessions (no server connection)".into(),
         }
     }
+    /// Variant of [`Self::ssh_session`] carrying an optional requested target
+    /// SSH username (`mh ssh <user>@<device>`). Default delegates to
+    /// [`Self::ssh_session`] so mocks keep compiling unchanged.
+    #[allow(clippy::too_many_arguments)]
+    async fn ssh_session_for_user(
+        &self,
+        node: &str,
+        public_key: &str,
+        session_secs: u64,
+        two_factor_code: Option<&str>,
+        supports_shared_bridge: bool,
+        _requested_account: Option<&str>,
+    ) -> Response {
+        self.ssh_session(
+            node,
+            public_key,
+            session_secs,
+            two_factor_code,
+            supports_shared_bridge,
+        )
+        .await
+    }
     /// MeshHarbor v7.9.0 — plan an authorized `BulkProtocol::V3` trunk path.
     async fn bulk_v3_plan(&self, _session_ref: &str, _requested_lanes: u8) -> Response {
         Response::BulkV3Error {
@@ -6771,14 +6818,16 @@ where
                     session_secs,
                     two_factor_code,
                     supports_shared_bridge,
+                    requested_account,
                 }) => {
                     state
-                        .ssh_session(
+                        .ssh_session_for_user(
                             &node,
                             &public_key,
                             session_secs,
                             two_factor_code.as_ref().map(|c| c.0.as_str()),
                             supports_shared_bridge,
+                            requested_account.as_deref(),
                         )
                         .await
                 }
@@ -6849,6 +6898,7 @@ where
                     os,
                     role,
                     tag,
+                    scope,
                 }) => {
                     let query = DevicesQuery {
                         page,
@@ -6861,6 +6911,7 @@ where
                         os,
                         role,
                         tag,
+                        scope,
                     };
                     state.devices(&org, &query).await
                 }
@@ -9021,6 +9072,7 @@ impl Client {
             os: query.os.clone(),
             role: query.role.clone(),
             tag: query.tag.clone(),
+            scope: query.scope.clone(),
         };
         match self.request(&req).await? {
             Response::Devices(page) => Ok(*page),
@@ -16523,6 +16575,7 @@ mod personal_system_status_tests {
                 session_secs: 60,
                 two_factor_code: None,
                 supports_shared_bridge: true,
+                requested_account: None,
             },
             Request::BulkV3Plan {
                 session_ref: "sess-1".into(),
@@ -16640,6 +16693,7 @@ mod personal_system_status_tests {
                     session_secs: 60,
                     two_factor_code: None,
                     supports_shared_bridge: true,
+                    requested_account: None,
                 })
                 .await
                 .unwrap()
@@ -16695,6 +16749,7 @@ mod personal_system_status_tests {
                     os: None,
                     role: None,
                     tag: None,
+                    scope: None,
                 })
                 .await
                 .unwrap()

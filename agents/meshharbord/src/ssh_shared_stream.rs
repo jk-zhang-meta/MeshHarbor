@@ -69,6 +69,11 @@ pub struct SharedSshSpec {
     pub expires_at_ms: u64,
     pub session_secs: u64,
     pub shared_policy: SharedSshPolicy,
+    /// Server-attested superadmin override (Rule 8). Never bypasses `cfg.protected`.
+    pub superadmin_override: bool,
+    /// Server-attested permission to open SFTP (`sftp` / `mh-sftp@meshharbor.net`)
+    /// over a superadmin bridge stream. Always `false` for share-grant streams.
+    pub allow_file_transfer: bool,
 }
 /// Prepared once, consumed once. The grant is private to this stream; it never
 /// enters the process-global GRANTS table or authenticates an overlay SSH port.
@@ -76,6 +81,7 @@ pub struct SharedSshStream {
     ctx: Arc<crate::ssh::sshd::Ctx>,
     grant: crate::ssh::Grant,
     refresh: Option<crate::ssh::access_revocation::SharedRefresh>,
+    stream_mode: crate::ssh::sshd::StreamAuthMode,
 }
 impl SharedSshStream {
     pub fn prepare(
@@ -83,12 +89,15 @@ impl SharedSshStream {
         services: crate::ssh::SessionServices,
         spec: SharedSshSpec,
     ) -> Result<Self> {
-        let refresh = if spec.account_mode == SshAccountMode::Named {
+        if spec.superadmin_override && cfg.protected {
+            bail!("this device is protected and refuses superadmin bridge override");
+        }
+        let refresh = if spec.account_mode == SshAccountMode::Named && !spec.superadmin_override {
             crate::ssh::access_revocation::at_setup(&cfg.org_runtime_key())
         } else {
             None
         };
-        if !cfg.ssh_enabled {
+        if !cfg.ssh_enabled && (!spec.superadmin_override || cfg.protected) {
             bail!("the device has not enabled its embedded SSH service");
         }
         if spec.grant_id.is_empty()
@@ -140,7 +149,19 @@ impl SharedSshStream {
             Instant::now() + window,
             spec.shared_policy.allow_resume,
         );
-        Ok(Self { ctx, grant, refresh })
+        let stream_mode = if spec.superadmin_override {
+            crate::ssh::sshd::StreamAuthMode::SuperadminBridge {
+                allow_file_transfer: spec.allow_file_transfer,
+            }
+        } else {
+            crate::ssh::sshd::StreamAuthMode::SharedGrant
+        };
+        Ok(Self {
+            ctx,
+            grant,
+            refresh,
+            stream_mode,
+        })
     }
     pub async fn serve<S>(self, stream: S, peer: std::net::SocketAddr, cancel: CancellationToken)
     where
@@ -148,7 +169,12 @@ impl SharedSshStream {
     {
         let _live = crate::ssh::LiveConnection::open();
         let handler = crate::ssh::sshd::Handler::new_shared(
-            self.ctx.clone(), peer, self.grant, cancel, self.refresh,
+            self.ctx.clone(),
+            peer,
+            self.grant,
+            cancel,
+            self.refresh,
+            self.stream_mode,
         );
         let transport = CancelStream::new(stream, handler.cancellation());
         if let Ok(session) =
@@ -263,7 +289,56 @@ mod tests {
                 + 30_000,
             session_secs: 30,
             shared_policy: SharedSshPolicy::default(),
+            superadmin_override: false,
+            allow_file_transfer: false,
         }
+    }
+
+    #[test]
+    fn superadmin_bridge_prepare_allows_ssh_disabled_but_refuses_protected() {
+        let k = key(91);
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = "https://work.test/superadmin/".into();
+        cfg.ssh_enabled = false;
+        cfg.ssh_host_key = Some(crate::ssh::generate_host_key().unwrap());
+
+        let mk_services = || crate::ssh::SessionServices {
+            power_activity: None,
+            asker: crate::ssh::Asker::Here {
+                broker: crate::consent::ConsentBroker::new(
+                    crate::consent::Mode::AutoGrant,
+                    tempfile::tempdir().unwrap().keep(),
+                )
+                .unwrap(),
+                indicator: crate::indicator::ViewerIndicator::disabled(),
+            },
+            activity: None,
+            lifecycle: None,
+        };
+
+        // Share grant with ssh_enabled=false is refused.
+        assert!(SharedSshStream::prepare(&cfg, mk_services(), spec(&k)).is_err());
+
+        // Superadmin bridge bypasses ssh_enabled=false when !cfg.protected.
+        let mut sa = spec(&k);
+        sa.superadmin_override = true;
+        sa.allow_file_transfer = true;
+        let prepared = SharedSshStream::prepare(&cfg, mk_services(), sa)
+            .expect("superadmin bridge must bypass ssh_enabled=false when not protected");
+        assert_eq!(
+            prepared.stream_mode,
+            crate::ssh::sshd::StreamAuthMode::SuperadminBridge {
+                allow_file_transfer: true
+            }
+        );
+
+        // cfg.protected=true ALWAYS refuses superadmin override.
+        cfg.protected = true;
+        cfg.ssh_enabled = true;
+        let mut sa_prot = spec(&k);
+        sa_prot.superadmin_override = true;
+        sa_prot.allow_file_transfer = true;
+        assert!(SharedSshStream::prepare(&cfg, mk_services(), sa_prot).is_err());
     }
     fn prepared(key: &PrivateKey, listed: Option<&PrivateKey>) -> SharedSshStream {
         prepared_with_streaming(key, listed, true)

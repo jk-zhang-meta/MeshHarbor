@@ -1237,11 +1237,20 @@ async fn paired_handoff(
         Some(token) => ask(Some(HandoffPairing::Token(token.expose()))).await,
         None => ask(None).await,
     };
+    let mut cache_pairing_token = true;
     let handoff = match first {
         Err(e) if refused(&e) => {
-            let Some(code) = pairing_code(tenant_id).await else {
+            let Some((code, used_primary_fallback)) = pairing_code(tenant_id).await else {
                 return Err(e);
             };
+            // Cross-tenant target-scoped superadmin remote opens must always
+            // redeem a fresh one-time pairing_code so the server atomically
+            // mints a target-scoped `__Secure-mh_remote_scope` cookie for that
+            // exact `(tenant_id, agent_id)`. Never cache a reused token under
+            // a foreign tenant key.
+            if used_primary_fallback {
+                cache_pairing_token = false;
+            }
             // A second refusal keeps the first answer and the cached pairing:
             // the target may be one this device is not granted, and a server
             // before 7.13 rejects the pairing field itself.
@@ -1252,16 +1261,19 @@ async fn paired_handoff(
         }
         other => other?,
     };
-    if let (Some(token), Ok(mut m)) = (&handoff.pairing_token, PAIRINGS.lock()) {
+    if cache_pairing_token
+        && let (Some(token), Ok(mut m)) = (&handoff.pairing_token, PAIRINGS.lock())
+    {
         m.insert(key, meshharbor_localapi::Secret(token.clone()));
     }
     Ok(handoff)
 }
 
 /// A one-time management pairing code from this device's own daemon for
-/// `tenant_id`. `None` when the daemon is unreachable or refuses: the handoff
-/// then keeps the server's first answer.
-async fn pairing_code(tenant_id: &str) -> Option<meshharbor_localapi::Secret> {
+/// `tenant_id`, falling back to the primary enrollment (`Request::GrantsPair`)
+/// when `tenant_id` is a foreign organization for a superadmin management
+/// device. Returns `(code, used_primary_fallback)`.
+async fn pairing_code(tenant_id: &str) -> Option<(meshharbor_localapi::Secret, bool)> {
     let reply = crate::localapi_pool::with_client(|c| {
         let request = meshharbor_localapi::Request::GrantsPairForTenant {
             tenant_id: tenant_id.to_owned(),
@@ -1270,7 +1282,21 @@ async fn pairing_code(tenant_id: &str) -> Option<meshharbor_localapi::Secret> {
     })
     .await;
     match reply {
-        Ok(meshharbor_localapi::Response::GrantsPair(pair)) if pair.is_valid() => Some(pair.code),
+        Ok(meshharbor_localapi::Response::GrantsPair(pair)) if pair.is_valid() => {
+            return Some((pair.code, false));
+        }
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    let fallback = crate::localapi_pool::with_client(|c| {
+        let request = meshharbor_localapi::Request::GrantsPair;
+        Box::pin(async move { c.request(&request).await })
+    })
+    .await;
+    match fallback {
+        Ok(meshharbor_localapi::Response::GrantsPair(pair)) if pair.is_valid() => {
+            Some((pair.code, true))
+        }
         Ok(_) => {
             tracing::warn!("this device's daemon did not issue a management pairing code");
             None

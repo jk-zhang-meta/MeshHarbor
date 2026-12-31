@@ -75,8 +75,26 @@ async fn stamp_for(
         ).bind(tid).bind(target).bind(format!("{cap:?}")).bind(key).bind(actor).bind(ttl as f64)
             .execute(core.db.pool()).await.is_ok_and(|res| res.rows_affected()==1);
     };
-    let Ok(home) = authority_tenant(core, tid, actor) else {
-        return false;
+    let home = if core.settings.auth.management_domain.is_none()
+        && let Some(source) = origin
+    {
+        match sqlx::query_scalar::<_, ObjectId>(
+            "SELECT tenant_id FROM agents WHERE id = $1 AND owner_user_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(source)
+        .bind(actor)
+        .fetch_optional(core.db.pool())
+        .await
+        {
+            Ok(Some(origin_tid)) => origin_tid,
+            Ok(None) => return false,
+            Err(_) => return false,
+        }
+    } else {
+        let Ok(home) = authority_tenant(core, tid, actor) else {
+            return false;
+        };
+        home
     };
     let proof = platform::claim(home).filter(|_| origin.is_none());
     if origin.is_none() && proof.as_deref() == Some(platform::TRUSTED_WORKSPACE_CLAIM) {
@@ -200,17 +218,16 @@ pub async fn claim_kind_checked(
     key: &str,
 ) -> Result<Option<ClaimKind>, ApiError> {
     let enrolled = configured_checked(core, tid).await?;
-    if !enrolled && core.settings.auth.management_domain.is_none() {
-        return Ok(Some(ClaimKind::Legacy));
-    }
-    let Some(row) = sqlx::query(
-        "SELECT user_id,origin_id,browser_digest,revision FROM management_claims c
-         WHERE tenant_id=$1 AND target_id=$2 AND capability=$3 AND request_id=$4 AND expires_at>now()
-         AND (origin_id IS NULL OR EXISTS (
-            SELECT 1 FROM agents a WHERE a.id=c.origin_id
-             AND a.machine_id=c.origin_machine AND a.token_gen=c.origin_generation
-             AND a.external_exposure_epoch=c.origin_epoch AND a.owner_user_id=c.user_id
-         ))",
+    let row = sqlx::query(
+        "SELECT user_id,origin_id,browser_digest,revision,
+                (expires_at>now()) AS is_live,
+                (origin_id IS NULL OR EXISTS (
+                    SELECT 1 FROM agents a WHERE a.id=c.origin_id
+                     AND a.machine_id=c.origin_machine AND a.token_gen=c.origin_generation
+                     AND a.external_exposure_epoch=c.origin_epoch AND a.owner_user_id=c.user_id
+                )) AS origin_valid
+         FROM management_claims c
+         WHERE tenant_id=$1 AND target_id=$2 AND capability=$3 AND request_id=$4",
     )
     .bind(tid)
     .bind(target)
@@ -218,15 +235,28 @@ pub async fn claim_kind_checked(
     .bind(key)
     .fetch_optional(core.db.pool())
     .await
-    .map_err(unavailable)?
-    else {
+    .map_err(unavailable)?;
+    let Some(row) = row else {
+        if !enrolled && core.settings.auth.management_domain.is_none() {
+            return Ok(Some(ClaimKind::Legacy));
+        }
         return Ok(None);
     };
+    let is_live: bool = row.try_get("is_live").map_err(unavailable)?;
+    let origin_valid: bool = row.try_get("origin_valid").map_err(unavailable)?;
+    if !is_live || !origin_valid {
+        // An expired or origin-mismatched stamped claim MUST fail closed
+        // instead of falling through to `ClaimKind::Legacy`.
+        return Ok(None);
+    }
     let actor: ObjectId = row.try_get("user_id").map_err(unavailable)?;
     let origin: Option<ObjectId> = row.try_get("origin_id").map_err(unavailable)?;
     let digest: Option<String> = row.try_get("browser_digest").map_err(unavailable)?;
     let revision: i64 = row.try_get("revision").map_err(unavailable)?;
     if revision == 0 {
+        if !enrolled && core.settings.auth.management_domain.is_none() {
+            return Ok(Some(ClaimKind::Legacy));
+        }
         if enrolled || origin.is_some() || digest.as_deref() != Some("legacy-local") {
             return Ok(None);
         }
@@ -253,8 +283,26 @@ pub async fn claim_kind_checked(
     // Re-resolve the operator's home and membership, including the exact
     // origin enrollment, on every service renewal. The claim key is still
     // the destination tenant, target and operation, never the source tenant.
-    let Ok(home) = authority_tenant(core, tid, actor) else {
-        return Ok(None);
+    let home = if core.settings.auth.management_domain.is_none()
+        && let Some(source) = origin
+    {
+        match sqlx::query_scalar::<_, ObjectId>(
+            "SELECT tenant_id FROM agents WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL",
+        )
+        .bind(source)
+        .bind(actor)
+        .fetch_optional(core.db.pool())
+        .await
+        .map_err(unavailable)?
+        {
+            Some(origin_tid) => origin_tid,
+            None => return Ok(None),
+        }
+    } else {
+        let Ok(home) = authority_tenant(core, tid, actor) else {
+            return Ok(None);
+        };
+        home
     };
     let browser = match digest {
         Some(d) => match platform::restore_checked(core, home, actor, d).await? {

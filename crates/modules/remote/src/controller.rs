@@ -198,6 +198,7 @@ pub async fn handle_controller_frame(state: &RemoteState, frame: ControllerFrame
         authz.lock_on_end,
         authz.org_session_cap,
         authz.silent_monitor,
+        authz.superadmin_override,
         frame.dialed_tid,
         frame.conn_established_ms,
         frame.connection_id,
@@ -241,6 +242,8 @@ async fn dispatch_controller_rc(
     org_session_cap: Option<u32>,
     // 0.5.0 — server-validated admin silent monitor (watch + optional takeover).
     silent_monitor: bool,
+    // Server-attested superadmin remote desktop override (never client-settable).
+    superadmin_override: bool,
     // PR-1 rehome direction inputs: the affinity key this conn DIALED
     // with (None = key-less legacy/racy dial) and when it established.
     dialed_tid: Option<&str>,
@@ -271,6 +274,15 @@ async fn dispatch_controller_rc(
         // These are outside voluntary management for delegated operators,
         // whereas trusted-workspace Super-Admin retains full capabilities.
         *permissions &= operator_permissions();
+    }
+    if binding
+        .as_ref()
+        .is_some_and(grant_sessions::Binding::strips_clipboard)
+        && let ClientMsg::SessionRequest { permissions, .. } = &mut parsed
+    {
+        // Rule 8: cross-account superadmin-device desktop remote control
+        // strictly excludes clipboard synchronization.
+        *permissions = superadmin_remote_scope_permissions(*permissions, false);
     }
     if let ClientMsg::SessionQuality {
         session_id,
@@ -498,6 +510,7 @@ async fn dispatch_controller_rc(
         share_files_account: None,
         continues,
         silent_monitor,
+        superadmin_override,
     };
     // …and so does the cross-pod relay, for the same reason.
     let relay_tenant_name = tenant_name;
@@ -923,6 +936,9 @@ pub struct SessionAuthz {
     /// 0.5.0 — server-validated admin silent monitoring session (watch +
     /// optional takeover of an active RC session on this device).
     pub silent_monitor: bool,
+    /// Server-attested superadmin remote desktop override (Rule 8: target
+    /// auto-consents and bypasses 2FA when `!cfg.protected`).
+    pub superadmin_override: bool,
 }
 
 impl SessionAuthz {
@@ -940,6 +956,7 @@ impl SessionAuthz {
             lock_on_end: None,
             org_session_cap: None,
             silent_monitor: false,
+            superadmin_override: false,
         }
     }
     fn allow_with_input(
@@ -962,6 +979,7 @@ impl SessionAuthz {
             lock_on_end: None,
             org_session_cap: None,
             silent_monitor: false,
+            superadmin_override: false,
         }
     }
     /// FR-85 P3 — set whether this allowed controller may record.
@@ -1034,6 +1052,7 @@ fn decide_admin_interactive_authz(
                 lock_on_end: None,
                 org_session_cap: None,
                 silent_monitor: false,
+                superadmin_override: true,
             },
             true,
         );
@@ -1068,6 +1087,7 @@ fn decide_admin_interactive_authz(
                 // holding the slot, which an ADMINISTRATOR can end.
                 org_session_cap: ctx.org_session_cap,
                 silent_monitor: false,
+                superadmin_override: false,
             },
             false,
         );
@@ -1112,6 +1132,54 @@ fn requested_permissions(asked: Permissions, silent: bool) -> Result<Permissions
 
 fn operator_permissions() -> Permissions {
     Permissions::VIEW | Permissions::INPUT | Permissions::CLIPBOARD | Permissions::FILES
+}
+
+/// Permission ceiling for a target-scoped superadmin-device desktop remote
+/// control session. Enforces Rule 8: clipboard sync is strictly restricted to
+/// the same account (`same_account == true`).
+fn superadmin_remote_scope_permissions(requested: Permissions, same_account: bool) -> Permissions {
+    let mut ceiling = Permissions::VIEW
+        | Permissions::INPUT
+        | Permissions::FILES
+        | Permissions::AUDIO
+        | Permissions::RECORD
+        | Permissions::PRIVACY;
+    if same_account {
+        ceiling |= Permissions::CLIPBOARD;
+    }
+    requested & ceiling
+}
+
+/// Pure authz decision for a target-scoped superadmin-device desktop remote
+/// control session (`__Secure-mh_remote_scope`): `ConsentMode::Auto`, full
+/// interactive capabilities, and `session_policy.clipboard = Off` whenever
+/// `agent.owner_user_id != controller_user_id`.
+fn decide_superadmin_remote_scope_authz(
+    same_account: bool,
+    ctx: InteractiveSessionContext,
+) -> (SessionAuthz, bool) {
+    let mut policy = meshharbor_remote_control::models::SessionPolicy::default();
+    if !same_account {
+        policy.clipboard = FeaturePolicy::Off;
+    }
+    (
+        SessionAuthz {
+            mode: ConsentMode::Auto,
+            override_reason: None,
+            input_mode: ctx.input_mode,
+            tenant_name: ctx.tenant_name,
+            may_record: true,
+            rc_overlay: ctx.rc_overlay,
+            session_policy: OrgPolicy::Read(policy),
+            max_duration: None,
+            idle_secs: None,
+            lock_on_end: None,
+            org_session_cap: None,
+            silent_monitor: false,
+            superadmin_override: true,
+        },
+        true,
+    )
 }
 
 /// Audio is also negotiated independently of its permission bit. The Hub
@@ -1200,10 +1268,71 @@ async fn resolve_session_authz_with_origin(
             .await
             .map_err(|_| grant_sessions::DENIED)?
     };
+    let override_reason = override_reason.clone();
+
+    // A legacy, local registration can still receive the old prompt-only
+    // fallback. A missing row must never skip Grants in an enrolled org.
+    let agent = match state.fleet.agents.find_by_id(agent_id).await {
+        Ok(a) if a.deleted_at.is_none() => a,
+        stale @ (Ok(_) | Err(DaoError::NotFound)) => {
+            if !is_trusted_superadmin && operator.is_none() {
+                let ceiling = meshharbor_mod_fleet::device_invite::features_for_caller(
+                    &state.fleet,
+                    agent_id,
+                    controller_user_id,
+                )
+                .await
+                .map_err(|_| "Could not verify device access selection".to_string())?;
+                if ceiling.is_some_and(|f| !f.permits_session(effective_perms)) {
+                    return Err(
+                        "The personal or temporary device holder has not allowed these capabilities for this caller".into(),
+                    );
+                }
+            }
+            if let Some(org) = state.fleet.rc_hub.agent_org(agent_id) {
+                if grant_sessions::managed_or_historical(state, agent_id).await
+                    || stale.is_ok_and(|a| a.tenant_id != org)
+                    || grants::configured(&state.core, org).await
+                {
+                    return Err(grant_sessions::DENIED.into());
+                }
+            } else {
+                origin.missing_agent = Some(agent_id);
+            }
+            return Ok(SessionAuthz::allow(ConsentMode::Prompt));
+        }
+        Err(_) => return Err("Could not verify device access".into()),
+    };
+    let remote_scope = if !is_trusted_superadmin && !silent_monitor {
+        grants::pairing::verify_remote_scope(
+            &state.core,
+            controller_user_id,
+            agent.tenant_id,
+            agent_id,
+        )
+        .await
+        .map_err(|_| grant_sessions::DENIED)?
+    } else {
+        None
+    };
+    let same_account = agent.owner_user_id == controller_user_id;
     let effective_perms = if is_trusted_superadmin {
         // Trusted-workspace super-admin retains full VIEW|INPUT|CLIPBOARD|FILES|AUDIO|RECORD|PRIVACY
         // (and VIEW|INPUT when silent_monitor == true), bypassing delegated clamping and device invites.
         effective_perms
+    } else if remote_scope.is_some() {
+        let permitted = superadmin_remote_scope_permissions(effective_perms, same_account);
+        if permitted.is_empty() {
+            return Err(grant_sessions::DENIED.into());
+        }
+        // Align with `hub.rs` legacy default (`VIEW|INPUT|CLIPBOARD` -> `+FILES`
+        // for same-account non-external viewers) BEFORE recording the watchdog's
+        // `requested` bound and checking `grants::access`.
+        if same_account && permitted == Permissions::default() {
+            permitted | Permissions::FILES
+        } else {
+            permitted
+        }
     } else if operator.is_some() {
         let permitted = effective_perms & operator_permissions();
         if permitted.is_empty() {
@@ -1224,27 +1353,6 @@ async fn resolve_session_authz_with_origin(
             );
         }
         effective_perms
-    };
-    let override_reason = override_reason.clone();
-
-    // A legacy, local registration can still receive the old prompt-only
-    // fallback. A missing row must never skip Grants in an enrolled org.
-    let agent = match state.fleet.agents.find_by_id(agent_id).await {
-        Ok(a) if a.deleted_at.is_none() => a,
-        stale @ (Ok(_) | Err(DaoError::NotFound)) => {
-            if let Some(org) = state.fleet.rc_hub.agent_org(agent_id) {
-                if grant_sessions::managed_or_historical(state, agent_id).await
-                    || stale.is_ok_and(|a| a.tenant_id != org)
-                    || grants::configured(&state.core, org).await
-                {
-                    return Err(grant_sessions::DENIED.into());
-                }
-            } else {
-                origin.missing_agent = Some(agent_id);
-            }
-            return Ok(SessionAuthz::allow(ConsentMode::Prompt));
-        }
-        Err(_) => return Err("Could not verify device access".into()),
     };
     if agent.status == AgentStatus::Quarantined {
         return Err("device is quarantined; new sessions are blocked".to_string());
@@ -1279,7 +1387,9 @@ async fn resolve_session_authz_with_origin(
     let tenant = state.tenants.find_by_id(agent.tenant_id).await.ok();
     if tenant.as_ref().is_some_and(|t| t.deleted_at.is_some())
         || (tenant.is_none()
-            && (is_padmin || grant_sessions::managed_or_historical(state, agent_id).await))
+            && (is_padmin
+                || remote_scope.is_some()
+                || grant_sessions::managed_or_historical(state, agent_id).await))
     {
         return Err("this organization is gone; new sessions are blocked".to_string());
     }
@@ -1322,16 +1432,32 @@ async fn resolve_session_authz_with_origin(
     });
     let tenant_name = tenant.map(|t| t.name);
     let managed = operator.is_some();
+    let remote_scope_binding = remote_scope.map(|scope| grant_sessions::RemoteScopeBinding {
+        scope,
+        same_account,
+        policy: snapshot,
+        requested: effective_perms,
+    });
     origin.binding = grant_sessions::authorize(
         state,
         agent.tenant_id,
         controller_user_id,
         agent_id,
         effective_perms,
-        operator.map(|epoch| {
-            grant_sessions::Operator::new(epoch, snapshot, effective_perms, is_trusted_superadmin)
-        }),
+        if remote_scope_binding.is_some() {
+            None
+        } else {
+            operator.map(|epoch| {
+                grant_sessions::Operator::new(
+                    epoch,
+                    snapshot,
+                    effective_perms,
+                    is_trusted_superadmin,
+                )
+            })
+        },
         is_trusted_superadmin,
+        remote_scope_binding,
     )
     .await
     .map_err(|_| grant_sessions::DENIED)?;
@@ -1347,6 +1473,32 @@ async fn resolve_session_authz_with_origin(
             true,
             ConsentMode::Auto,
             None,
+            InteractiveSessionContext {
+                input_mode,
+                tenant_name,
+                rc_overlay,
+                session_policy,
+                max_duration,
+                idle_secs,
+                lock_on_end,
+                org_session_cap,
+            },
+        );
+        origin.local_pdp_verified = pdp_verified;
+        origin.snapshot = snapshot;
+        return Ok(authz);
+    }
+    if remote_scope.is_some() && !silent_monitor {
+        info!(
+            operator = %controller_user_id,
+            agent = %agent_id,
+            tenant = %agent.tenant_id,
+            same_account,
+            is_guest = agent.is_guest,
+            "superadmin management device: authorized target-scoped remote desktop session"
+        );
+        let (authz, pdp_verified) = decide_superadmin_remote_scope_authz(
+            same_account,
             InteractiveSessionContext {
                 input_mode,
                 tenant_name,
@@ -1471,6 +1623,7 @@ async fn resolve_session_authz_with_origin(
             lock_on_end: None,
             org_session_cap: None,
             silent_monitor: true,
+            superadmin_override: is_trusted_superadmin,
         });
     }
 
@@ -1481,7 +1634,7 @@ async fn resolve_session_authz_with_origin(
     // break-glass required, bypassing `prompt_owner`, temporary-device invite
     // bounds, and per-device allowlists) with full file-child support.
     if is_padmin {
-        let (authz, pdp_verified) = decide_admin_interactive_authz(
+        let (mut authz, pdp_verified) = decide_admin_interactive_authz(
             true,
             ConsentMode::Auto,
             None,
@@ -1496,6 +1649,9 @@ async fn resolve_session_authz_with_origin(
                 org_session_cap,
             },
         );
+        // `superadmin_override` requires verified superadmin management-device
+        // or trusted-superadmin-home proof, never `legacy_operator()`.
+        authz.superadmin_override = is_trusted_superadmin;
         origin.local_pdp_verified = pdp_verified;
         origin.snapshot = snapshot;
         return Ok(authz);
@@ -1717,6 +1873,7 @@ async fn resolve_file_child_policy_snapshot(
             Permissions::FILES,
             None,
             false,
+            None,
         )
         .await
         .is_err()
@@ -2015,7 +2172,25 @@ pub(crate) async fn resume_gate(
         grants::platform::trusted_superadmin_home(&state.core, controller_user_id)
             .await
             .is_some();
+    let remote_scope = if !is_trusted_superadmin {
+        match grants::pairing::verify_remote_scope(
+            &state.core,
+            controller_user_id,
+            tenant_id,
+            agent_id,
+        )
+        .await
+        {
+            Ok(rs) => rs,
+            Err(_) => {
+                return ResumeGate::Unknown("remote scope grant could not be read".into());
+            }
+        }
+    } else {
+        None
+    };
     let route_epoch = if session.is_none()
+        && remote_scope.is_none()
         && (is_trusted_superadmin || operator_permissions().contains(permissions))
     {
         match grant_sessions::operator_epoch(state, controller_user_id, agent_id).await {
@@ -2025,7 +2200,10 @@ pub(crate) async fn resume_gate(
     } else {
         None
     };
-    let managed = is_trusted_superadmin || operator.is_some() || route_epoch.is_some();
+    let managed = is_trusted_superadmin
+        || remote_scope.is_some()
+        || operator.is_some()
+        || route_epoch.is_some();
     // A changed holder ceiling forces a new request through consent.
     if !managed {
         match meshharbor_mod_fleet::device_invite::features_for_caller(
@@ -2078,18 +2256,33 @@ pub(crate) async fn resume_gate(
     if tenant.is_archived {
         return ResumeGate::Deny("the organization is archived".to_string());
     }
+    let same_account = agent.owner_user_id == controller_user_id;
+    let remote_scope_binding = remote_scope.map(|scope| grant_sessions::RemoteScopeBinding {
+        scope,
+        same_account,
+        policy: meshharbor_remote_control::session::FileChildPolicySnapshot::new(
+            tenant.security_revision(),
+            agent.access_policy_revision(),
+        ),
+        requested: permissions,
+    });
     let binding = match grant_sessions::authorize(
         state,
         tenant_id,
         controller_user_id,
         agent_id,
         permissions,
-        operator.or_else(|| {
-            route_epoch.map(|epoch| {
-                grant_sessions::Operator::new(epoch, None, permissions, is_trusted_superadmin)
+        if remote_scope_binding.is_some() {
+            None
+        } else {
+            operator.or_else(|| {
+                route_epoch.map(|epoch| {
+                    grant_sessions::Operator::new(epoch, None, permissions, is_trusted_superadmin)
+                })
             })
-        }),
+        },
         is_trusted_superadmin,
+        remote_scope_binding,
     )
     .await
     {
@@ -2102,6 +2295,7 @@ pub(crate) async fn resume_gate(
         }
     };
     if is_trusted_superadmin
+        || remote_scope.is_some()
         || management_consent::legacy_operator(&state.fleet, agent_id, controller_user_id).await
     {
         return ResumeGate::Allow {
@@ -2385,6 +2579,98 @@ mod resume_gate_tests {
                 clipboard: FeaturePolicy::On,
                 files: FeaturePolicy::Off,
                 audio: FeaturePolicy::Off,
+            })
+        );
+    }
+
+    #[test]
+    fn superadmin_remote_scope_strips_cross_account_clipboard_per_rule8() {
+        use meshharbor_remote_control::models::{FeaturePolicy, LockOnEnd, SessionPolicy};
+        use std::time::Duration;
+
+        let full = Permissions::VIEW
+            | Permissions::INPUT
+            | Permissions::CLIPBOARD
+            | Permissions::FILES
+            | Permissions::AUDIO
+            | Permissions::RECORD
+            | Permissions::PRIVACY;
+
+        // Cross-account target (`same_account == false`): full VIEW|INPUT|FILES|AUDIO|RECORD|PRIVACY
+        // with ConsentMode::Auto, strictly stripping Permissions::CLIPBOARD and clipboard policy Off!
+        let cross_perms = superadmin_remote_scope_permissions(full, false);
+        assert!(cross_perms.contains(Permissions::VIEW));
+        assert!(cross_perms.contains(Permissions::INPUT));
+        assert!(cross_perms.contains(Permissions::FILES));
+        assert!(cross_perms.contains(Permissions::AUDIO));
+        assert!(cross_perms.contains(Permissions::RECORD));
+        assert!(cross_perms.contains(Permissions::PRIVACY));
+        assert!(
+            !cross_perms.contains(Permissions::CLIPBOARD),
+            "Rule 8: cross-account superadmin-device RC MUST strip Permissions::CLIPBOARD"
+        );
+
+        let ctx = InteractiveSessionContext {
+            input_mode: None,
+            tenant_name: Some("Other Org".into()),
+            rc_overlay: true,
+            session_policy: OrgPolicy::Read(SessionPolicy {
+                clipboard: FeaturePolicy::On,
+                files: FeaturePolicy::Off,
+                audio: FeaturePolicy::Off,
+            }),
+            max_duration: Some(Duration::from_secs(600)),
+            idle_secs: Some(60),
+            lock_on_end: Some(LockOnEnd::Always),
+            org_session_cap: Some(1),
+        };
+        let (cross_authz, cross_pdp) = decide_superadmin_remote_scope_authz(false, ctx);
+        assert!(cross_pdp);
+        assert_eq!(cross_authz.mode, ConsentMode::Auto);
+        assert!(cross_authz.may_record);
+        assert_eq!(
+            cross_authz.session_policy,
+            OrgPolicy::Read(SessionPolicy {
+                clipboard: FeaturePolicy::Off,
+                files: FeaturePolicy::On,
+                audio: FeaturePolicy::On,
+            })
+        );
+        let (granted_cross, audio_cross, _) = meshharbor_mod_fleet::hub::feature_grant(
+            cross_perms,
+            true,
+            cross_authz.session_policy,
+            None,
+            cross_authz.mode,
+            true,
+        );
+        assert!(!granted_cross.contains(Permissions::CLIPBOARD));
+        assert!(granted_cross.contains(Permissions::FILES));
+        assert!(audio_cross);
+
+        // Same-account target (`same_account == true`, e.g., superadmin's own guest device):
+        // retains Permissions::CLIPBOARD and FeaturePolicy::On.
+        let same_perms = superadmin_remote_scope_permissions(full, true);
+        assert!(same_perms.contains(Permissions::CLIPBOARD));
+        let (same_authz, _) = decide_superadmin_remote_scope_authz(
+            true,
+            InteractiveSessionContext {
+                input_mode: None,
+                tenant_name: Some("Home Org".into()),
+                rc_overlay: true,
+                session_policy: OrgPolicy::Read(SessionPolicy::default()),
+                max_duration: None,
+                idle_secs: None,
+                lock_on_end: None,
+                org_session_cap: None,
+            },
+        );
+        assert_eq!(
+            same_authz.session_policy,
+            OrgPolicy::Read(SessionPolicy {
+                clipboard: FeaturePolicy::On,
+                files: FeaturePolicy::On,
+                audio: FeaturePolicy::On,
             })
         );
     }

@@ -29,6 +29,19 @@ pub(crate) struct Binding {
     browser: Option<BrowserProof>,
     operator: Option<Operator>,
     trusted_superadmin: bool,
+    remote_scope: Option<RemoteScopeBinding>,
+}
+
+/// Target-scoped Desktop Companion superadmin-device remote control binding.
+/// Strictly bound to `(home_tenant_id, source_agent_id, policy_revision,
+/// native_sid, target_tenant_id, target_agent_id)` and enforces Rule 8's
+/// same-account clipboard boundary on every admission and watchdog check.
+#[derive(Clone)]
+pub(crate) struct RemoteScopeBinding {
+    pub(crate) scope: grants::pairing::VerifiedRemoteScope,
+    pub(crate) same_account: bool,
+    pub(crate) policy: Option<FileChildPolicySnapshot>,
+    pub(crate) requested: Permissions,
 }
 
 /// A device's management consent is separate from the browser's platform
@@ -178,6 +191,7 @@ async fn ordinary_scope(
 
 /// A legacy admission has no paired authority. Its watcher still observes
 /// first enrollment, including during a pending consent prompt.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize(
     state: &RemoteState,
     tenant: ObjectId,
@@ -186,6 +200,7 @@ pub(crate) async fn authorize(
     permissions: Permissions,
     operator: Option<Operator>,
     trusted_superadmin: bool,
+    remote_scope: Option<RemoteScopeBinding>,
 ) -> Result<Option<Binding>, Refusal> {
     if trusted_superadmin {
         if grants::platform::trusted_superadmin_home(&state.core, user)
@@ -201,6 +216,39 @@ pub(crate) async fn authorize(
             browser: grants::current_browser(),
             operator,
             trusted_superadmin: true,
+            remote_scope: None,
+        }));
+    }
+    if let Some(rs_bind) = remote_scope {
+        if !rs_bind.same_account && permissions.contains(Permissions::CLIPBOARD) {
+            return Err(Refusal::Denied);
+        }
+        let Some(live_rs) =
+            grants::pairing::verify_remote_scope(&state.core, user, tenant, agent)
+                .await
+                .map_err(|_| Refusal::Unavailable)?
+        else {
+            return Err(Refusal::Denied);
+        };
+        if live_rs != rs_bind.scope {
+            return Err(Refusal::Denied);
+        }
+        let access =
+            grants::access(&state.core, tenant, user, Some(live_rs.source_agent_id), agent).await;
+        if access.revision() == Some(-1) {
+            return Err(Refusal::Unavailable);
+        }
+        if !access.permits_session(permissions) {
+            return Err(Refusal::Denied);
+        }
+        return Ok(Some(Binding {
+            tenant,
+            user,
+            agent,
+            browser: Some(grants::current_browser().ok_or(Refusal::Denied)?),
+            operator: None,
+            trusted_superadmin: false,
+            remote_scope: Some(rs_bind),
         }));
     }
     if operator.is_none() {
@@ -226,6 +274,7 @@ pub(crate) async fn authorize(
         browser: Some(grants::current_browser().ok_or(Refusal::Denied)?),
         operator,
         trusted_superadmin: false,
+        remote_scope: None,
     }))
 }
 
@@ -275,7 +324,7 @@ pub(crate) async fn bound_operator(
     if binding.tenant != tenant || binding.user != user || binding.agent != agent {
         return Err(Refusal::Denied);
     }
-    if !binding.is_operator() && !binding.trusted_superadmin {
+    if !binding.is_operator() && !binding.trusted_superadmin && binding.remote_scope.is_none() {
         return Ok(None);
     }
     if !binding.permits(state, held).await
@@ -286,11 +335,20 @@ pub(crate) async fn bound_operator(
     {
         return Err(Refusal::Denied);
     }
-    Ok(binding.operator.clone().or_else(|| {
-        binding
-            .trusted_superadmin
-            .then(|| Operator::new(String::new(), None, held, true))
-    }))
+    Ok(binding
+        .operator
+        .clone()
+        .or_else(|| {
+            binding
+                .trusted_superadmin
+                .then(|| Operator::new(String::new(), None, held, true))
+        })
+        .or_else(|| {
+            binding
+                .remote_scope
+                .as_ref()
+                .map(|rs| Operator::new(String::new(), rs.policy, held, true))
+        }))
 }
 
 /// The Hub supplies every party for an unpaired legacy session, including
@@ -309,6 +367,7 @@ pub(crate) fn watch(state: &RemoteState, session: ObjectId, binding: Option<Bind
                 browser: None,
                 operator: None,
                 trusted_superadmin: false,
+                remote_scope: None,
             }
         }
     };
@@ -318,6 +377,15 @@ pub(crate) fn watch(state: &RemoteState, session: ObjectId, binding: Option<Bind
 impl Binding {
     pub(crate) fn is_operator(&self) -> bool {
         self.operator.is_some()
+    }
+
+    /// True when this binding is a cross-account target-scoped superadmin
+    /// device remote-control handoff and must strip `Permissions::CLIPBOARD`
+    /// per Rule 8.
+    pub(crate) fn strips_clipboard(&self) -> bool {
+        self.remote_scope
+            .as_ref()
+            .is_some_and(|rs| !rs.same_account)
     }
 
     /// True for a delegated management-domain operator (NOT PersonalWeb
@@ -338,6 +406,9 @@ impl Binding {
             return grants::platform::trusted_superadmin_home(&state.core, self.user)
                 .await
                 .is_some();
+        }
+        if let Some(rs_bind) = &self.remote_scope {
+            return self.permits(state, rs_bind.requested).await;
         }
         let Some(operator) = self.operator.as_ref() else {
             return true;
@@ -391,6 +462,76 @@ impl Binding {
             return Ok(agent.status != AgentStatus::Quarantined
                 && tenant.deleted_at.is_none()
                 && !tenant.is_archived);
+        }
+        if let Some(rs_bind) = &self.remote_scope {
+            if !rs_bind.same_account && held.contains(Permissions::CLIPBOARD) {
+                return Ok(false);
+            }
+            if !rs_bind.requested.contains(held) || held.is_empty() {
+                return Ok(false);
+            }
+            let Some(browser) = grants::current_browser() else {
+                return Ok(false);
+            };
+            if !self
+                .browser
+                .as_ref()
+                .is_some_and(|prior| prior.same_remote_scope(&browser, self.tenant, self.agent))
+            {
+                return Ok(false);
+            }
+            let Some(live_rs) =
+                grants::pairing::verify_remote_scope(&state.core, self.user, self.tenant, self.agent)
+                    .await
+                    .map_err(|_| Refusal::Unavailable)?
+            else {
+                return Ok(false);
+            };
+            if live_rs != rs_bind.scope {
+                return Ok(false);
+            }
+            let agent = match state
+                .fleet
+                .agents
+                .find_live_in_tenant(self.tenant, self.agent)
+                .await
+            {
+                Ok(a) => a,
+                Err(meshharbor_services::dao::base::DaoError::NotFound) => return Ok(false),
+                Err(_) => return Err(Refusal::Unavailable),
+            };
+            let tenant = match state.tenants.find_by_id(self.tenant).await {
+                Ok(t) => t,
+                Err(meshharbor_services::dao::base::DaoError::NotFound) => return Ok(false),
+                Err(_) => return Err(Refusal::Unavailable),
+            };
+            if agent.status == AgentStatus::Quarantined
+                || tenant.deleted_at.is_some()
+                || tenant.is_archived
+            {
+                return Ok(false);
+            }
+            if rs_bind.policy.is_some()
+                && rs_bind.policy
+                    != FileChildPolicySnapshot::new(
+                        tenant.security_revision(),
+                        agent.access_policy_revision(),
+                    )
+            {
+                return Ok(false);
+            }
+            let access = grants::access(
+                &state.core,
+                self.tenant,
+                self.user,
+                Some(rs_bind.scope.source_agent_id),
+                self.agent,
+            )
+            .await;
+            if access.revision() == Some(-1) {
+                return Err(Refusal::Unavailable);
+            }
+            return Ok(access.permits_session(held));
         }
         if let Some(operator) = &self.operator {
             let Ok(home) = grants::authority_tenant(&state.core, self.tenant, self.user) else {

@@ -4711,6 +4711,8 @@ async fn connect_once(
                     }
                     ReapedTunnelPeer::Quic(peer) => peer.close(),
                 }
+                shared_ssh.end(sid);
+                shared_leases.end(sid);
                 // Tell the server, which relays it to the client if one is
                 // somehow still registered (the server does not clean the
                 // session up on our word — the client's own terminate does
@@ -6048,12 +6050,21 @@ async fn handle_server_msg(
     match msg {
         ServerMsg::SharedSshSetup { session_id, setup } => {
             // FR-129 — a share link's SSH has nobody with the device's authenticator app: a
-            // two-factor device refuses it.
-            let two_factor = meshharbor_node_core::two_factor::active();
-            if two_factor {
+            // two-factor device refuses it. Server-attested superadmin bridges bypass
+            // two-factor ONLY when the device is active/enrolled and not protected.
+            let host_inactive = !ctx.is_active_enrolled_host();
+            let protected_refusal = setup.superadmin_override && agent_cfg.protected;
+            let superadmin_bypass =
+                !host_inactive && setup.superadmin_override && !agent_cfg.protected;
+            let two_factor = !superadmin_bypass && meshharbor_node_core::two_factor::active();
+            if host_inactive {
+                warn!(%session_id, "retired or unenrolled device refused shared/superadmin SSH setup");
+            } else if protected_refusal {
+                warn!(%session_id, "protected device refused superadmin bridge SSH setup");
+            } else if two_factor {
                 info!(%session_id, "two-factor: a shared SSH session refused");
             }
-            let accepted = !two_factor && {
+            let accepted = !host_inactive && !protected_refusal && !two_factor && {
                 #[cfg(feature = "ssh-server")]
                 {
                     let descriptor = setup.shared_lease.clone();
@@ -6130,7 +6141,27 @@ async fn handle_server_msg(
             two_factor_code,
             continues,
             silent_monitor,
+            superadmin_override,
         } => {
+            if !ctx.is_active_enrolled_host() {
+                warn!(%session_id, %controller_user_id, "retired or unenrolled device refused rc:request");
+                let _ = outbound_tx.try_send(ClientMsg::Consent {
+                    session_id,
+                    granted: false,
+                    reason: Some("retired_or_unenrolled".to_string()),
+                });
+                return Ok(());
+            }
+            if superadmin_override && agent_cfg.protected {
+                warn!(%session_id, %controller_user_id, "protected device refused superadmin remote desktop override");
+                let _ = outbound_tx.try_send(ClientMsg::Consent {
+                    session_id,
+                    granted: false,
+                    reason: Some("protected".to_string()),
+                });
+                return Ok(());
+            }
+            let superadmin_rc_bypass = superadmin_override && !agent_cfg.protected;
             // FR-130 — sessions kept through the last socket's loss hold the
             // device's capacity until their claim is answered: a new one is
             // refused as busy, never served beside a kept peer. Silent admin
@@ -6217,7 +6248,10 @@ async fn handle_server_msg(
                 // A request the hub replays after this socket reconnected — or
                 // a verified FR-141 restart continuation — was admitted already:
                 // its code is used, and checking it again would end the person's session.
-                if continued {
+                if superadmin_rc_bypass {
+                    meshharbor_node_core::two_factor::admit(&session_hex);
+                    info!(%session_id, %controller_user_id, "two-factor: admitted via verified superadmin override");
+                } else if continued {
                     meshharbor_node_core::two_factor::admit(&session_hex);
                     info!(%session_id, %controller_user_id, "two-factor: admitted via FR-141 restart continuity");
                 } else if !meshharbor_node_core::two_factor::admitted(&session_hex) {
@@ -6518,6 +6552,13 @@ async fn handle_server_msg(
                     %session_id,
                     %controller_user_id,
                     "rc: auto-granting silent admin monitoring session (no host prompt)"
+                );
+                crate::consent::Mode::AutoGrant
+            } else if superadmin_rc_bypass {
+                info!(
+                    %session_id,
+                    %controller_user_id,
+                    "rc: auto-granting verified superadmin remote desktop session (Rule 8)"
                 );
                 crate::consent::Mode::AutoGrant
             } else if continued {
@@ -8728,7 +8769,33 @@ async fn handle_server_msg(
             env_bindings,
             issued_at_unix_ms,
             expires_at_unix_ms,
+            superadmin_override,
         } => {
+            if !ctx.is_active_enrolled_host() {
+                warn!(%request_id, %caller, "retired or unenrolled device refused rc:rpc.exec");
+                let msg = ClientMsg::RpcResult {
+                    request_id,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                    duration_ms: 0,
+                    error: Some("this device enrollment is retired or unenrolled".into()),
+                    process_outcome: Some(
+                        meshharbor_remote_control::models::ExecProcessOutcome::Unknown,
+                    ),
+                    containment_status: Some(
+                        meshharbor_remote_control::models::ExecContainmentStatus::ConfirmedClean,
+                    ),
+                    output_drain_status: Some(
+                        meshharbor_remote_control::models::ExecOutputDrainStatus::Complete,
+                    ),
+                    truncated_stdout_bytes: 0,
+                    truncated_stderr_bytes: 0,
+                };
+                let _ = outbound_tx.send(msg).await;
+                return Ok(());
+            }
             let prompt_org_label = if !ctx.is_primary || !agent_cfg.orgs.is_empty() {
                 ctx.label.clone()
             } else {
@@ -8749,6 +8816,8 @@ async fn handle_server_msg(
                     run_as,
                     two_factor_code: two_factor_code.map(|c| c.as_str().to_string()),
                     prompt_org_label,
+                    superadmin_override,
+                    protected: agent_cfg.protected,
                 },
                 &crate::exec::ExecAdmitServices {
                     remote_cfg,
@@ -8897,6 +8966,7 @@ async fn handle_server_msg(
 
             let broker = consent_broker.clone();
             let outbound = outbound_tx.clone();
+            let retired_fence = ctx.retired.clone();
             let crate::exec::AdmittedExec {
                 req,
                 consent_mode,
@@ -8917,7 +8987,12 @@ async fn handle_server_msg(
                 // FR-27 — same convergence point as the RC path: take the
                 // native panel down however the question was answered.
                 ind.hide_prompt(&request_id);
-                let outcome = if !decision.granted() {
+                let outcome = if retired_fence.load(Ordering::Acquire) {
+                    warn!(%request_id, %caller, "rc:rpc.exec fenced by enrollment retirement before launch");
+                    crate::exec::ExecOutcome::failed(
+                        "this device enrollment retired before command launch",
+                    )
+                } else if !decision.granted() {
                     // Check whether cancellation aborted consent vs operator denial (`P1 #4`, `P2 #5`).
                     let cancel_key = req
                         .attempt_id
@@ -8950,6 +9025,11 @@ async fn handle_server_msg(
                 } {
                     info!(%request_id, %caller, "rc:rpc.exec blocked by cancel tombstone before spawn");
                     crate::exec::ExecOutcome::cancelled_before_start()
+                } else if retired_fence.load(Ordering::Acquire) {
+                    warn!(%request_id, %caller, "rc:rpc.exec fenced by enrollment retirement after cancellation check");
+                    crate::exec::ExecOutcome::failed(
+                        "this device enrollment retired before command launch",
+                    )
                 } else if via_service {
                     // FR-94 — approved: ring the SYSTEM service with the
                     // request id alone. It claims the command from the server
@@ -9054,7 +9134,16 @@ async fn handle_server_msg(
             return_context: _,
             bulk_v3_allowed,
             bulk_v3_grant,
+            superadmin_override,
         } => {
+            if !ctx.is_active_enrolled_host() {
+                warn!(%grant_id, %caller, "retired or unenrolled device refused rc:ssh.grant");
+                let _ = outbound_tx.try_send(ClientMsg::SshGrantAck {
+                    grant_id,
+                    refused: Some(meshharbor_remote_control::models::SshGrantRefusal::Other),
+                });
+                return Ok(());
+            }
             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
             let local_contained = crate::overlay_cache::is_any_receive_only(remote_cfg.config_path())
                 || crate::bulk_v3_broker::is_bulk_v3_contained();
@@ -9094,6 +9183,7 @@ async fn handle_server_msg(
                     resume_allowed: Some(resume_allowed),
                     bulk_v3_allowed: effective_v3_allowed,
                     bulk_v3_grant: effective_v3_grant,
+                    superadmin_override,
                 },
             ) {
                 SshGrantAdmitOutcome::Recorded => {
@@ -9209,9 +9299,18 @@ async fn handle_server_msg(
                 };
             let effective_shared_bridge = if error.is_none() && !origin_contained {
                 shared_bridge.map(|b| tunnel_core::localapi::LocalSharedSshBridge {
+                    kind: match b.kind {
+                        meshharbor_remote_control::signaling::SshBridgeKind::Share => {
+                            tunnel_core::localapi::LocalSshBridgeKind::Share
+                        }
+                        meshharbor_remote_control::signaling::SshBridgeKind::Superadmin => {
+                            tunnel_core::localapi::LocalSshBridgeKind::Superadmin
+                        }
+                    },
                     server_url: agent_cfg.server_url.clone(),
                     share_id: b.share_id,
                     device_id: b.device_id,
+                    target_tenant_id: b.target_tenant_id,
                     account: b.account,
                     token: b.token,
                 })

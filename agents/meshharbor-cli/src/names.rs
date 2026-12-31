@@ -176,12 +176,17 @@ pub enum Resolution<'a> {
     Ambiguous(Vec<&'a DeviceRowLite>),
 }
 
-/// A selector that is already an answer: a literal IP (either family) or a
-/// 24-hex ObjectId. Neither can be a display name worth translating, and a
-/// caller may skip fetching the device list for one.
+/// A selector that is already an answer: a literal IP (either family), a
+/// 24-hex ObjectId, or an explicit `<24-hex-tid>/<24-hex-aid>` target pair.
+/// None of these can be a display name worth translating, and a caller may
+/// skip fetching the device list for one.
 pub fn is_literal(target: &str) -> bool {
+    let is_oid = |s: &str| s.len() == 24 && s.chars().all(|c| c.is_ascii_hexdigit());
     target.parse::<IpAddr>().is_ok()
-        || (target.len() == 24 && target.chars().all(|c| c.is_ascii_hexdigit()))
+        || is_oid(target)
+        || target
+            .split_once('/')
+            .is_some_and(|(tid, aid)| is_oid(tid) && is_oid(aid))
 }
 
 /// An SSH grant names an agent, never an address. Resolve only against the
@@ -326,7 +331,9 @@ fn eligible(row: &DeviceRowLite, need: Need) -> bool {
     match need {
         Need::AgentId => row.kind == "agent" && !row.id.is_empty(),
         Need::OverlayIp => {
-            !row.is_shared && row.overlay_ip.as_deref().is_some_and(|ip| !ip.is_empty())
+            !row.is_shared
+                && !row.is_cross_tenant
+                && row.overlay_ip.as_deref().is_some_and(|ip| !ip.is_empty())
         }
     }
 }

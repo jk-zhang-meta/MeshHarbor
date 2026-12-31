@@ -16,9 +16,15 @@ use tokio_util::sync::CancellationToken;
 
 const WINDOW: Duration = Duration::from_secs(12);
 const INTERVAL: Duration = Duration::from_secs(2);
-// Includes ended tombstones, never evicted on this authenticated connection.
-// A 65th distinct shared session fails closed until a full connection reset.
+// Live concurrent active session cap; ended sessions move into bounded replay
+// tombstones so >64 sequential sessions never exhaust a long-lived agent WS.
 const MAX_SESSIONS: usize = 64;
+const MAX_TOMBSTONES: usize = 1024;
+const TOMBSTONE_TTL: Duration = Duration::from_secs(300);
+/// Maximum time a noted lease without an active WebRTC offer/clock may hold an
+/// active slot before being reaped into tombstones (prevents registry exhaustion
+/// across 64 abandoned setups where no offer ever arrives).
+const PRE_OFFER_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 8;
 type Stop = Arc<dyn Fn() + Send + Sync>;
 
@@ -96,6 +102,7 @@ enum LeaseService {
 struct Entry {
     service: LeaseService,
     scope: SharedSessionLease,
+    created_at: Instant,
     state: Mutex<Live>,
     cancel: CancellationToken,
 }
@@ -120,6 +127,9 @@ impl Entry {
 #[derive(Default)]
 pub struct SharedLeases {
     entries: HashMap<ObjectId, Arc<Entry>>,
+    /// Bounded replay tombstones for ended/expired session IDs (`<= 1024` / 5 min TTL).
+    tombstones: HashMap<ObjectId, Instant>,
+    tombstone_order: VecDeque<(ObjectId, Instant)>,
 }
 impl Drop for SharedLeases {
     fn drop(&mut self) {
@@ -129,6 +139,50 @@ impl Drop for SharedLeases {
     }
 }
 impl SharedLeases {
+    fn prune_tombstones(&mut self, now: Instant) {
+        while let Some(&(sid, at)) = self.tombstone_order.front() {
+            let expired = now.saturating_duration_since(at) >= TOMBSTONE_TTL;
+            if !expired && self.tombstones.len() <= MAX_TOMBSTONES {
+                break;
+            }
+            self.tombstone_order.pop_front();
+            if self.tombstones.get(&sid).copied() == Some(at) {
+                self.tombstones.remove(&sid);
+            }
+        }
+    }
+
+    fn record_tombstone(&mut self, sid: ObjectId, now: Instant) {
+        self.tombstones.insert(sid, now);
+        self.tombstone_order.push_back((sid, now));
+        self.prune_tombstones(now);
+    }
+
+    fn is_tombstoned(&self, sid: ObjectId, now: Instant) -> bool {
+        self.tombstones
+            .get(&sid)
+            .is_some_and(|at| now.saturating_duration_since(*at) < TOMBSTONE_TTL)
+    }
+
+    fn sweep_expired_entries(&mut self, now: Instant) {
+        let expired_ids: Vec<ObjectId> = self
+            .entries
+            .iter()
+            .filter_map(|(sid, e)| {
+                let s = e.state.lock().expect("shared lease mutex");
+                let stale_pre_offer =
+                    s.clock.is_none() && now.saturating_duration_since(e.created_at) >= PRE_OFFER_TTL;
+                (s.expired || stale_pre_offer).then_some(*sid)
+            })
+            .collect();
+        for sid in expired_ids {
+            if let Some(e) = self.entries.remove(&sid) {
+                e.end();
+                self.record_tombstone(sid, now);
+            }
+        }
+    }
+
     /// Request and delegated Params only record context, never start a duplicate timer.
     pub fn note(&mut self, sid: ObjectId, scope: SharedSessionLease) -> bool {
         self.note_service(sid, scope, LeaseService::Desktop)
@@ -142,6 +196,8 @@ impl SharedLeases {
         scope: SharedSessionLease,
         service: LeaseService,
     ) -> bool {
+        let now = Instant::now();
+        self.prune_tombstones(now);
         if scope.lease_epoch.len() != 36
             || !scope.lease_epoch.bytes().enumerate().all(|(i, b)| {
                 if [8, 13, 18, 23].contains(&i) {
@@ -153,12 +209,33 @@ impl SharedLeases {
         {
             return false;
         }
+        if self.is_tombstoned(sid, now) {
+            return false;
+        }
         if let Some(e) = self.entries.get(&sid) {
             if e.scope != scope || e.service != service {
                 e.end();
+                self.entries.remove(&sid);
+                self.record_tombstone(sid, now);
                 return false;
             }
-            return !e.state.lock().expect("shared lease mutex").expired;
+            let stale = {
+                let s = e.state.lock().expect("shared lease mutex");
+                s.expired
+                    || (s.clock.is_none()
+                        && now.saturating_duration_since(e.created_at) >= PRE_OFFER_TTL)
+            };
+            if stale {
+                if let Some(removed) = self.entries.remove(&sid) {
+                    removed.end();
+                }
+                self.record_tombstone(sid, now);
+                return false;
+            }
+            return true;
+        }
+        if self.entries.len() >= MAX_SESSIONS {
+            self.sweep_expired_entries(now);
         }
         if self.entries.len() >= MAX_SESSIONS {
             return false;
@@ -168,6 +245,7 @@ impl SharedLeases {
             Arc::new(Entry {
                 service,
                 scope,
+                created_at: now,
                 state: Mutex::new(Live {
                     clock: None,
                     pending_offer: None,
@@ -185,15 +263,16 @@ impl SharedLeases {
     pub fn note_optional(&mut self, sid: ObjectId, scope: Option<&SharedSessionLease>) -> bool {
         match scope {
             Some(s) => self.note(sid, s.clone()),
-            None => !self.entries.contains_key(&sid),
+            None => !self.contains(sid),
         }
     }
     pub fn contains(&self, sid: ObjectId) -> bool {
-        self.entries.contains_key(&sid)
+        self.entries.contains_key(&sid) || self.is_tombstoned(sid, Instant::now())
     }
     pub fn end(&mut self, sid: ObjectId) {
-        if let Some(e) = self.entries.get(&sid) {
+        if let Some(e) = self.entries.remove(&sid) {
             e.end();
+            self.record_tombstone(sid, Instant::now());
         }
     }
     /// Called AFTER GUI delegation, by the actual peer-owning process only.
@@ -204,6 +283,9 @@ impl SharedLeases {
             ServerMsg::TunnelSdpOffer { shared_lease, .. } => (shared_lease, LeaseService::Ssh),
             _ => return false,
         };
+        if self.is_tombstoned(sid, Instant::now()) {
+            return false;
+        }
         let Some(e) = self.entries.get(&sid).cloned() else {
             // Unknown Some is a refused/missing Request or Params, not legacy.
             return shared_lease.is_none();
@@ -348,6 +430,10 @@ impl SharedLeases {
     /// Installed BEFORE offer negotiation can open any channel. A construction
     /// which outlived the deadline cannot insert or resurrect a serving peer.
     pub fn attach(&self, sid: ObjectId, scope: Option<&SharedSessionLease>, stop: Stop) -> bool {
+        if self.is_tombstoned(sid, Instant::now()) {
+            stop();
+            return false;
+        }
         let Some(e) = self.entries.get(&sid) else {
             if scope.is_some() {
                 stop();
@@ -412,7 +498,10 @@ mod tests {
         let sid = ObjectId::new();
         assert!(r.note(sid, scope()));
         assert!(!r.note(sid, scope()));
-        for _ in 1..MAX_SESSIONS {
+        assert!(r.contains(sid), "conflicted session must remain tombstoned");
+        // Conflicted `sid` ended and moved to tombstones; 64 live active
+        // sessions fill capacity, and the 65th fails closed.
+        for _ in 0..MAX_SESSIONS {
             assert!(r.note(ObjectId::new(), scope()));
         }
         assert!(!r.note(ObjectId::new(), scope()));
@@ -541,10 +630,12 @@ mod shared_lease_scope_regressions {
     async fn shared_lease_rejected_note_capacity_format_and_conflict_offer_stay_failclosed() {
         let mut r = SharedLeases::default();
         let (tx, _) = mpsc::channel(8);
+        // 64 active concurrent sessions fill active capacity; 65th fails closed.
+        let mut active_sids = Vec::new();
         for _ in 0..MAX_SESSIONS {
             let sid = ObjectId::new();
             assert!(r.note(sid, scope()));
-            r.end(sid);
+            active_sids.push(sid);
         }
         let sid = ObjectId::new();
         let scope = scope();
@@ -553,7 +644,23 @@ mod shared_lease_scope_regressions {
         let (flag, stop) = stop_flag();
         assert!(!r.attach(sid, Some(&scope), stop));
         assert!(flag.load(Ordering::SeqCst));
-        assert_eq!(r.entries.len(), MAX_SESSIONS, "no tombstone eviction");
+        assert_eq!(r.entries.len(), MAX_SESSIONS);
+
+        // Ending active sessions frees active capacity while keeping bounded tombstones,
+        // so >64 sequential sessions succeed without exhausting the connection.
+        for old in active_sids {
+            r.end(old);
+            assert!(r.contains(old), "ended session remains tombstoned");
+            assert!(!r.note_optional(old, None), "tombstone blocks downgrade");
+        }
+        assert_eq!(r.entries.len(), 0);
+        for _ in 0..80 {
+            let seq_sid = ObjectId::new();
+            let seq_scope = self::scope();
+            assert!(r.note(seq_sid, seq_scope));
+            r.end(seq_sid);
+        }
+
         let mut r = SharedLeases::default();
         let mut bad = scope.clone();
         bad.lease_epoch = "bad".into();
@@ -626,5 +733,34 @@ mod shared_ssh_lease_tests {
             },
             &tx
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_lease_sweeps_stale_pre_offer_entries_into_tombstones() {
+        let mk_scope = || SharedSessionLease {
+            grant_id: ObjectId::new(),
+            lease_epoch: "11111111-1111-4111-8111-111111111111".into(),
+            account: None,
+        };
+        let mut r = SharedLeases::default();
+        let mut abandoned = Vec::new();
+        for _ in 0..MAX_SESSIONS {
+            let sid = ObjectId::new();
+            assert!(r.note_ssh(sid, mk_scope()));
+            abandoned.push(sid);
+        }
+        // Full while fresh pre-offer entries are within PRE_OFFER_TTL.
+        assert!(!r.note_ssh(ObjectId::new(), mk_scope()));
+        // Once PRE_OFFER_TTL elapses without an offer arriving, abandoned slots
+        // sweep into replay tombstones so new sessions succeed.
+        tokio::time::advance(PRE_OFFER_TTL + Duration::from_secs(1)).await;
+        let fresh = ObjectId::new();
+        assert!(r.note_ssh(fresh, mk_scope()));
+        for sid in abandoned {
+            assert!(
+                r.contains(sid),
+                "abandoned pre-offer lease must remain tombstoned against replay"
+            );
+        }
     }
 }

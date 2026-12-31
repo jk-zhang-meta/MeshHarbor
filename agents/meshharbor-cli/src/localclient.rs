@@ -455,9 +455,29 @@ async fn primary_devices(client: &mut localapi::Client) -> Option<Vec<DeviceRowL
     }
 }
 
-/// `exec`: the selector to SEND for what a person typed — as typed, or the hex
-/// agent id of the one same-organization device whose display name it is.
-/// Shared cross-account devices are excluded (fleet `exec` is same-org only).
+fn resolve_agent_selector_from_rows(target: &str, rows: Option<&[DeviceRowLite]>) -> Result<String> {
+    let Some(rows) = rows else {
+        return Ok(target.to_string());
+    };
+    let own_rows: Vec<DeviceRowLite> = rows
+        .iter()
+        .filter(|r| !r.is_shared && !r.is_cross_tenant)
+        .cloned()
+        .collect();
+    match names::resolve_selector(target, Some(&own_rows), Need::AgentId) {
+        Resolution::Device(r) => return Ok(r.id.clone()),
+        Resolution::Ambiguous(c) => return Err(names::ambiguity_error(target, &c)),
+        Resolution::AsTyped => {}
+    }
+    // Preserve bare/qualified cross-tenant selectors verbatim so the server's
+    // authoritative `resolve_operator_agent_target` resolves over the complete
+    // database without local 5,000-row truncation or case-ranking divergence.
+    Ok(target.to_string())
+}
+
+/// `exec`: the selector to SEND for what a person typed — own-tenant devices
+/// ALWAYS take precedence over cross-tenant superadmin rows; shared devices
+/// are excluded (fleet `exec` is not share-granted).
 pub async fn agent_selector(target: &str) -> Result<String> {
     if names::is_literal(target) {
         return Ok(target.to_string());
@@ -467,14 +487,8 @@ pub async fn agent_selector(target: &str) -> Result<String> {
     let Ok(mut client) = localapi::connect().await else {
         return Ok(target.to_string());
     };
-    let rows = primary_devices(&mut client)
-        .await
-        .map(|list| list.into_iter().filter(|r| !r.is_shared).collect::<Vec<_>>());
-    match names::resolve_selector(target, rows.as_deref(), Need::AgentId) {
-        Resolution::AsTyped => Ok(target.to_string()),
-        Resolution::Device(r) => Ok(r.id.clone()),
-        Resolution::Ambiguous(c) => Err(names::ambiguity_error(target, &c)),
-    }
+    let rows = primary_devices(&mut client).await;
+    resolve_agent_selector_from_rows(target, rows.as_deref())
 }
 
 /// Resolved SSH selector plus deferred overlay SOCKS5 validation.
@@ -493,14 +507,18 @@ impl SshTarget {
     }
 }
 
-/// Pure selector resolution for `mh ssh` / `mh proxy --grant`:
-/// same-org devices ALWAYS take precedence over received shared devices, so an
-/// external sharer can never shadow or cause ambiguity against an owned device.
+/// Pure selector resolution for `mh ssh` / `mh cp` / `mh proxy --grant`:
+/// strict partition order: own-org -> cross-tenant (superadmin) -> received shared.
+/// External devices can NEVER shadow or cause ambiguity against an owned device.
 fn resolve_ssh_selector_from_rows(target: &str, rows: Option<&[DeviceRowLite]>) -> Result<String> {
     let Some(rows) = rows else {
         return Ok(target.to_string());
     };
-    let own_rows: Vec<DeviceRowLite> = rows.iter().filter(|r| !r.is_shared).cloned().collect();
+    let own_rows: Vec<DeviceRowLite> = rows
+        .iter()
+        .filter(|r| !r.is_shared && !r.is_cross_tenant)
+        .cloned()
+        .collect();
     match names::resolve_selector(target, Some(&own_rows), Need::AgentId) {
         Resolution::Device(row) => return Ok(row.id.clone()),
         Resolution::Ambiguous(matches) => return Err(names::ambiguity_error(target, &matches)),
@@ -509,6 +527,21 @@ fn resolve_ssh_selector_from_rows(target: &str, rows: Option<&[DeviceRowLite]>) 
                 return Ok(target.to_string());
             }
         }
+    }
+    let cross_rows: Vec<DeviceRowLite> = rows
+        .iter()
+        .filter(|r| !r.is_shared && r.is_cross_tenant)
+        .cloned()
+        .collect();
+    // Preserve cross-tenant selectors verbatim for authoritative server
+    // resolution (never rewrite a foreign display name into `<tid>/<aid>` on
+    // the client, and never let a received share shadow a cross-tenant target).
+    let matches_cross_tenant = !matches!(
+        names::resolve_selector(target, Some(&cross_rows), Need::AgentId),
+        Resolution::AsTyped
+    ) || names::has_resolvable_name(target, &cross_rows);
+    if matches_cross_tenant {
+        return Ok(target.to_string());
     }
     let shared_rows: Vec<DeviceRowLite> = rows
         .iter()
@@ -586,9 +619,11 @@ async fn ping_target(
     if names::is_literal(target) {
         return Ok(target.to_string());
     }
-    let rows = primary_devices(client)
-        .await
-        .map(|list| list.into_iter().filter(|r| !r.is_shared).collect::<Vec<_>>());
+    let rows = primary_devices(client).await.map(|list| {
+        list.into_iter()
+            .filter(|r| !r.is_shared && !r.is_cross_tenant)
+            .collect::<Vec<_>>()
+    });
     match names::resolve_selector(target, rows.as_deref(), Need::OverlayIp) {
         Resolution::AsTyped => Ok(target.to_string()),
         Resolution::Device(r) => {
@@ -644,6 +679,8 @@ pub struct DevicesArgs {
     pub q: Option<String>,
     /// Optional enrollment access filter (`owned` | `guest` | `invited` | `ephemeral`).
     pub access: Option<String>,
+    /// Optional visibility scope (`all` | `own`).
+    pub scope: Option<String>,
     pub sort: Option<String>,
     pub desc: bool,
     pub page: u64,
@@ -657,6 +694,7 @@ fn devices_query(args: &DevicesArgs) -> localapi::DevicesQuery {
         per_page: args.per_page,
         q: args.q.clone(),
         access: args.access.clone(),
+        scope: args.scope.clone(),
         sort: args.sort.clone(),
         dir: args.desc.then(|| "desc".to_string()),
         ..Default::default()
@@ -1368,10 +1406,16 @@ pub async fn resolve_overlay_ip(name: &str) -> Result<Option<String>> {
     }
     // Fall back to the primary org's device directory (supports MagicDNS FQDNs,
     // dashboard display names, hex agent ids, or peers missing from netmap).
+    // Strictly exclude cross-tenant and shared rows — overlay IPAM is same-org only.
     let rows = primary_devices(&mut client).await;
     let lookup = label.unwrap_or(name);
     if let Some(rows) = rows.as_deref() {
-        if let Some(row) = rows.iter().find(|r| {
+        let own_rows: Vec<DeviceRowLite> = rows
+            .iter()
+            .filter(|r| !r.is_shared && !r.is_cross_tenant)
+            .cloned()
+            .collect();
+        if let Some(row) = own_rows.iter().find(|r| {
             r.name.eq_ignore_ascii_case(lookup)
                 || r.magic_dns_name
                     .as_deref()
@@ -1384,7 +1428,7 @@ pub async fn resolve_overlay_ip(name: &str) -> Result<Option<String>> {
             return Ok(row.overlay_ip.clone());
         }
         if !name.contains('.') || label.is_some() {
-            match names::resolve_selector(lookup, Some(rows), Need::OverlayIp) {
+            match names::resolve_selector(lookup, Some(&own_rows), Need::OverlayIp) {
                 Resolution::Device(row) => return Ok(row.overlay_ip.clone()),
                 Resolution::Ambiguous(candidates) => {
                     return Err(names::ambiguity_error(lookup, &candidates));
@@ -1838,11 +1882,28 @@ pub async fn bulk_v3_close_flow(session_ref: &str, flow_id: &str) {
 /// `public_key` is the caller's ephemeral session key — the daemon relays it
 /// and never sees the private half.
 pub async fn ssh_session(node: &str, public_key: &str, session_secs: u64) -> Result<SshGrant> {
+    ssh_session_for_user(node, public_key, session_secs, None).await
+}
+
+/// Ask the local daemon for a single-use SSH grant on `node`, optionally
+/// naming a target OS user (`mh ssh <user>@<device>`) for bridge authorization.
+pub async fn ssh_session_for_user(
+    node: &str,
+    public_key: &str,
+    session_secs: u64,
+    requested_account: Option<&str>,
+) -> Result<SshGrant> {
     let mut code = next_two_factor_code(node, None, 0);
     let mut attempt = 0;
     loop {
-        let (grant, refusal) =
-            ssh_session_once(node, public_key, session_secs, code.take()).await?;
+        let (grant, refusal) = ssh_session_once(
+            node,
+            public_key,
+            session_secs,
+            code.take(),
+            requested_account,
+        )
+        .await?;
         attempt += 1;
         match next_two_factor_code(node, refusal.as_deref(), attempt) {
             Some(c) => code = Some(c),
@@ -1856,6 +1917,7 @@ async fn ssh_session_once(
     public_key: &str,
     session_secs: u64,
     two_factor_code: Option<String>,
+    requested_account: Option<&str>,
 ) -> Result<(SshGrant, Option<String>)> {
     let mut client = localapi::connect().await.map_err(daemon_err)?;
     let req = localapi::Request::SshSession {
@@ -1864,6 +1926,10 @@ async fn ssh_session_once(
         session_secs,
         two_factor_code: two_factor_code.map(localapi::Secret),
         supports_shared_bridge: true,
+        requested_account: requested_account
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     };
     match client.request(&req).await.map_err(|e| anyhow!("{e}"))? {
         localapi::Response::SshSession {
@@ -3972,7 +4038,7 @@ fn print_devices(page: &localapi::DevicesPage, peers: &[PeerInfo], searched: boo
     let noun = if page.total == 1 { "device" } else { "devices" };
     println!();
     println!(
-        "page {} of {} · {} {noun} · overlay {} · acl {}{}",
+        "page {} of {} · {} {noun} · overlay {} · acl {}{}{}",
         page.page.max(1),
         page.total_pages.max(1),
         page.total,
@@ -3990,6 +4056,11 @@ fn print_devices(page: &localapi::DevicesPage, peers: &[PeerInfo], searched: boo
             String::new()
         } else {
             format!(" · org {}", page.org)
+        },
+        if page.superadmin_device {
+            " · superadmin device"
+        } else {
+            ""
         },
     );
     if let Some(hint) = devices_hint(page, searched) {
@@ -4086,12 +4157,31 @@ fn fmt_device_row(r: &localapi::DeviceRowLite, peer: Option<&PeerInfo>, name_w: 
             .filter(|o| !o.trim().is_empty())
             .map(|o| format!("from {o}"))
             .unwrap_or_else(|| DASH.to_string())
+    } else if r.is_cross_tenant {
+        r.owner_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("@{u}"))
+            .or_else(|| {
+                r.tenant_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| DASH.to_string())
     } else {
         r.magic_dns_fqdn
             .as_deref()
             .or(r.magic_dns_name.as_deref())
             .unwrap_or(DASH)
             .to_string()
+    };
+    let overlay_col = if r.is_cross_tenant {
+        DASH.to_string()
+    } else {
+        opt(r.overlay_ip.as_deref())
     };
     let conn = if r.is_self {
         "self".to_string()
@@ -4101,6 +4191,8 @@ fn fmt_device_row(r: &localapi::DeviceRowLite, peer: Option<&PeerInfo>, name_w: 
         } else {
             "shared".to_string()
         }
+    } else if r.is_cross_tenant {
+        "cross-org".to_string()
     } else {
         match peer {
             Some(p) => {
@@ -4131,7 +4223,7 @@ fn fmt_device_row(r: &localapi::DeviceRowLite, peer: Option<&PeerInfo>, name_w: 
         or_dash(&r.os),
         or_dash(&r.version),
         or_dash(&r.presence),
-        opt(r.overlay_ip.as_deref()),
+        overlay_col,
         dns,
     )
 }
@@ -6018,6 +6110,35 @@ mod display_name_tests {
         assert_eq!(
             resolve_ssh_selector_from_rows("Partner Desktop", Some(&rows)).unwrap(),
             "Partner Desktop"
+        );
+        // 5. Cross-tenant display names (even exact vs CI collision) stay verbatim for
+        //    authoritative server resolution and are never rewritten locally to `<tid>/<aid>`.
+        let cross_upper = DeviceRowLite {
+            kind: "agent".into(),
+            id: "65f000000000000000000301".into(),
+            tenant_id: Some("65f000000000000000000991".into()),
+            name: "foreign-a".into(),
+            display_name: Some("Lab".into()),
+            is_cross_tenant: true,
+            ..Default::default()
+        };
+        let cross_lower = DeviceRowLite {
+            kind: "agent".into(),
+            id: "65f000000000000000000302".into(),
+            tenant_id: Some("65f000000000000000000992".into()),
+            name: "foreign-b".into(),
+            display_name: Some("lab".into()),
+            is_cross_tenant: true,
+            ..Default::default()
+        };
+        let mixed = vec![cross_upper, cross_lower];
+        assert_eq!(
+            resolve_agent_selector_from_rows("Lab", Some(&mixed)).unwrap(),
+            "Lab"
+        );
+        assert_eq!(
+            resolve_ssh_selector_from_rows("Lab", Some(&mixed)).unwrap(),
+            "Lab"
         );
     }
 

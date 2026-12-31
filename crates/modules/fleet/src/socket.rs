@@ -1346,6 +1346,7 @@ async fn handle_agent_socket_with_agent(
         share_files_account: None,
         continues: None,
         silent_monitor: false,
+        superadmin_override: false,
     };
 
     // Phase A-1 — server-side receive-liveness, symmetric to the agent's
@@ -2374,14 +2375,45 @@ async fn handle_agent_exec_request(
         }
     };
 
-    // Target by hex id, else by device name — an operator types `winhost-a`,
-    // not an ObjectId.
-    let agent = match resolve_operator_target(state, &origin, &target).await {
-        Some(a) => a,
-        None => {
+    // Resolve target authoritatively: `<tid>/<aid>` -> complete own-tenant
+    // resolution (terminal on DB error or local ambiguity) -> cross-tenant
+    // fallback ONLY for verified superadmin management devices.
+    let agent = match resolve_operator_agent_target(
+        state,
+        &origin,
+        &target,
+        meshharbor_core::grants::Capability::Exec,
+    )
+    .await
+    {
+        Ok(TargetLookup::Found(a)) => a,
+        Ok(TargetLookup::Ambiguous(matches)) => {
+            let _ = reply_tx.try_send(fail(format_ambiguous_target(&target, &matches)));
+            return;
+        }
+        Ok(TargetLookup::NotFound) => {
             let _ = reply_tx.try_send(fail(format!("no device named {target:?} in this org")));
             return;
         }
+        Err(e) => {
+            let _ = reply_tx.try_send(fail(format!("could not resolve target {target:?}: {e}")));
+            return;
+        }
+    };
+    let Some(resolved_target_id) = agent.id else {
+        let _ = reply_tx.try_send(fail("target device is missing an id".into()));
+        return;
+    };
+    let Some(_inflight_guard) = InFlightOriginExecGuard::try_register(
+        origin_agent_id,
+        request_id.clone(),
+        agent.tenant_id,
+        resolved_target_id,
+    ) else {
+        let _ = reply_tx.try_send(fail(format!(
+            "request_id {request_id:?} is already in flight for this origin device"
+        )));
+        return;
     };
 
     // "<person> (via <device>)" — the consent prompt on the target names both
@@ -2450,11 +2482,38 @@ async fn handle_agent_exec_cancel(
             return;
         }
     };
-    let agent = match resolve_operator_target(state, &origin, &target).await {
-        Some(a) => a,
-        None => {
-            warn!(%origin_agent_id, %request_id, %target, "rc:rpc.cancel rejected: unknown target");
-            return;
+    let agent = if let Some((target_tid, target_aid)) =
+        lookup_inflight_origin_exec(origin_agent_id, &request_id)
+    {
+        match state.agents.find_live_in_tenant(target_tid, target_aid).await {
+            Ok(a) if a.status != AgentStatus::Quarantined => a,
+            _ => {
+                warn!(%origin_agent_id, %request_id, %target, "rc:rpc.cancel rejected: bound target no longer live");
+                return;
+            }
+        }
+    } else {
+        match resolve_operator_agent_target(
+            state,
+            &origin,
+            &target,
+            meshharbor_core::grants::Capability::Exec,
+        )
+        .await
+        {
+            Ok(TargetLookup::Found(a)) => a,
+            Ok(TargetLookup::NotFound) => {
+                warn!(%origin_agent_id, %request_id, %target, "rc:rpc.cancel rejected: unknown target");
+                return;
+            }
+            Ok(TargetLookup::Ambiguous(_)) => {
+                warn!(%origin_agent_id, %request_id, %target, "rc:rpc.cancel rejected: ambiguous target");
+                return;
+            }
+            Err(e) => {
+                warn!(%origin_agent_id, %request_id, %target, %e, "rc:rpc.cancel rejected: target lookup failed");
+                return;
+            }
         }
     };
     if let Err(err) = crate::agent_exec::authorize_and_cancel_from_origin(
@@ -2636,37 +2695,755 @@ async fn record_config_report(
     }
 }
 
-/// For explicitly linked platform administration only, an operator can
-/// qualify a target by its exact `organization/device` pair. A plain name or
-/// bare ID always resolves inside this enrollment (including Guest devices in
-/// the super-admin's home organization). Dispatch still checks origin, device
-/// policy and current grants independently.
-async fn resolve_operator_target(
+/// Process-local map binding an in-flight device-originated `RpcExecRequest`
+/// `(origin_agent_id, request_id)` to `(seq, target_tenant_id, target_agent_id)`
+/// so `RpcCancel` always targets the exact resolved device and overlapping
+/// duplicate requests cannot clobber or prematurely evict live bindings.
+type InFlightOriginExecMap = dashmap::DashMap<(ObjectId, String), (u64, ObjectId, ObjectId)>;
+
+static IN_FLIGHT_ORIGIN_EXECS: std::sync::OnceLock<InFlightOriginExecMap> =
+    std::sync::OnceLock::new();
+static IN_FLIGHT_ORIGIN_EXEC_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn inflight_origin_execs() -> &'static InFlightOriginExecMap {
+    IN_FLIGHT_ORIGIN_EXECS.get_or_init(dashmap::DashMap::new)
+}
+
+fn lookup_inflight_origin_exec(
+    origin_agent_id: ObjectId,
+    request_id: &str,
+) -> Option<(ObjectId, ObjectId)> {
+    inflight_origin_execs()
+        .get(&(origin_agent_id, request_id.to_string()))
+        .map(|entry| {
+            let (_, tid, aid) = *entry.value();
+            (tid, aid)
+        })
+}
+
+struct InFlightOriginExecGuard {
+    key: (ObjectId, String),
+    seq: u64,
+}
+
+impl InFlightOriginExecGuard {
+    fn try_register(
+        origin_agent_id: ObjectId,
+        request_id: String,
+        target_tenant_id: ObjectId,
+        target_agent_id: ObjectId,
+    ) -> Option<Self> {
+        let key = (origin_agent_id, request_id);
+        let seq = IN_FLIGHT_ORIGIN_EXEC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match inflight_origin_execs().entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => None,
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert((seq, target_tenant_id, target_agent_id));
+                Some(Self { key, seq })
+            }
+        }
+    }
+}
+
+impl Drop for InFlightOriginExecGuard {
+    fn drop(&mut self) {
+        inflight_origin_execs().remove_if(&self.key, |_, v| v.0 == self.seq);
+    }
+}
+
+/// One candidate device returned when a target selector matches multiple live
+/// devices and fails closed with disambiguation hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousTarget {
+    pub agent_id: ObjectId,
+    pub tenant_id: ObjectId,
+    pub name: String,
+    pub owner_label: String,
+}
+
+/// Result of authoritative operator target resolution (`mh exec`, `mh ssh`,
+/// `mh cp`, and `rc:rpc.cancel`).
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum TargetLookup {
+    Found(Agent),
+    NotFound,
+    Ambiguous(Vec<AmbiguousTarget>),
+}
+
+/// Format an immutable, copy-pasteable ambiguity error listing each matched
+/// candidate as `<owner>/<name> (<tenant_id>/<agent_id>)`.
+pub fn format_ambiguous_target(target: &str, matches: &[AmbiguousTarget]) -> String {
+    let hints: Vec<String> = matches
+        .iter()
+        .map(|m| {
+            if m.owner_label.trim().is_empty() {
+                format!("{} ({}/{})", m.name, m.tenant_id.to_hex(), m.agent_id.to_hex())
+            } else {
+                format!(
+                    "{}/{} ({}/{})",
+                    m.owner_label,
+                    m.name,
+                    m.tenant_id.to_hex(),
+                    m.agent_id.to_hex()
+                )
+            }
+        })
+        .collect();
+    format!(
+        "multiple devices match {target:?}: {} — qualify with `<owner>/<name>` or `<tenant_id>/<agent_id>`",
+        hints.join(", ")
+    )
+}
+
+#[derive(Clone)]
+struct CrossTenantMeta {
+    owner_label: String,
+    owner_username: Option<String>,
+    owner_email: Option<String>,
+    tenant_slug: Option<String>,
+    tenant_name: Option<String>,
+}
+
+fn to_ambiguous(agents: &[Agent], meta: &std::collections::HashMap<ObjectId, CrossTenantMeta>) -> Vec<AmbiguousTarget> {
+    let mut out: Vec<AmbiguousTarget> = agents
+        .iter()
+        .filter_map(|a| {
+            let aid = a.id?;
+            let owner_label = meta
+                .get(&aid)
+                .map(|m| m.owner_label.clone())
+                .unwrap_or_default();
+            Some(AmbiguousTarget {
+                agent_id: aid,
+                tenant_id: a.tenant_id,
+                name: a.name.clone(),
+                owner_label,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.owner_label
+            .to_ascii_lowercase()
+            .cmp(&b.owner_label.to_ascii_lowercase())
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.tenant_id.cmp(&b.tenant_id))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+    out
+}
+
+/// Pure complete own-tenant matching ladder (no 500-row cap, ambiguity is terminal).
+fn resolve_local_agent_candidates(
+    agents: &[Agent],
+    target: &str,
+    allow_guest: bool,
+) -> TargetLookup {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return TargetLookup::NotFound;
+    }
+    let live: Vec<&Agent> = agents
+        .iter()
+        .filter(|a| a.deleted_at.is_none() && a.status != AgentStatus::Quarantined)
+        .collect();
+    if let Ok(oid) = ObjectId::parse_str(trimmed) {
+        let mut id_hits: Vec<Agent> = live
+            .iter()
+            .copied()
+            .filter(|a| a.id == Some(oid) && (!a.is_guest || allow_guest))
+            .cloned()
+            .collect();
+        return match id_hits.len() {
+            0 => TargetLookup::NotFound,
+            1 => TargetLookup::Found(id_hits.remove(0)),
+            _ => TargetLookup::Ambiguous(to_ambiguous(&id_hits, &std::collections::HashMap::new())),
+        };
+    }
+
+    // Bare name/display_name lookup: exclude guests for non-superadmin, and
+    // prefer non-guest matches first even for superadmin so noisy guest names
+    // never shadow permanent own-tenant devices.
+    let pick = |pool: &[&Agent]| -> TargetLookup {
+        let exact: Vec<Agent> = pool
+            .iter()
+            .copied()
+            .filter(|a| a.name == trimmed)
+            .cloned()
+            .collect();
+        if exact.len() == 1 {
+            return TargetLookup::Found(exact.into_iter().next().unwrap());
+        }
+        if exact.len() > 1 {
+            return TargetLookup::Ambiguous(to_ambiguous(&exact, &std::collections::HashMap::new()));
+        }
+        let ci_name: Vec<Agent> = pool
+            .iter()
+            .copied()
+            .filter(|a| a.name.eq_ignore_ascii_case(trimmed))
+            .cloned()
+            .collect();
+        if ci_name.len() == 1 {
+            return TargetLookup::Found(ci_name.into_iter().next().unwrap());
+        }
+        if ci_name.len() > 1 {
+            return TargetLookup::Ambiguous(to_ambiguous(
+                &ci_name,
+                &std::collections::HashMap::new(),
+            ));
+        }
+        let exact_display: Vec<Agent> = pool
+            .iter()
+            .copied()
+            .filter(|a| a.display_name.as_deref().map(str::trim) == Some(trimmed))
+            .cloned()
+            .collect();
+        if exact_display.len() == 1 {
+            return TargetLookup::Found(exact_display.into_iter().next().unwrap());
+        }
+        if exact_display.len() > 1 {
+            return TargetLookup::Ambiguous(to_ambiguous(
+                &exact_display,
+                &std::collections::HashMap::new(),
+            ));
+        }
+        let ci_display: Vec<Agent> = pool
+            .iter()
+            .copied()
+            .filter(|a| {
+                a.display_name
+                    .as_deref()
+                    .is_some_and(|d| d.trim().eq_ignore_ascii_case(trimmed))
+            })
+            .cloned()
+            .collect();
+        match ci_display.len() {
+            0 => TargetLookup::NotFound,
+            1 => TargetLookup::Found(ci_display.into_iter().next().unwrap()),
+            _ => TargetLookup::Ambiguous(to_ambiguous(
+                &ci_display,
+                &std::collections::HashMap::new(),
+            )),
+        }
+    };
+
+    let non_guest: Vec<&Agent> = live.iter().copied().filter(|a| !a.is_guest).collect();
+    match pick(&non_guest) {
+        TargetLookup::NotFound if allow_guest => {
+            let guests: Vec<&Agent> = live.iter().copied().filter(|a| a.is_guest).collect();
+            pick(&guests)
+        }
+        other => other,
+    }
+}
+
+/// Pure cross-tenant matching ladder for verified superadmin management devices.
+///
+/// Order:
+/// - 3a: exact 24-hex `agent_id` (includes guests)
+/// - 3b: `<qualifier>/<device>` matching owner username/email/tenant slug/tenant id
+/// - 3c: bare exact `name` -> CI `name` -> CI `display_name` (EXCLUDES guests!)
+fn resolve_cross_tenant_candidates(
+    agents: &[Agent],
+    meta: &std::collections::HashMap<ObjectId, CrossTenantMeta>,
+    target: &str,
+) -> TargetLookup {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return TargetLookup::NotFound;
+    }
+    let live: Vec<&Agent> = agents
+        .iter()
+        .filter(|a| a.deleted_at.is_none() && a.status != AgentStatus::Quarantined)
+        .collect();
+
+    // 3a: exact 24-hex agent_id (includes guests)
+    if let Ok(oid) = ObjectId::parse_str(trimmed) {
+        let mut hits: Vec<Agent> = live
+            .iter()
+            .copied()
+            .filter(|a| a.id == Some(oid))
+            .cloned()
+            .collect();
+        return match hits.len() {
+            0 => TargetLookup::NotFound,
+            1 => TargetLookup::Found(hits.remove(0)),
+            _ => TargetLookup::Ambiguous(to_ambiguous(&hits, meta)),
+        };
+    }
+
+    // 3b: `<qualifier>/<device>`
+    if let Some((q_raw, dev_raw)) = trimmed.split_once('/') {
+        let q = q_raw.trim();
+        let dev = dev_raw.trim();
+        if q.is_empty() || dev.is_empty() {
+            return TargetLookup::NotFound;
+        }
+        let dev_oid = ObjectId::parse_str(dev).ok();
+        let qualifier_matches = |a: &Agent| -> bool {
+            if a.tenant_id.to_hex().eq_ignore_ascii_case(q) {
+                return true;
+            }
+            let Some(aid) = a.id else { return false };
+            let Some(m) = meta.get(&aid) else {
+                return false;
+            };
+            m.owner_username
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(q))
+                || m.owner_email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(q))
+                || m.tenant_slug
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(q))
+                || m.tenant_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(q))
+        };
+        let scoped: Vec<&Agent> = live
+            .iter()
+            .copied()
+            .filter(|a| qualifier_matches(a))
+            .collect();
+        if let Some(oid) = dev_oid {
+            let mut hits: Vec<Agent> = scoped
+                .iter()
+                .copied()
+                .filter(|a| a.id == Some(oid))
+                .cloned()
+                .collect();
+            return match hits.len() {
+                0 => TargetLookup::NotFound,
+                1 => TargetLookup::Found(hits.remove(0)),
+                _ => TargetLookup::Ambiguous(to_ambiguous(&hits, meta)),
+            };
+        }
+        let match_qualified_pool = |pool: &[&Agent]| -> TargetLookup {
+            let exact: Vec<Agent> = pool
+                .iter()
+                .copied()
+                .filter(|a| a.name == dev)
+                .cloned()
+                .collect();
+            if exact.len() == 1 {
+                return TargetLookup::Found(exact.into_iter().next().unwrap());
+            }
+            if exact.len() > 1 {
+                return TargetLookup::Ambiguous(to_ambiguous(&exact, meta));
+            }
+            let ci_name: Vec<Agent> = pool
+                .iter()
+                .copied()
+                .filter(|a| a.name.eq_ignore_ascii_case(dev))
+                .cloned()
+                .collect();
+            if ci_name.len() == 1 {
+                return TargetLookup::Found(ci_name.into_iter().next().unwrap());
+            }
+            if ci_name.len() > 1 {
+                return TargetLookup::Ambiguous(to_ambiguous(&ci_name, meta));
+            }
+            let exact_display: Vec<Agent> = pool
+                .iter()
+                .copied()
+                .filter(|a| a.display_name.as_deref().map(str::trim) == Some(dev))
+                .cloned()
+                .collect();
+            if exact_display.len() == 1 {
+                return TargetLookup::Found(exact_display.into_iter().next().unwrap());
+            }
+            if exact_display.len() > 1 {
+                return TargetLookup::Ambiguous(to_ambiguous(&exact_display, meta));
+            }
+            let ci_display: Vec<Agent> = pool
+                .iter()
+                .copied()
+                .filter(|a| {
+                    a.display_name
+                        .as_deref()
+                        .is_some_and(|d| d.trim().eq_ignore_ascii_case(dev))
+                })
+                .cloned()
+                .collect();
+            match ci_display.len() {
+                0 => TargetLookup::NotFound,
+                1 => TargetLookup::Found(ci_display.into_iter().next().unwrap()),
+                _ => TargetLookup::Ambiguous(to_ambiguous(&ci_display, meta)),
+            }
+        };
+        let non_guest: Vec<&Agent> = scoped.iter().copied().filter(|a| !a.is_guest).collect();
+        return match match_qualified_pool(&non_guest) {
+            TargetLookup::NotFound => {
+                // Qualified `<owner>/<device>` may explicitly target a guest
+                // discovered via `--access guest` (bare names still exclude guests).
+                let guests: Vec<&Agent> = scoped.iter().copied().filter(|a| a.is_guest).collect();
+                match_qualified_pool(&guests)
+            }
+            other => other,
+        };
+    }
+
+    // 3c: bare `name` (exact -> CI) -> bare `display_name` (CI), EXCLUDING guests!
+    let non_guest: Vec<&Agent> = live.iter().copied().filter(|a| !a.is_guest).collect();
+    let exact: Vec<Agent> = non_guest
+        .iter()
+        .copied()
+        .filter(|a| a.name == trimmed)
+        .cloned()
+        .collect();
+    if exact.len() == 1 {
+        return TargetLookup::Found(exact.into_iter().next().unwrap());
+    }
+    if exact.len() > 1 {
+        return TargetLookup::Ambiguous(to_ambiguous(&exact, meta));
+    }
+    let ci_name: Vec<Agent> = non_guest
+        .iter()
+        .copied()
+        .filter(|a| a.name.eq_ignore_ascii_case(trimmed))
+        .cloned()
+        .collect();
+    if ci_name.len() == 1 {
+        return TargetLookup::Found(ci_name.into_iter().next().unwrap());
+    }
+    if ci_name.len() > 1 {
+        return TargetLookup::Ambiguous(to_ambiguous(&ci_name, meta));
+    }
+    let exact_display: Vec<Agent> = non_guest
+        .iter()
+        .copied()
+        .filter(|a| a.display_name.as_deref().map(str::trim) == Some(trimmed))
+        .cloned()
+        .collect();
+    if exact_display.len() == 1 {
+        return TargetLookup::Found(exact_display.into_iter().next().unwrap());
+    }
+    if exact_display.len() > 1 {
+        return TargetLookup::Ambiguous(to_ambiguous(&exact_display, meta));
+    }
+    let ci_display: Vec<Agent> = non_guest
+        .iter()
+        .copied()
+        .filter(|a| {
+            a.display_name
+                .as_deref()
+                .is_some_and(|d| d.trim().eq_ignore_ascii_case(trimmed))
+        })
+        .cloned()
+        .collect();
+    match ci_display.len() {
+        0 => TargetLookup::NotFound,
+        1 => TargetLookup::Found(ci_display.into_iter().next().unwrap()),
+        _ => TargetLookup::Ambiguous(to_ambiguous(&ci_display, meta)),
+    }
+}
+
+/// Authoritative, ambiguity-aware target resolver shared by `mh exec`, `mh ssh`,
+/// `mh cp`, and `rc:rpc.cancel`.
+///
+/// Precedence:
+/// 1. Explicit `<24-hex-tid>/<24-hex-aid>` (cross-tenant strictly requires
+///    verified `superadmin_management_device_checked` + `grants::access(..., cap)`).
+/// 2. Complete own-tenant resolution via `list_all_active_for_tenant` (no 500-row
+///    cap; DB error or local ambiguity is TERMINAL and never falls through).
+/// 3. Cross-tenant fallback ONLY when step 2 returned `NotFound` AND the origin
+///    passes `superadmin_management_device_checked` (zero existence oracle for
+///    non-superadmin / non-management origins).
+pub async fn resolve_operator_agent_target(
     state: &FleetState,
     origin: &Agent,
     target: &str,
-) -> Option<Agent> {
-    use meshharbor_core::grants::{self, Capability};
+    cap: meshharbor_core::grants::Capability,
+) -> Result<TargetLookup, meshharbor_core::ApiError> {
+    use meshharbor_core::grants;
+    use meshharbor_services::dao::base::{DaoError, map_pg_err};
+    use sqlx::Row;
+
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Ok(TargetLookup::NotFound);
+    }
     let user = origin.owner_user_id;
-    let source = origin.id?;
-    if let Some((org, device)) = target
+    let Some(source) = origin.id else {
+        return Ok(TargetLookup::NotFound);
+    };
+
+    // Check superadmin management-device proof lazily and cache within this call.
+    let mut cached_superadmin: Option<Option<grants::platform::SuperadminDeviceProof>> = None;
+    async fn check_superadmin(
+        core: &meshharbor_core::Core,
+        user: ObjectId,
+        origin_tenant: ObjectId,
+        source: ObjectId,
+        slot: &mut Option<Option<grants::platform::SuperadminDeviceProof>>,
+    ) -> Result<bool, meshharbor_core::ApiError> {
+        if let Some(v) = *slot {
+            return Ok(v.is_some());
+        }
+        let proof = grants::platform::superadmin_management_device_checked(
+            core,
+            user,
+            origin_tenant,
+            source,
+        )
+        .await?;
+        *slot = Some(proof);
+        Ok(proof.is_some())
+    }
+
+    // 1. Explicit `<24-hex-tid>/<24-hex-aid>`
+    if let Some((org, device)) = trimmed
         .split_once('/')
         .filter(|(org, device)| org.len() == 24 && device.len() == 24)
+        && let (Ok(tid), Ok(aid)) = (ObjectId::parse_str(org), ObjectId::parse_str(device))
     {
-        let tid = ObjectId::parse_str(org).ok()?;
-        let aid = ObjectId::parse_str(device).ok()?;
-        if tid == origin.tenant_id
-            || !grants::platform::operator(&state.core, user, Some(source)).await
-            || grants::authority_tenant(&state.core, tid, user).ok()? != origin.tenant_id
-            || !grants::access(&state.core, tid, user, Some(source), aid)
-                .await
-                .allows(Capability::Exec)
-        {
-            return None;
+        if tid == origin.tenant_id {
+            match state.agents.find_live_in_tenant(tid, aid).await {
+                Ok(a) if a.status != AgentStatus::Quarantined => {
+                    if a.is_guest
+                        && !check_superadmin(
+                            &state.core,
+                            user,
+                            origin.tenant_id,
+                            source,
+                            &mut cached_superadmin,
+                        )
+                        .await?
+                    {
+                        return Ok(TargetLookup::NotFound);
+                    }
+                    return Ok(TargetLookup::Found(a));
+                }
+                Ok(_) | Err(DaoError::NotFound) => return Ok(TargetLookup::NotFound),
+                Err(e) => return Err(e.into()),
+            }
         }
-        return state.agents.find_live_in_tenant(tid, aid).await.ok();
+        if !check_superadmin(
+            &state.core,
+            user,
+            origin.tenant_id,
+            source,
+            &mut cached_superadmin,
+        )
+        .await?
+        {
+            return Ok(TargetLookup::NotFound);
+        }
+        if !grants::access(&state.core, tid, user, Some(source), aid)
+            .await
+            .allows(cap)
+        {
+            return Ok(TargetLookup::NotFound);
+        }
+        let target_tenant_active = state
+            .tenants
+            .find_by_id(tid)
+            .await
+            .is_ok_and(|t| t.deleted_at.is_none() && !t.is_archived);
+        if !target_tenant_active {
+            return Ok(TargetLookup::NotFound);
+        }
+        return match state.agents.find_live_in_tenant(tid, aid).await {
+            Ok(a) if a.status != AgentStatus::Quarantined => Ok(TargetLookup::Found(a)),
+            Ok(_) | Err(DaoError::NotFound) => Ok(TargetLookup::NotFound),
+            Err(e) => Err(e.into()),
+        };
     }
-    resolve_exec_target(state, origin.tenant_id, target).await
+
+    // 2. Complete own-tenant resolution FIRST (no 500-row cap; DB error or
+    //    local ambiguity is TERMINAL).
+    if let Ok(oid) = ObjectId::parse_str(trimmed) {
+        match state.agents.find_live_in_tenant(origin.tenant_id, oid).await {
+            Ok(a) if a.status != AgentStatus::Quarantined => {
+                if a.is_guest
+                    && !check_superadmin(
+                        &state.core,
+                        user,
+                        origin.tenant_id,
+                        source,
+                        &mut cached_superadmin,
+                    )
+                    .await?
+                {
+                    return Ok(TargetLookup::NotFound);
+                }
+                return Ok(TargetLookup::Found(a));
+            }
+            Ok(_) | Err(DaoError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        let local_agents = state
+            .agents
+            .list_all_active_for_tenant(origin.tenant_id)
+            .await?;
+        let allow_local_guest = local_agents.iter().any(|a| a.is_guest)
+            && check_superadmin(
+                &state.core,
+                user,
+                origin.tenant_id,
+                source,
+                &mut cached_superadmin,
+            )
+            .await
+            .unwrap_or(false);
+        match resolve_local_agent_candidates(&local_agents, trimmed, allow_local_guest) {
+            TargetLookup::Found(a) => return Ok(TargetLookup::Found(a)),
+            TargetLookup::Ambiguous(m) => return Ok(TargetLookup::Ambiguous(m)),
+            TargetLookup::NotFound => {}
+        }
+        // MagicDNS label lookup in own tenant (also terminal on DB error).
+        let node = meshharbor_services::dao::overlay_node::OverlayNodeDao::new(&state.core.db)
+            .find_live_agent_by_label(origin.tenant_id, trimmed)
+            .await?;
+        if let Some(node) = node
+            && let meshharbor_remote_control::models::NodeRef::Agent { agent_id } = node.node_ref
+        {
+            match state
+                .agents
+                .find_live_in_tenant(origin.tenant_id, agent_id)
+                .await
+            {
+                Ok(a) if a.status != AgentStatus::Quarantined => {
+                    if !a.is_guest
+                        || check_superadmin(
+                            &state.core,
+                            user,
+                            origin.tenant_id,
+                            source,
+                            &mut cached_superadmin,
+                        )
+                        .await?
+                    {
+                        return Ok(TargetLookup::Found(a));
+                    }
+                }
+                Ok(_) | Err(DaoError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    // 3. Cross-tenant fallback — ONLY for verified superadmin management devices.
+    //    Ordinary callers NEVER enter this block (zero existence oracle).
+    if !check_superadmin(
+        &state.core,
+        user,
+        origin.tenant_id,
+        source,
+        &mut cached_superadmin,
+    )
+    .await?
+    {
+        return Ok(TargetLookup::NotFound);
+    }
+
+    let active_foreign_tids: Vec<ObjectId> = sqlx::query_scalar(
+        "SELECT id FROM tenants WHERE deleted_at IS NULL AND NOT is_archived AND id <> $1",
+    )
+    .bind(origin.tenant_id)
+    .fetch_all(state.core.db.pool())
+    .await
+    .map_err(map_pg_err)?;
+    if active_foreign_tids.is_empty() {
+        return Ok(TargetLookup::NotFound);
+    }
+    let foreign_tenants = state.tenants.find_by_ids(&active_foreign_tids).await?;
+    let tenant_info: std::collections::HashMap<ObjectId, (String, String)> = foreign_tenants
+        .into_iter()
+        .filter_map(|t| Some((t.id?, (t.slug, t.name))))
+        .collect();
+
+    let foreign_agents: Vec<Agent> = state
+        .agents
+        .list_all_active()
+        .await?
+        .into_iter()
+        .filter(|a| {
+            a.deleted_at.is_none()
+                && a.status != AgentStatus::Quarantined
+                && tenant_info.contains_key(&a.tenant_id)
+        })
+        .collect();
+    if foreign_agents.is_empty() {
+        return Ok(TargetLookup::NotFound);
+    }
+
+    let owner_ids: Vec<ObjectId> = foreign_agents
+        .iter()
+        .map(|a| a.owner_user_id)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut owners: std::collections::HashMap<ObjectId, (Option<String>, Option<String>)> =
+        std::collections::HashMap::new();
+    let user_rows = sqlx::query(
+        "SELECT id, username, email FROM users WHERE id = ANY($1) AND deleted_at IS NULL",
+    )
+    .bind(&owner_ids)
+    .fetch_all(state.core.db.pool())
+    .await
+    .map_err(map_pg_err)?;
+    for ur in user_rows {
+        if let Ok(uid) = ur.try_get::<ObjectId, _>("id") {
+            let username: String = ur.try_get("username").unwrap_or_default();
+            let email: String = ur.try_get("email").unwrap_or_default();
+            owners.insert(
+                uid,
+                (
+                    (!username.trim().is_empty()).then_some(username),
+                    (!email.trim().is_empty()).then_some(email),
+                ),
+            );
+        }
+    }
+
+    let mut meta: std::collections::HashMap<ObjectId, CrossTenantMeta> =
+        std::collections::HashMap::with_capacity(foreign_agents.len());
+    for a in &foreign_agents {
+        let Some(aid) = a.id else { continue };
+        let (owner_username, owner_email) = owners
+            .get(&a.owner_user_id)
+            .cloned()
+            .unwrap_or((None, None));
+        let (tenant_slug, tenant_name) = tenant_info
+            .get(&a.tenant_id)
+            .map(|(s, n)| (Some(s.clone()), Some(n.clone())))
+            .unwrap_or((None, None));
+        let owner_label = owner_username
+            .clone()
+            .or_else(|| tenant_slug.clone())
+            .or_else(|| tenant_name.clone())
+            .unwrap_or_else(|| a.owner_user_id.to_hex());
+        meta.insert(
+            aid,
+            CrossTenantMeta {
+                owner_label,
+                owner_username,
+                owner_email,
+                tenant_slug,
+                tenant_name,
+            },
+        );
+    }
+
+    match resolve_cross_tenant_candidates(&foreign_agents, &meta, trimmed) {
+        TargetLookup::Found(agent) => {
+            let Some(aid) = agent.id else {
+                return Ok(TargetLookup::NotFound);
+            };
+            if !grants::access(&state.core, agent.tenant_id, user, Some(source), aid)
+                .await
+                .allows(cap)
+            {
+                return Ok(TargetLookup::NotFound);
+            }
+            Ok(TargetLookup::Found(agent))
+        }
+        other => Ok(other),
+    }
 }
 
 /// Resolve an exec target within one org: hex agent id first, then an
@@ -2676,52 +3453,22 @@ pub async fn resolve_exec_target(
     tenant_id: ObjectId,
     target: &str,
 ) -> Option<meshharbor_remote_control::models::Agent> {
-    // LIVE, like the by-name arm below, which searches the live listing: an
-    // id must not reach a device a name cannot (#1821).
-    if let Ok(oid) = ObjectId::parse_str(target)
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(oid) = ObjectId::parse_str(trimmed)
         && let Ok(a) = state.agents.find_live_in_tenant(tenant_id, oid).await
+        && a.status != AgentStatus::Quarantined
     {
         return Some(a);
     }
-    let page = state
-        .agents
-        .list_for_tenant(
-            tenant_id,
-            &meshharbor_services::dao::base::PaginationParams {
-                page: 1,
-                per_page: 500,
-                before: None,
-            },
-        )
-        .await
-        .ok()?;
-    let by_name = page
-        .items
-        .iter()
-        .find(|a| a.name == target)
-        .or_else(|| {
-            page.items
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(target))
-        })
-        // The admin's friendly label, which the device list shows over `name`.
-        .or_else(|| {
-            page.items.iter().find(|a| {
-                a.display_name
-                    .as_deref()
-                    .is_some_and(|d| d.eq_ignore_ascii_case(target))
-            })
-        })
-        .cloned();
-    if by_name.is_some() {
-        return by_name;
+    let agents = state.agents.list_all_active_for_tenant(tenant_id).await.ok()?;
+    if let TargetLookup::Found(a) = resolve_local_agent_candidates(&agents, trimmed, true) {
+        return Some(a);
     }
-    // The MagicDNS label, which `mh ping` resolves and `mh devices` lists:
-    // it stays when a re-enrollment (a promotion to the system service)
-    // changes the device's technical `name`, so the name an operator has
-    // always typed keeps working.
     let node = meshharbor_services::dao::overlay_node::OverlayNodeDao::new(&state.core.db)
-        .find_live_agent_by_label(tenant_id, target)
+        .find_live_agent_by_label(tenant_id, trimmed)
         .await
         .ok()
         .flatten()?;
@@ -2733,6 +3480,7 @@ pub async fn resolve_exec_target(
         .find_live_in_tenant(tenant_id, agent_id)
         .await
         .ok()
+        .filter(|a| a.status != AgentStatus::Quarantined)
 }
 
 /// The agent's measured regions ordered by RTT (nearest first) — the
@@ -6127,6 +6875,174 @@ mod relay_endpoint_unification_tests {
             );
             assert_eq!(lane.in_flight_bytes(), 0);
             assert_eq!(hub.agent_terminal_relay_accounted_bytes(agent), 0);
+        }
+    }
+
+    fn test_agent(tenant_id: ObjectId, name: &str, display_name: Option<&str>, is_guest: bool) -> Agent {
+        let now = meshharbor_id::now_ms_truncated();
+        let mut a: Agent = serde_json::from_value(serde_json::json!({
+            "tenant_id": tenant_id,
+            "owner_user_id": ObjectId::new(),
+            "name": name,
+            "machine_id": format!("m-{name}-{}", ObjectId::new().to_hex()),
+            "os": "linux",
+            "agent_version": "9.5.0",
+            "agent_token_hash": "hash",
+            "status": "online",
+            "last_seen_at": now,
+            "created_at": now,
+            "updated_at": now,
+        }))
+        .unwrap();
+        a.id = Some(ObjectId::new());
+        a.display_name = display_name.map(str::to_string);
+        a.is_guest = is_guest;
+        a
+    }
+
+    #[test]
+    fn operator_target_resolution_handles_large_own_fleet_ambiguity_and_cross_tenant_rules() {
+        let home_tid = ObjectId::new();
+        let foreign_tid_a = ObjectId::new();
+        let foreign_tid_b = ObjectId::new();
+
+        // >500 local agents: row #550 must still resolve cleanly (no 500-row cap!).
+        let mut local_fleet: Vec<Agent> = (0..560)
+            .map(|i| test_agent(home_tid, &format!("node-{i:04}"), None, false))
+            .collect();
+        let local_dup_1 = test_agent(home_tid, "SharedBox", None, false);
+        let local_dup_2 = test_agent(home_tid, "sharedbox", None, false);
+        let local_guest = test_agent(home_tid, "guest-local", None, true);
+        local_fleet.push(local_dup_1);
+        local_fleet.push(local_dup_2);
+        local_fleet.push(local_guest.clone());
+
+        match resolve_local_agent_candidates(&local_fleet, "node-0550", false) {
+            TargetLookup::Found(a) => assert_eq!(a.name, "node-0550"),
+            other => panic!("expected row 550 found, got {other:?}"),
+        }
+        // Local CI ambiguity is terminal (must NOT silently pick first or fall through).
+        match resolve_local_agent_candidates(&local_fleet, "SHAREDBOX", false) {
+            TargetLookup::Ambiguous(list) => assert_eq!(list.len(), 2),
+            other => panic!("expected local Ambiguous, got {other:?}"),
+        }
+        // Exact-case own-tenant match breaks CI tie cleanly.
+        match resolve_local_agent_candidates(&local_fleet, "SharedBox", false) {
+            TargetLookup::Found(a) => assert_eq!(a.name, "SharedBox"),
+            other => panic!("expected exact match SharedBox, got {other:?}"),
+        }
+        // Non-superadmin cannot resolve local guest by ID or name.
+        assert!(matches!(
+            resolve_local_agent_candidates(
+                &local_fleet,
+                &local_guest.id.unwrap().to_hex(),
+                false
+            ),
+            TargetLookup::NotFound
+        ));
+        assert!(matches!(
+            resolve_local_agent_candidates(
+                &local_fleet,
+                &local_guest.id.unwrap().to_hex(),
+                true
+            ),
+            TargetLookup::Found(_)
+        ));
+
+        // Cross-tenant matching matrix:
+        let foreign_a = test_agent(foreign_tid_a, "cs9242a", Some("Lab A"), false);
+        let foreign_b1 = test_agent(foreign_tid_a, "workstation", None, false);
+        let foreign_b2 = test_agent(foreign_tid_b, "workstation", None, false);
+        let foreign_guest = test_agent(foreign_tid_b, "guest-mac", None, true);
+        let foreign_all = vec![
+            foreign_a.clone(),
+            foreign_b1.clone(),
+            foreign_b2.clone(),
+            foreign_guest.clone(),
+        ];
+        let mut meta = std::collections::HashMap::new();
+        meta.insert(
+            foreign_a.id.unwrap(),
+            CrossTenantMeta {
+                owner_label: "chentaocao".into(),
+                owner_username: Some("chentaocao".into()),
+                owner_email: Some("ct@example.com".into()),
+                tenant_slug: Some("ct-org".into()),
+                tenant_name: Some("CT Org".into()),
+            },
+        );
+        meta.insert(
+            foreign_b1.id.unwrap(),
+            CrossTenantMeta {
+                owner_label: "alice".into(),
+                owner_username: Some("alice".into()),
+                owner_email: Some("alice@example.com".into()),
+                tenant_slug: Some("alice-org".into()),
+                tenant_name: Some("Alice Org".into()),
+            },
+        );
+        meta.insert(
+            foreign_b2.id.unwrap(),
+            CrossTenantMeta {
+                owner_label: "bob".into(),
+                owner_username: Some("bob".into()),
+                owner_email: Some("bob@example.com".into()),
+                tenant_slug: Some("bob-org".into()),
+                tenant_name: Some("Bob Org".into()),
+            },
+        );
+        meta.insert(
+            foreign_guest.id.unwrap(),
+            CrossTenantMeta {
+                owner_label: "bob".into(),
+                owner_username: Some("bob".into()),
+                owner_email: Some("bob@example.com".into()),
+                tenant_slug: Some("bob-org".into()),
+                tenant_name: Some("Bob Org".into()),
+            },
+        );
+
+        // Unique bare name resolves cross-tenant.
+        match resolve_cross_tenant_candidates(&foreign_all, &meta, "cs9242a") {
+            TargetLookup::Found(a) => assert_eq!(a.id, foreign_a.id),
+            other => panic!("expected cs9242a found, got {other:?}"),
+        }
+        // Ambiguous bare name fails closed with immutable `<owner>/<name> (<tid>/<aid>)` hints.
+        match resolve_cross_tenant_candidates(&foreign_all, &meta, "workstation") {
+            TargetLookup::Ambiguous(m) => {
+                assert_eq!(m.len(), 2);
+                let msg = format_ambiguous_target("workstation", &m);
+                assert!(msg.contains("alice/workstation"));
+                assert!(msg.contains("bob/workstation"));
+                assert!(msg.contains(&foreign_b1.id.unwrap().to_hex()));
+                assert!(msg.contains(&foreign_b2.id.unwrap().to_hex()));
+            }
+            other => panic!("expected Ambiguous for workstation, got {other:?}"),
+        }
+        // `<qualifier>/<device>` resolves cleanly by username, email, or tenant slug.
+        for q in ["bob/workstation", "bob@example.com/workstation", "bob-org/workstation"] {
+            match resolve_cross_tenant_candidates(&foreign_all, &meta, q) {
+                TargetLookup::Found(a) => assert_eq!(a.id, foreign_b2.id),
+                other => panic!("expected bob/workstation for {q}, got {other:?}"),
+            }
+        }
+        // Guests are EXCLUDED on bare name cross-tenant, but reachable by
+        // explicit `<qualifier>/<device>` or exact 24-hex ID.
+        assert!(matches!(
+            resolve_cross_tenant_candidates(&foreign_all, &meta, "guest-mac"),
+            TargetLookup::NotFound
+        ));
+        match resolve_cross_tenant_candidates(&foreign_all, &meta, "bob/guest-mac") {
+            TargetLookup::Found(a) => assert_eq!(a.id, foreign_guest.id),
+            other => panic!("expected guest-mac found by qualified bob/guest-mac, got {other:?}"),
+        }
+        match resolve_cross_tenant_candidates(
+            &foreign_all,
+            &meta,
+            &foreign_guest.id.unwrap().to_hex(),
+        ) {
+            TargetLookup::Found(a) => assert_eq!(a.id, foreign_guest.id),
+            other => panic!("expected guest-mac found by exact 24-hex id, got {other:?}"),
         }
     }
 }

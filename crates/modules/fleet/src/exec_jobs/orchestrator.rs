@@ -1788,6 +1788,7 @@ impl ExecAttemptTransport for FleetHubTransport {
                 env_bindings: None,
                 issued_at_unix_ms: Some(attempt_issued_ms),
                 expires_at_unix_ms: Some(attempt_expires_ms),
+                superadmin_override: is_padmin,
             };
             let started = self
                 .state
@@ -1825,6 +1826,7 @@ impl ExecAttemptTransport for FleetHubTransport {
                     .then(|| payload.env_bindings.clone()),
                 issued_at_unix_ms: Some(attempt_issued_ms),
                 expires_at_unix_ms: Some(attempt_expires_ms),
+                superadmin_override: is_padmin,
             };
             match self
                 .state

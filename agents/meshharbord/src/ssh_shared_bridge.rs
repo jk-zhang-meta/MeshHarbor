@@ -5,17 +5,35 @@ use meshharbor_id::ObjectId;
 #[cfg(feature = "ssh-server")]
 use meshharbor_remote_control::signaling::SharedSshSetup;
 use meshharbor_remote_control::signaling::{ClientMsg, RejectKind};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+const MAX_ACTIVE_TARGETS: usize = 64;
+const MAX_TARGET_TOMBSTONES: usize = 1024;
+const TARGET_TOMBSTONE_TTL: Duration = Duration::from_secs(300);
+/// Maximum time a prepared, unattached bridge target may occupy an active slot
+/// before being reaped into tombstones (prevents registry exhaustion when setup
+/// succeeds but initial WebRTC/lease attachment never completes and the server's
+/// best-effort terminate frame is lost).
+const PRE_ATTACH_TTL: Duration = Duration::from_secs(30);
+
 struct Target {
     cancel: CancellationToken,
+    created_at: Instant,
+    attached: bool,
     #[cfg(feature = "ssh-server")]
     stream: Option<crate::ssh_shared_stream::SharedSshStream>,
 }
 #[derive(Default)]
 pub struct SharedSshTargets {
     entries: HashMap<ObjectId, Target>,
+    tombstones: HashMap<ObjectId, Instant>,
+    tombstone_order: VecDeque<(ObjectId, Instant)>,
 }
 impl Drop for SharedSshTargets {
     fn drop(&mut self) {
@@ -25,8 +43,54 @@ impl Drop for SharedSshTargets {
     }
 }
 impl SharedSshTargets {
+    fn prune_tombstones(&mut self, now: Instant) {
+        while let Some(&(sid, at)) = self.tombstone_order.front() {
+            let expired = now.saturating_duration_since(at) >= TARGET_TOMBSTONE_TTL;
+            if !expired && self.tombstones.len() <= MAX_TARGET_TOMBSTONES {
+                break;
+            }
+            self.tombstone_order.pop_front();
+            if self.tombstones.get(&sid).copied() == Some(at) {
+                self.tombstones.remove(&sid);
+            }
+        }
+    }
+
+    fn record_tombstone(&mut self, sid: ObjectId, now: Instant) {
+        self.tombstones.insert(sid, now);
+        self.tombstone_order.push_back((sid, now));
+        self.prune_tombstones(now);
+    }
+
+    fn is_tombstoned(&self, sid: ObjectId, now: Instant) -> bool {
+        self.tombstones
+            .get(&sid)
+            .is_some_and(|at| now.saturating_duration_since(*at) < TARGET_TOMBSTONE_TTL)
+    }
+
+    fn sweep_cancelled_entries(&mut self, now: Instant) {
+        let dead_ids: Vec<ObjectId> = self
+            .entries
+            .iter()
+            .filter_map(|(sid, t)| {
+                let stale_unattached =
+                    !t.attached && now.saturating_duration_since(t.created_at) >= PRE_ATTACH_TTL;
+                (t.cancel.is_cancelled() || stale_unattached).then_some(*sid)
+            })
+            .collect();
+        for sid in dead_ids {
+            #[cfg_attr(not(feature = "ssh-server"), allow(unused_mut))]
+            if let Some(mut t) = self.entries.remove(&sid) {
+                t.cancel.cancel();
+                #[cfg(feature = "ssh-server")]
+                t.stream.take();
+                self.record_tombstone(sid, now);
+            }
+        }
+    }
+
     pub fn contains(&self, sid: ObjectId) -> bool {
-        self.entries.contains_key(&sid)
+        self.entries.contains_key(&sid) || self.is_tombstoned(sid, Instant::now())
     }
     #[cfg(feature = "ssh-server")]
     pub fn note(
@@ -36,8 +100,14 @@ impl SharedSshTargets {
         cfg: &crate::config::AgentConfig,
         services: crate::ssh::SessionServices,
     ) -> bool {
-        if self.entries.len() >= 64
+        let now = Instant::now();
+        self.prune_tombstones(now);
+        if self.entries.len() >= MAX_ACTIVE_TARGETS {
+            self.sweep_cancelled_entries(now);
+        }
+        if self.entries.len() >= MAX_ACTIVE_TARGETS
             || self.entries.contains_key(&sid)
+            || self.is_tombstoned(sid, now)
             || setup.device_id.to_hex() != cfg.agent_id
         {
             return false;
@@ -64,6 +134,8 @@ impl SharedSshTargets {
                 expires_at_ms: setup.expires_at_ms,
                 session_secs: setup.session_secs,
                 shared_policy,
+                superadmin_override: setup.superadmin_override,
+                allow_file_transfer: setup.allow_file_transfer,
             };
             let Ok(stream) =
                 crate::ssh_shared_stream::SharedSshStream::prepare(cfg, services, spec)
@@ -74,6 +146,8 @@ impl SharedSshTargets {
                 sid,
                 Target {
                     cancel: CancellationToken::new(),
+                    created_at: now,
+                    attached: false,
                     stream: Some(stream),
                 },
             );
@@ -86,10 +160,12 @@ impl SharedSshTargets {
         }
     }
     pub fn end(&mut self, sid: ObjectId) {
-        if let Some(t) = self.entries.get_mut(&sid) {
+        #[cfg_attr(not(feature = "ssh-server"), allow(unused_mut))]
+        if let Some(mut t) = self.entries.remove(&sid) {
             t.cancel.cancel();
             #[cfg(feature = "ssh-server")]
             t.stream.take();
+            self.record_tombstone(sid, Instant::now());
         }
     }
     pub fn stop(
@@ -121,6 +197,7 @@ impl SharedSshTargets {
             && !t.cancel.is_cancelled()
             && let Some(stream) = t.stream.take()
         {
+            t.attached = true;
             let cancel = t.cancel.clone();
             tokio::spawn(async move {
                 match stream.socket_pair(cancel).await {
@@ -239,6 +316,8 @@ mod tests {
                 + 60_000,
             session_secs: 60,
             return_context: None,
+            superadmin_override: false,
+            allow_file_transfer: false,
         };
         let (work_tx, _work_rx) = mpsc::channel(16);
         let services = crate::ssh::SessionServices {
@@ -432,5 +511,66 @@ mod tests {
             .unwrap();
         target.close().await;
         drain.abort();
+    }
+
+    #[test]
+    fn shared_ssh_targets_sweeps_cancelled_entries_into_tombstones() {
+        let mut targets = SharedSshTargets::default();
+        let mut cancelled_sids = Vec::new();
+        let now = Instant::now();
+        for _ in 0..70 {
+            let sid = ObjectId::new();
+            let tok = CancellationToken::new();
+            tok.cancel();
+            targets.entries.insert(
+                sid,
+                super::Target {
+                    cancel: tok,
+                    created_at: now,
+                    attached: true,
+                    #[cfg(feature = "ssh-server")]
+                    stream: None,
+                },
+            );
+            cancelled_sids.push(sid);
+        }
+        targets.sweep_cancelled_entries(now);
+        assert_eq!(targets.entries.len(), 0);
+        for sid in cancelled_sids {
+            assert!(
+                targets.contains(sid),
+                "swept cancelled session must remain tombstoned against replay"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_ssh_targets_sweeps_stale_unattached_entries_into_tombstones() {
+        let mut targets = SharedSshTargets::default();
+        let mut stale_sids = Vec::new();
+        let now = Instant::now();
+        let expired_at = now.checked_sub(PRE_ATTACH_TTL + Duration::from_secs(1)).unwrap_or(now);
+        for _ in 0..70 {
+            let sid = ObjectId::new();
+            targets.entries.insert(
+                sid,
+                super::Target {
+                    cancel: CancellationToken::new(),
+                    created_at: expired_at,
+                    attached: false,
+                    #[cfg(feature = "ssh-server")]
+                    stream: None,
+                },
+            );
+            stale_sids.push(sid);
+        }
+        targets.sweep_cancelled_entries(now);
+        assert_eq!(targets.entries.len(), 0);
+        for sid in stale_sids {
+            assert!(
+                targets.contains(sid),
+                "swept stale unattached target must remain tombstoned against replay"
+            );
+        }
     }
 }

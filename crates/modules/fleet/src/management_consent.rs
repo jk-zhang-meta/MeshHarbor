@@ -454,25 +454,43 @@ async fn target_is_manageable(state: &FleetState, agent_id: ObjectId) -> bool {
 }
 
 /// Super-admin direct management authority:
-/// - When `management_domain` is configured: strictly requires the configured
-///   administrator acting from a pinned live management device (`origin`) OR an
-///   active confirmed management browser (`platform::still_active`), targeting
-///   any live non-quarantined device in an active tenant (including Guest
-///   devices and other accounts' devices — no per-device opt-in required).
-/// - When `management_domain` is unset: delegates to `legacy_operator` plus the
-///   same live-target check.
+/// - When `origin = Some(origin_agent_id)`: ALWAYS verifies via the canonical
+///   `superadmin_management_device_checked` predicate (enforcing both managed
+///   domain pinning and unmanaged fail-closed `management_grants` rules).
+/// - When `origin = None` (browser): requires `grants::platform::operator` in
+///   managed deployments or `legacy_operator` when `management_domain` is unset.
+/// - Always requires a live, non-quarantined target in an active tenant.
 pub async fn operator(
     state: &FleetState,
     agent_id: ObjectId,
     user_id: ObjectId,
     origin: Option<ObjectId>,
 ) -> bool {
-    if state.core.settings.auth.management_domain.is_none() {
-        return legacy_operator(state, agent_id, user_id).await
-            && target_is_manageable(state, agent_id).await;
+    if !target_is_manageable(state, agent_id).await {
+        return false;
     }
-    grants::platform::operator(&state.core, user_id, origin).await
-        && target_is_manageable(state, agent_id).await
+    if let Some(origin_agent_id) = origin {
+        let Ok(origin_agent) = state.agents.find_by_id(origin_agent_id).await else {
+            return false;
+        };
+        if origin_agent.deleted_at.is_some() || origin_agent.owner_user_id != user_id {
+            return false;
+        }
+        return matches!(
+            grants::platform::superadmin_management_device_checked(
+                &state.core,
+                user_id,
+                origin_agent.tenant_id,
+                origin_agent_id,
+            )
+            .await,
+            Ok(Some(_))
+        );
+    }
+    if state.core.settings.auth.management_domain.is_none() {
+        return legacy_operator(state, agent_id, user_id).await;
+    }
+    grants::platform::operator(&state.core, user_id, None).await
 }
 
 pub async fn get(

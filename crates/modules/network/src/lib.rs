@@ -898,6 +898,10 @@ impl Module for NetworkState {
             )
             .route("/device-shares/{id}/ssh", get(shared_ssh::metadata))
             .route("/device-shares/{id}/ssh/ws", get(shared_ssh::connect))
+            .route(
+                "/superadmin/devices/{device_id}/ssh/ws",
+                get(shared_ssh::connect_superadmin),
+            )
             .nest("/tenant/{tenant_id}/agent", agent)
             .nest("/tenant/{tenant_id}/tunnel-client", tunnel_client)
             .nest("/tenant/{tenant_id}/tunnel-policy", tunnel_policy)

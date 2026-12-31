@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tunnel_core::localapi::LocalSharedSshBridge;
+use tunnel_core::localapi::{LocalSharedSshBridge, LocalSshBridgeKind};
 
 const RETURN_CONTEXT_ENV: &str = "MESHHARBOR_RETURN_CONTEXT";
 const RETURN_SERVER_ENV: &str = "MESHHARBOR_RETURN_SERVER";
@@ -52,8 +52,8 @@ fn validate_share_account(account: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
-/// Start the isolated single-device shared-SSH WebSocket + WebRTC carrier and
-/// return its loopback listener address (bound to `127.0.0.1:<ephemeral>`).
+/// Start the isolated single-device SSH WebSocket + WebRTC carrier (share or
+/// superadmin bridge) and return its loopback listener address (`127.0.0.1:<ephemeral>`).
 pub(crate) async fn open_bridge_listener(
     host_pubkey: &str,
     bridge: LocalSharedSshBridge,
@@ -61,14 +61,31 @@ pub(crate) async fn open_bridge_listener(
     session_secs: u64,
 ) -> Result<(SocketAddr, BridgeTransportGuard)> {
     let _ = validate_host_pubkey(host_pubkey)?;
-    let share = meshharbor_id::ObjectId::parse_str(&bridge.share_id)
-        .context("server returned an invalid share ID")?;
     let agent = meshharbor_id::ObjectId::parse_str(&bridge.device_id)
-        .context("server returned an invalid shared device ID")?;
+        .context("server returned an invalid bridge device ID")?;
+    let target = match bridge.kind {
+        LocalSshBridgeKind::Share => {
+            let share_id = meshharbor_id::ObjectId::parse_str(&bridge.share_id)
+                .context("server returned an invalid share ID")?;
+            crate::forward::BridgeWsTarget::Share { share_id }
+        }
+        LocalSshBridgeKind::Superadmin => {
+            let tid_raw = bridge
+                .target_tenant_id
+                .as_deref()
+                .context("server omitted target_tenant_id for superadmin SSH bridge")?;
+            let target_tenant_id = meshharbor_id::ObjectId::parse_str(tid_raw)
+                .context("server returned an invalid target_tenant_id for superadmin SSH bridge")?;
+            crate::forward::BridgeWsTarget::Superadmin {
+                device_id: agent,
+                target_tenant_id,
+            }
+        }
+    };
     let (ready, rx) = tokio::sync::oneshot::channel();
     let ready = Arc::new(Mutex::new(Some(ready)));
     let hook: tunnel_core::driver::ListeningHook = Arc::new(move |addr| {
-        if let Some(tx) = ready.lock().expect("shared SSH ready mutex").take() {
+        if let Some(tx) = ready.lock().expect("SSH bridge ready mutex").take() {
             let _ = tx.send(addr);
         }
     });
@@ -77,7 +94,7 @@ pub(crate) async fn open_bridge_listener(
         crate::forward::run_shared_ssh_transport(
             bridge.server_url,
             bridge.token,
-            share,
+            target,
             public,
             session_secs,
             agent,
@@ -88,23 +105,23 @@ pub(crate) async fn open_bridge_listener(
     let addr = tokio::select! {
         ready = tokio::time::timeout(Duration::from_secs(20), rx) => {
             ready
-                .context("shared SSH tunnel setup timeout")?
-                .context("shared SSH listener never became ready")?
+                .context("SSH bridge tunnel setup timeout")?
+                .context("SSH bridge listener never became ready")?
         }
         result = &mut transport.0 => {
-            let _ = result.context("shared SSH transport task")??;
-            bail!("shared SSH transport ended before it was ready");
+            let _ = result.context("SSH bridge transport task")??;
+            bail!("SSH bridge transport ended before it was ready");
         }
     };
     if addr.ip() != std::net::Ipv4Addr::LOCALHOST || addr.port() == 0 {
-        bail!("Unexpected shared SSH listener address");
+        bail!("Unexpected SSH bridge listener address");
     }
     Ok((addr, transport))
 }
 
 /// Run an interactive or command SSH session over an isolated cross-account
-/// shared-SSH bridge ticket using a fresh ephemeral Ed25519 key and pinned
-/// system `ssh`.
+/// share or cross-tenant superadmin bridge ticket using a fresh ephemeral
+/// Ed25519 key and pinned system `ssh`.
 pub(crate) async fn run_bridge(
     host_pubkey: &str,
     bridge: LocalSharedSshBridge,
@@ -113,14 +130,35 @@ pub(crate) async fn run_bridge(
     force_tty: bool,
     args: &[String],
 ) -> Result<i32> {
-    let account = validate_share_account(&bridge.account)?.to_owned();
-    if let Some(user) = requested_user
-        && user != account
-    {
-        bail!(
-            "this shared device is restricted to account `{account}`; omit `{user}@` or use `{account}@<device>`"
-        );
-    }
+    let account = match bridge.kind {
+        LocalSshBridgeKind::Share => {
+            let acc = validate_share_account(&bridge.account)?.to_owned();
+            if let Some(user) = requested_user
+                && user != acc
+            {
+                bail!(
+                    "this shared device is restricted to account `{acc}`; omit `{user}@` or use `{acc}@<device>`"
+                );
+            }
+            acc
+        }
+        LocalSshBridgeKind::Superadmin => {
+            if !bridge.account.trim().is_empty() {
+                let acc = validate_share_account(&bridge.account)?.to_owned();
+                if let Some(user) = requested_user
+                    && user != acc
+                {
+                    bail!(
+                        "this bridge session is bound to account `{acc}`; omit `{user}@` or use `{acc}@<device>`"
+                    );
+                }
+                acc
+            } else {
+                let desired = requested_user.unwrap_or(crate::sshcmd::SSH_USER);
+                validate_share_account(desired)?.to_owned()
+            }
+        }
+    };
     let host = validate_host_pubkey(host_pubkey)?;
     let public = key.public_key().to_openssh()?;
     // Pass 0 for `session_secs`: the server already clamped and signed the
@@ -282,9 +320,11 @@ mod tests {
         let key = crate::sshcmd::mint_session_key().unwrap();
         let public = key.public_key().to_openssh().unwrap();
         let mk_bridge = |account: &str| LocalSharedSshBridge {
+            kind: LocalSshBridgeKind::Share,
             server_url: "https://example.invalid".into(),
             share_id: meshharbor_id::ObjectId::new().to_hex(),
             device_id: meshharbor_id::ObjectId::new().to_hex(),
+            target_tenant_id: None,
             account: account.into(),
             token: "tok".into(),
         };

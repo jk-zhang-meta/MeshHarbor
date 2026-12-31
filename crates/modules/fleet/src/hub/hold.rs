@@ -490,6 +490,7 @@ mod tests {
             share_files_account: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         }
     }
 

@@ -1050,6 +1050,7 @@ fn query_params(q: &DevicesQuery) -> Result<Vec<(&'static str, String)>, Upstrea
         ("access", &q.access),
         ("os", &q.os),
         ("role", &q.role),
+        ("scope", &q.scope),
     ] {
         if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
             if v.len() > MAX_KEY_LEN {
@@ -1361,6 +1362,7 @@ pub(crate) fn devices_page_from_server(page: VisibleDevicesPage, org: &str) -> D
         self_node_id,
         org_name,
         facets,
+        superadmin_device,
     } = page;
     DevicesPage {
         org: org.to_string(),
@@ -1374,6 +1376,7 @@ pub(crate) fn devices_page_from_server(page: VisibleDevicesPage, org: &str) -> D
         self_node_id,
         org_name,
         facets: facets.map(facets_from_server),
+        superadmin_device,
     }
 }
 
@@ -1428,6 +1431,11 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         is_relay,
         gpu_server,
         is_outdated,
+        is_cross_tenant,
+        tenant_id,
+        tenant_name,
+        owner_username,
+        owner_display_name,
     } = row;
     DeviceRowLite {
         kind,
@@ -1477,6 +1485,11 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         is_relay,
         gpu_server,
         is_outdated,
+        is_cross_tenant,
+        tenant_id,
+        tenant_name,
+        owner_username,
+        owner_display_name,
     }
 }
 
@@ -1547,6 +1560,11 @@ mod tests {
             is_relay: true,
             gpu_server: true,
             is_outdated: true,
+            is_cross_tenant: true,
+            tenant_id: Some("6b2124830c89c89734166700".into()),
+            tenant_name: Some("Other Org".into()),
+            owner_username: Some("alice".into()),
+            owner_display_name: Some("Alice".into()),
         }
     }
 
@@ -1608,6 +1626,11 @@ mod tests {
                 is_relay: true,
                 gpu_server: true,
                 is_outdated: true,
+                is_cross_tenant: true,
+                tenant_id: Some("6b2124830c89c89734166700".into()),
+                tenant_name: Some("Other Org".into()),
+                owner_username: Some("alice".into()),
+                owner_display_name: Some("Alice".into()),
             }
         );
         assert_eq!(
@@ -1666,6 +1689,7 @@ mod tests {
                     count: 6,
                 }],
             }),
+            superadmin_device: true,
         };
         let lite = devices_page_from_server(page.clone(), "acme");
         assert_eq!(lite.org_name.as_deref(), Some("Example Org"));
@@ -2076,6 +2100,7 @@ mod tests {
             self_node_id: Some("aaaaaaaaaaaaaaaaaaaaaaaa".into()),
             org_name: None,
             facets: None,
+            superadmin_device: false,
         })
         .unwrap()
     }
@@ -2110,6 +2135,7 @@ mod tests {
             os: Some("linux".into()),
             role: Some("vpn".into()),
             tag: Some("prod".into()),
+            scope: None,
         };
         // The primary, asked for by its empty label.
         match view.devices("", &q).await {

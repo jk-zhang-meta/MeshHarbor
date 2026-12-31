@@ -51,6 +51,8 @@ async fn check(already_open: bool) {
             + 60_000,
         session_secs: 60,
         return_context: None,
+        superadmin_override: false,
+        allow_file_transfer: false,
     };
     let root = tempfile::tempdir().unwrap();
     let services = crate::ssh::SessionServices {

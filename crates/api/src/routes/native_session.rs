@@ -645,19 +645,33 @@ pub async fn handoff_issue(
         &spec,
     ) {
         (None, None, _) => None,
-        (Some(code), None, TargetSpec::Remote { tenant_id, .. }) => Some((*tenant_id, Ok(code))),
-        (None, Some(token), TargetSpec::Remote { tenant_id, .. }) => Some((*tenant_id, Err(token))),
+        (
+            Some(code),
+            None,
+            TargetSpec::Remote {
+                tenant_id,
+                agent_id,
+            },
+        ) => Some((*tenant_id, *agent_id, Ok(code))),
+        (
+            None,
+            Some(token),
+            TargetSpec::Remote {
+                tenant_id,
+                agent_id,
+            },
+        ) => Some((*tenant_id, *agent_id, Err(token))),
         _ => {
             return Err(ApiError::BadRequest(
                 "one pairing_code or pairing_token is accepted, for a remote target only".into(),
             ));
         }
     };
-    // (organization, token, minted by this request)
+    // (home_tenant_id, token, minted_by_this_request, staged_remote_scope, target_tid, target_aid)
     let pairing = match asked {
         None => None,
-        Some((tid, asked)) => {
-            let tid = grants::authority_tenant(&state.core, tid, user_id)?;
+        Some((target_tid, target_aid, asked)) => {
+            let auth_tid = grants::authority_tenant(&state.core, target_tid, user_id)?;
             // Keyed on the authenticated account alone: the organization is
             // still the caller's claim here. Not a 403, which the Desktop
             // reads as "pair and ask again".
@@ -668,24 +682,58 @@ pub async fn handoff_issue(
             }
             match asked {
                 Ok(code) => {
-                    let (token, _, _) =
-                        grants::pairing::redeem(&state.core, tid, user_id, code).await?;
-                    Some((tid, token, true))
+                    let redeemed = grants::pairing::redeem_with_optional_remote_scope(
+                        &state.core,
+                        auth_tid,
+                        user_id,
+                        code,
+                        target_tid,
+                        target_aid,
+                        native_sid,
+                    )
+                    .await?;
+                    Some((
+                        redeemed.home_tenant_id,
+                        redeemed.token,
+                        true,
+                        redeemed.remote_scope_staged,
+                        target_tid,
+                        target_aid,
+                    ))
                 }
-                Err(token) if pairing_token_shaped(token) => Some((tid, token.to_owned(), false)),
+                Err(token) if pairing_token_shaped(token) => Some((
+                    auth_tid,
+                    token.to_owned(),
+                    false,
+                    false,
+                    target_tid,
+                    target_aid,
+                )),
                 Err(_) => return Err(grants::denied()),
             }
         }
     };
     let proof = pairing
         .as_ref()
-        .map(|(tid, token, _)| grants::browser_for_token(*tid, token));
-    // A refused or unstored handoff never leaves behind the pairing it minted.
+        .map(|(home_tid, token, _, staged_remote_scope, _, _)| {
+            if *staged_remote_scope {
+                grants::browser_for_remote_handoff_stage(*home_tid, token, native_sid)
+            } else {
+                grants::browser_for_token(*home_tid, token)
+            }
+        });
+    // A refused or unstored handoff never leaves behind the pairing or any
+    // staged target-scoped record it minted.
     let unpair = async |state: &AppState| {
-        if let (Some((tid, _, true)), Some(proof)) = (&pairing, &proof) {
-            let _ = grants::with_browser(
-                Some(proof.clone()),
-                grants::pairing::revoke(&state.core, *tid, user_id),
+        if let Some((home_tid, token, true, _, target_tid, target_aid)) = &pairing {
+            let _ = grants::pairing::revoke_handoff_pairing(
+                &state.core,
+                *home_tid,
+                user_id,
+                token,
+                *target_tid,
+                *target_aid,
+                native_sid,
             )
             .await;
         }
@@ -728,7 +776,7 @@ pub async fn handoff_issue(
         ticket,
         post_url: format!("{frontend_base}/api/native/handoff/consume"),
         expires_in: HANDOFF_TTL_SECS,
-        pairing_token: pairing.map(|(_, token, _)| token),
+        pairing_token: pairing.map(|(_, token, _, _, _, _)| token),
     };
     Ok((StatusCode::OK, no_store_headers(), Json(body)).into_response())
 }
@@ -788,20 +836,71 @@ pub async fn handoff_consume(
     meshharbor_core::admission::authorize_claims(&state.core, &claims).await?;
 
     let spec = TargetSpec::from_row(&row)?;
-    let pairing = match (form.pairing_token.as_deref(), &spec) {
-        (None, _) => None,
-        (Some(token), TargetSpec::Remote { tenant_id, .. }) => Some((
-            grants::authority_tenant(&state.core, *tenant_id, row.user_id)?,
-            token,
-        )),
+    let (pairing, promoted_remote_scope) = match (form.pairing_token.as_deref(), &spec) {
+        (None, _) => (None, None),
+        (
+            Some(token),
+            TargetSpec::Remote {
+                tenant_id,
+                agent_id,
+            },
+        ) => {
+            let auth_tid = grants::authority_tenant(&state.core, *tenant_id, row.user_id)?;
+            let promoted = grants::pairing::promote_remote_scope(
+                &state.core,
+                auth_tid,
+                row.user_id,
+                token,
+                *tenant_id,
+                *agent_id,
+                row.native_sid,
+            )
+            .await?;
+            match promoted {
+                Some((home_tid, scope_token, scope_ttl)) => (
+                    Some((home_tid, token)),
+                    Some((home_tid, *tenant_id, *agent_id, scope_token, scope_ttl)),
+                ),
+                None => (Some((auth_tid, token)), None),
+            }
+        }
         (Some(_), _) => {
             return Err(ApiError::Unauthorized("Invalid handoff pairing".into()));
         }
     };
-    let proof = pairing.map(|(tid, token)| grants::browser_for_token(tid, token));
-    verify_target_as(&state, row.user_id, &spec, proof.clone()).await?;
+    let proof = pairing.map(|(tid, token)| {
+        grants::browser_for_token_with_remote_scope(
+            tid,
+            token,
+            promoted_remote_scope
+                .as_ref()
+                .map(|(_, target_tid, target_aid, scope_token, _)| {
+                    (*target_tid, *target_aid, scope_token.as_str())
+                }),
+            Some(row.native_sid),
+        )
+    });
+    if let Err(err) = verify_target_as(&state, row.user_id, &spec, proof.clone()).await {
+        if let Some((home_tid, target_tid, target_aid, ref scope_token, _)) =
+            promoted_remote_scope
+        {
+            let _ = grants::pairing::revoke_promoted_remote_scope(
+                &state.core,
+                home_tid,
+                row.user_id,
+                target_tid,
+                target_aid,
+                row.native_sid,
+                scope_token,
+            )
+            .await;
+        }
+        return Err(err);
+    }
     // The cookie is set only for a pairing that resolves for this account and
-    // organization right now, and never outlives it.
+    // organization right now, and never outlives it. Target-scoped remote
+    // handoffs additionally receive `__Secure-mh_remote_scope-<tid>-<aid>`
+    // (NEVER ambient `__Secure-mh_platform`!).
     let pairing_cookie = match pairing {
         Some((tid, token)) => {
             grants::with_browser(proof, async {
@@ -816,6 +915,11 @@ pub async fn handoff_consume(
         }
         None => None,
     };
+    let remote_scope_cookie = promoted_remote_scope
+        .as_ref()
+        .map(|(_, target_tid, target_aid, scope_token, scope_ttl)| {
+            grants::pairing::remote_scope_cookie(*target_tid, *target_aid, scope_token, *scope_ttl)
+        });
 
     let frontend_base =
         meshharbor_core::admission::normalized_frontend_prefix(&state.settings.app.frontend_url)
@@ -851,6 +955,13 @@ pub async fn handoff_consume(
             header::SET_COOKIE,
             HeaderValue::from_str(&cookie)
                 .map_err(|_| ApiError::Internal("Invalid pairing cookie".into()))?,
+        );
+    }
+    if let Some(cookie) = remote_scope_cookie {
+        resp_headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie)
+                .map_err(|_| ApiError::Internal("Invalid remote scope cookie".into()))?,
         );
     }
     Ok((StatusCode::SEE_OTHER, resp_headers).into_response())
@@ -906,7 +1017,10 @@ pub async fn handoff_complete(
     }
 
     let spec = TargetSpec::from_row(&row)?;
-    let verified = verify_target(&state, caller_user_id, &spec).await?;
+    let proof = grants::current_browser()
+        .or_else(|| grants::browser_from_headers(&headers))
+        .map(|b| b.with_native_sid(Some(caller_sid)));
+    let verified = verify_target_as(&state, caller_user_id, &spec, proof).await?;
     let user = state.users.find_by_id(caller_user_id).await?;
     let is_platform_admin = meshharbor_core::guards::is_platform_admin(&state.core,caller_user_id);
 
