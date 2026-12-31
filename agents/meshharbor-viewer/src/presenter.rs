@@ -458,3 +458,29 @@ mod tests {
         assert!((ny - 0.5).abs() < 0.01);
     }
 }
+/// Platform-native window handles passed to [`try_create_platform_gpu_presenter`].
+/// Frozen shared seam between Track V2 (GPU presenters) and Track V3 (window/HUD).
+#[derive(Debug, Clone, Copy)]
+pub struct PlatformSurfaceHandles {
+    #[cfg(target_os = "windows")]
+    pub hwnd: isize,
+    #[cfg(target_os = "macos")]
+    pub ns_view: usize,
+    #[cfg(target_os = "linux")]
+    pub x11_display: usize,
+    #[cfg(target_os = "linux")]
+    pub x11_window: u32,
+    pub physical_w: u32,
+    pub physical_h: u32,
+    pub scale_factor: f64,
+}
+
+/// Construct the platform-native zero-copy GPU [`meshharbor_rc_viewer_core::VideoPresenter`].
+/// Implemented by Track V2 (`gpu/{win_d3d11,macos_metal,linux_egl}.rs`); falls back cleanly
+/// to the software presenter when `Err` is returned (e.g., headless CI or no HW GPU).
+#[allow(unused_variables)]
+pub fn try_create_platform_gpu_presenter(
+    handles: PlatformSurfaceHandles,
+) -> Result<Box<dyn meshharbor_rc_viewer_core::VideoPresenter>, String> {
+    Err("native GPU presenter backend not linked".to_string())
+}
