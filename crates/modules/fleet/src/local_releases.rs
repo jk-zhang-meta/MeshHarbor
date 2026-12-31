@@ -25,16 +25,17 @@
 //!   that stages into a dot-directory and renames it into place is atomic from
 //!   the reader's point of view.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use meshharbor_core::ApiError;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::agent_release::{AgentRelease, AgentReleaseAsset};
+use crate::agent_release::{AgentRelease, AgentReleaseAsset, EdgeReleaseObject};
 
 /// How long one scan is reused. Short on purpose: there is no GitHub quota to
 /// protect, and a release dropped into the directory should reach the fleet
@@ -48,6 +49,175 @@ const MAX_RELEASES: usize = 512;
 /// [`MAX_RELEASES`] so the cut below drops the OLDEST, never the newest.
 const MAX_TAG_DIRS: usize = 8192;
 const MAX_ASSETS_PER_RELEASE: usize = 64;
+const MANIFEST_FILENAME: &str = "release-manifest.json";
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_ASC_BYTES: u64 = 1024 * 1024;
+const MAX_BINARY_ASSET_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct ReleaseManifest {
+    schema_version: u32,
+    tag_name: String,
+    #[serde(default)]
+    published_at: Option<String>,
+    namespace: String,
+    assets: Vec<ReleaseManifestAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseManifestAsset {
+    name: String,
+    size: u64,
+    sha256: String,
+    object_key: String,
+    asc_sha256: String,
+}
+
+fn is_hex64_lower(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_namespace(ns: &str) -> bool {
+    !ns.is_empty()
+        && ns.len() <= 64
+        && ns
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return Err(format!(
+            "{} size {} outside 1..={max_bytes}",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.is_empty() || (buf.len() as u64) > max_bytes || (buf.len() as u64) != meta.len() {
+        return Err(format!("{} changed size while reading", path.display()));
+    }
+    Ok(buf)
+}
+
+fn scan_manifest_release(tag: &str, tag_dir: &Path, manifest_path: &Path) -> Result<AgentRelease, String> {
+    let raw = read_regular_bounded(manifest_path, MAX_MANIFEST_BYTES)?;
+    let manifest: ReleaseManifest =
+        serde_json::from_slice(&raw).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "unsupported schema_version {} (expected 1)",
+            manifest.schema_version
+        ));
+    }
+    if manifest.tag_name != tag {
+        return Err(format!(
+            "manifest tag_name {:?} does not match directory {:?}",
+            manifest.tag_name, tag
+        ));
+    }
+    if !valid_namespace(&manifest.namespace) {
+        return Err(format!("invalid manifest namespace {:?}", manifest.namespace));
+    }
+    if manifest.assets.is_empty() || manifest.assets.len() * 2 > MAX_ASSETS_PER_RELEASE {
+        return Err(format!(
+            "manifest asset count {} outside 1..={}",
+            manifest.assets.len(),
+            MAX_ASSETS_PER_RELEASE / 2
+        ));
+    }
+    let mut seen_names = HashSet::with_capacity(manifest.assets.len());
+    let mut assets = Vec::with_capacity(manifest.assets.len() * 2);
+    for entry in manifest.assets {
+        if entry.name.starts_with('.')
+            || entry.name.ends_with(".asc")
+            || entry.name == MANIFEST_FILENAME
+            || crate::release_delivery::validate_path(tag, &entry.name).is_err()
+        {
+            return Err(format!("invalid manifest asset name {:?}", entry.name));
+        }
+        if !seen_names.insert(entry.name.clone()) {
+            return Err(format!("duplicate manifest asset name {:?}", entry.name));
+        }
+        if entry.size == 0 || entry.size > MAX_BINARY_ASSET_BYTES {
+            return Err(format!(
+                "invalid size {} for manifest asset {:?}",
+                entry.size, entry.name
+            ));
+        }
+        if !is_hex64_lower(&entry.sha256) {
+            return Err(format!(
+                "invalid sha256 for manifest asset {:?}",
+                entry.name
+            ));
+        }
+        if !is_hex64_lower(&entry.asc_sha256) {
+            return Err(format!(
+                "invalid asc_sha256 for manifest asset {:?}",
+                entry.name
+            ));
+        }
+        let expected_key = format!("{tag}/{}", entry.name);
+        if entry.object_key != expected_key {
+            return Err(format!(
+                "object_key {:?} must equal {:?}",
+                entry.object_key, expected_key
+            ));
+        }
+        let asc_name = format!("{}.asc", entry.name);
+        if crate::release_delivery::validate_path(tag, &asc_name).is_err() {
+            return Err(format!("invalid companion signature name {:?}", asc_name));
+        }
+        let asc_path = tag_dir.join(&asc_name);
+        let asc_bytes = read_regular_bounded(&asc_path, MAX_ASC_BYTES)?;
+        let actual_asc_sha = hex::encode(Sha256::digest(&asc_bytes));
+        if actual_asc_sha != entry.asc_sha256 {
+            return Err(format!(
+                "{} sha256 mismatch: expected {}, got {}",
+                asc_name, entry.asc_sha256, actual_asc_sha
+            ));
+        }
+        assets.push(AgentReleaseAsset {
+            browser_download_url: format!("edge-release:{tag}/{}", entry.name),
+            name: entry.name,
+            size: entry.size,
+            digest: Some(format!("sha256:{}", entry.sha256)),
+            local_path: None,
+            edge_object: Some(EdgeReleaseObject {
+                namespace: manifest.namespace.clone(),
+                object_key: entry.object_key,
+                sha256: entry.sha256,
+            }),
+        });
+        assets.push(AgentReleaseAsset {
+            browser_download_url: format!("local-release:{tag}/{asc_name}"),
+            name: asc_name,
+            size: asc_bytes.len() as u64,
+            digest: Some(format!("sha256:{actual_asc_sha}")),
+            local_path: Some(asc_path),
+            edge_object: None,
+        });
+    }
+    assets.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(AgentRelease {
+        tag_name: tag.to_string(),
+        draft: false,
+        prerelease: false,
+        published_at: manifest.published_at,
+        assets,
+    })
+}
 
 struct Scan {
     at: Instant,
@@ -148,43 +318,68 @@ pub(crate) fn scan(dir: &Path) -> std::io::Result<Vec<AgentRelease>> {
     tags.truncate(MAX_RELEASES);
     let mut releases = Vec::with_capacity(tags.len());
     for (tag, tag_dir) in tags {
-        let mut assets = Vec::new();
-        for file in std::fs::read_dir(&tag_dir)? {
-            let file = file?;
-            if !file.file_type()?.is_file() {
-                continue;
+        let manifest_path = tag_dir.join(MANIFEST_FILENAME);
+        match std::fs::symlink_metadata(&manifest_path) {
+            Ok(_) => match scan_manifest_release(&tag, &tag_dir, &manifest_path) {
+                Ok(release) => releases.push(release),
+                Err(reason) => {
+                    tracing::warn!(
+                        tag = %tag,
+                        path = %manifest_path.display(),
+                        error = %reason,
+                        "rejecting invalid release-manifest.json tag directory (fail-closed)"
+                    );
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut assets = Vec::new();
+                for file in std::fs::read_dir(&tag_dir)? {
+                    let file = file?;
+                    if !file.file_type()?.is_file() {
+                        continue;
+                    }
+                    let Some(name) = plain_name(&file) else {
+                        continue;
+                    };
+                    if crate::release_delivery::validate_path(&tag, &name).is_err() {
+                        continue;
+                    }
+                    let path = file.path();
+                    let meta = file.metadata()?;
+                    let digest = digest_of(&path, meta.len(), meta.modified()?)?;
+                    assets.push(AgentReleaseAsset {
+                        // Never served: `release_delivery::own_urls` rewrites every
+                        // URL to the center's own `/api/agent/artifacts/...` before a
+                        // client sees it. A marker, not a filesystem path.
+                        browser_download_url: format!("local-release:{tag}/{name}"),
+                        name,
+                        size: meta.len(),
+                        digest: Some(digest),
+                        local_path: Some(path),
+                        edge_object: None,
+                    });
+                    if assets.len() >= MAX_ASSETS_PER_RELEASE {
+                        break;
+                    }
+                }
+                assets.sort_by(|a, b| a.name.cmp(&b.name));
+                releases.push(AgentRelease {
+                    tag_name: tag,
+                    draft: false,
+                    prerelease: false,
+                    published_at: None,
+                    assets,
+                });
             }
-            let Some(name) = plain_name(&file) else {
-                continue;
-            };
-            if crate::release_delivery::validate_path(&tag, &name).is_err() {
-                continue;
-            }
-            let path = file.path();
-            let meta = file.metadata()?;
-            let digest = digest_of(&path, meta.len(), meta.modified()?)?;
-            assets.push(AgentReleaseAsset {
-                // Never served: `release_delivery::own_urls` rewrites every
-                // URL to the center's own `/api/agent/artifacts/...` before a
-                // client sees it. A marker, not a filesystem path.
-                browser_download_url: format!("local-release:{tag}/{name}"),
-                name,
-                size: meta.len(),
-                digest: Some(digest),
-                local_path: Some(path),
-            });
-            if assets.len() >= MAX_ASSETS_PER_RELEASE {
-                break;
+            Err(e) => {
+                tracing::warn!(
+                    tag = %tag,
+                    path = %manifest_path.display(),
+                    error = %e,
+                    "cannot inspect release-manifest.json; skipping tag directory (fail-closed)"
+                );
             }
         }
-        assets.sort_by(|a, b| a.name.cmp(&b.name));
-        releases.push(AgentRelease {
-            tag_name: tag,
-            draft: false,
-            prerelease: false,
-            published_at: None,
-            assets,
-        });
     }
     Ok(releases)
 }
@@ -423,5 +618,201 @@ mod tests {
         let d = TempDir::new();
         let missing = d.path().join("does-not-exist");
         assert!(cached(missing.to_str().unwrap()).await.is_err());
+    }
+
+    fn write_manifest(dir: &Path, tag: &str, body: &str) {
+        write(&dir.join(tag).join(MANIFEST_FILENAME), body.as_bytes());
+    }
+
+    #[test]
+    fn manifest_scan_emits_edge_binary_and_local_asc_and_hides_edge_object_from_serde() {
+        let d = TempDir::new();
+        let asc_bytes = b"-----BEGIN PGP SIGNATURE-----\nfake-sig\n-----END PGP SIGNATURE-----\n";
+        let asc_sha = hex::encode(Sha256::digest(asc_bytes));
+        let bin_sha = "a".repeat(64);
+        write(
+            &d.path()
+                .join("agent-v9.6.0/meshharbor_9.6.0_amd64.deb.asc"),
+            asc_bytes,
+        );
+        write_manifest(
+            d.path(),
+            "agent-v9.6.0",
+            &serde_json::json!({
+                "schema_version": 1,
+                "tag_name": "agent-v9.6.0",
+                "published_at": "2026-12-31T08:00:00Z",
+                "namespace": "meshharbor-releases",
+                "assets": [{
+                    "name": "meshharbor_9.6.0_amd64.deb",
+                    "size": 108_855_348u64,
+                    "sha256": bin_sha,
+                    "object_key": "agent-v9.6.0/meshharbor_9.6.0_amd64.deb",
+                    "asc_sha256": asc_sha,
+                }]
+            })
+            .to_string(),
+        );
+
+        let releases = scan(d.path()).unwrap();
+        assert_eq!(releases.len(), 1);
+        let r = &releases[0];
+        assert_eq!(r.tag_name, "agent-v9.6.0");
+        assert_eq!(r.published_at.as_deref(), Some("2026-12-31T08:00:00Z"));
+        assert_eq!(r.assets.len(), 2);
+
+        let bin = r
+            .assets
+            .iter()
+            .find(|a| a.name == "meshharbor_9.6.0_amd64.deb")
+            .unwrap();
+        assert!(bin.local_path.is_none());
+        assert_eq!(bin.size, 108_855_348);
+        assert_eq!(bin.digest.as_deref(), Some(format!("sha256:{bin_sha}").as_str()));
+        let edge = bin.edge_object.as_ref().expect("edge_object populated");
+        assert_eq!(edge.namespace, "meshharbor-releases");
+        assert_eq!(edge.object_key, "agent-v9.6.0/meshharbor_9.6.0_amd64.deb");
+        assert_eq!(edge.sha256, bin_sha);
+
+        let asc = r
+            .assets
+            .iter()
+            .find(|a| a.name == "meshharbor_9.6.0_amd64.deb.asc")
+            .unwrap();
+        assert!(asc.edge_object.is_none());
+        assert!(asc.local_path.is_some());
+        assert_eq!(asc.size, asc_bytes.len() as u64);
+
+        // Anti-injection & anti-leakage serde property for edge_object.
+        let json = serde_json::to_string(&releases).unwrap();
+        assert!(!json.contains("edge_object"), "{json}");
+        assert!(!json.contains("meshharbor-releases"), "{json}");
+        assert!(!json.contains("object_key"), "{json}");
+        let parsed: AgentReleaseAsset = serde_json::from_str(
+            r#"{"name":"a.deb","browser_download_url":"https://x/a.deb","size":1,"edge_object":{"namespace":"x","object_key":"k","sha256":"0"}}"#,
+        )
+        .unwrap();
+        assert!(parsed.edge_object.is_none());
+    }
+
+    #[test]
+    fn manifest_missing_asc_or_asc_sha_mismatch_or_bad_schema_fails_closed() {
+        let asc_bytes = b"sig-bytes";
+        let asc_sha = hex::encode(Sha256::digest(asc_bytes));
+        let bin_sha = "b".repeat(64);
+
+        // 1. Missing companion .asc
+        let d1 = TempDir::new();
+        write_manifest(
+            d1.path(),
+            "agent-v9.6.0",
+            &serde_json::json!({
+                "schema_version": 1,
+                "tag_name": "agent-v9.6.0",
+                "namespace": "meshharbor-releases",
+                "assets": [{
+                    "name": "a.deb",
+                    "size": 100,
+                    "sha256": bin_sha,
+                    "object_key": "agent-v9.6.0/a.deb",
+                    "asc_sha256": asc_sha,
+                }]
+            })
+            .to_string(),
+        );
+        assert!(scan(d1.path()).unwrap().is_empty());
+
+        // 2. Mismatched asc_sha256
+        let d2 = TempDir::new();
+        write(&d2.path().join("agent-v9.6.0/a.deb.asc"), b"tampered-sig");
+        write_manifest(
+            d2.path(),
+            "agent-v9.6.0",
+            &serde_json::json!({
+                "schema_version": 1,
+                "tag_name": "agent-v9.6.0",
+                "namespace": "meshharbor-releases",
+                "assets": [{
+                    "name": "a.deb",
+                    "size": 100,
+                    "sha256": bin_sha,
+                    "object_key": "agent-v9.6.0/a.deb",
+                    "asc_sha256": asc_sha,
+                }]
+            })
+            .to_string(),
+        );
+        assert!(scan(d2.path()).unwrap().is_empty());
+
+        // 3. Wrong tag_name or object_key or schema_version
+        for (schema, tag_name, obj_key) in [
+            (2u32, "agent-v9.6.0", "agent-v9.6.0/a.deb"),
+            (1u32, "agent-v9.5.0", "agent-v9.6.0/a.deb"),
+            (1u32, "agent-v9.6.0", "agent-v9.5.0/a.deb"),
+        ] {
+            let d = TempDir::new();
+            write(&d.path().join("agent-v9.6.0/a.deb.asc"), asc_bytes);
+            write_manifest(
+                d.path(),
+                "agent-v9.6.0",
+                &serde_json::json!({
+                    "schema_version": schema,
+                    "tag_name": tag_name,
+                    "namespace": "meshharbor-releases",
+                    "assets": [{
+                        "name": "a.deb",
+                        "size": 100,
+                        "sha256": bin_sha,
+                        "object_key": obj_key,
+                        "asc_sha256": asc_sha,
+                    }]
+                })
+                .to_string(),
+            );
+            assert!(
+                scan(d.path()).unwrap().is_empty(),
+                "schema={schema} tag_name={tag_name} obj_key={obj_key} must fail closed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_manifest_or_symlink_asc_fails_closed_without_falling_back() {
+        let asc_bytes = b"sig-bytes";
+        let asc_sha = hex::encode(Sha256::digest(asc_bytes));
+        let bin_sha = "c".repeat(64);
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "tag_name": "agent-v9.6.0",
+            "namespace": "meshharbor-releases",
+            "assets": [{
+                "name": "a.deb",
+                "size": 100,
+                "sha256": bin_sha,
+                "object_key": "agent-v9.6.0/a.deb",
+                "asc_sha256": asc_sha,
+            }]
+        })
+        .to_string();
+
+        // Symlinked release-manifest.json must fail closed and NOT fall back to plain files.
+        let outside = TempDir::new();
+        let ext_manifest = outside.path().join(MANIFEST_FILENAME);
+        write(&ext_manifest, manifest_json.as_bytes());
+        let d1 = TempDir::new();
+        write(&d1.path().join("agent-v9.6.0/a.deb"), b"plain");
+        write(&d1.path().join("agent-v9.6.0/a.deb.asc"), asc_bytes);
+        std::os::unix::fs::symlink(&ext_manifest, d1.path().join("agent-v9.6.0").join(MANIFEST_FILENAME))
+            .unwrap();
+        assert!(scan(d1.path()).unwrap().is_empty());
+
+        // Symlinked companion .asc must fail closed.
+        let ext_asc = outside.path().join("a.deb.asc");
+        write(&ext_asc, asc_bytes);
+        let d2 = TempDir::new();
+        write_manifest(d2.path(), "agent-v9.6.0", &manifest_json);
+        std::os::unix::fs::symlink(&ext_asc, d2.path().join("agent-v9.6.0/a.deb.asc")).unwrap();
+        assert!(scan(d2.path()).unwrap().is_empty());
     }
 }

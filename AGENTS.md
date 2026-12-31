@@ -4,11 +4,11 @@ Read [CLAUDE.md](./CLAUDE.md) for the full product mission, architecture, and fi
 
 ## Standing Release & Operations Rules
 
-1. **Final Release Must Deploy to Isvoro (Server + Self-Update Feed + PersonalWeb App Downloads)**:
+1. **Final Release Must Deploy to Isvoro (Server + Distributed Edge Self-Update Feed + PersonalWeb App Downloads)**:
    - **当最终版本确定后，一定要完整发布到 Isvoro**（三处必须同步到位，缺一不可）：
      1. **MeshHarbor 服务端 + Web UI**：部署容器镜像到 `isvoro-hk` 并验证 `https://www.itachi.fans/meshharbor/health`。
-     2. **Agent 自动更新源**：GPG 签名并原子发布到 `isvoro-hk:/opt/meshharbor/releases-local/agent-v<version>`（同时清理旧版本目录）。
-     3. **PersonalWeb 应用下载站**：原子替换 `isvoro-hk:/var/www/personalweb-applications/MeshHarbor/` 下的公开安装包（`root:root` `0640`，沿用系列文件名以继承下载计数，删除旧版且不留备份目录），并通过 `https://www.itachi.fans/api/applications` 实测确认版本号、大小与标签全部生效：
+     2. **Agent 自动更新源（Distributed Edge Offload）**：在构建机本地使用固定 GPG 子密钥签名并校验全部 `.asc`，通过 `scripts/publish-release-edges.py`（或 `scripts/release-local.sh publish-edges`）以 **Direct-to-Shield** 分片直传至 `hyonix-hk` 的 PersonalWeb `meshharbor-releases` 命名空间（`replication_policy=eager_all`，零大文件流量经过 `isvoro-hk`），**必须通过强制收敛门禁**（`hyonix-hk` 主 Shield + 至少 1 个健康 `non_cn` 边缘节点 + 至少 1 个健康 CN 443 边缘节点全部 `ready`），然后仅将 `<10 KB` 的 `release-manifest.json` + `.asc` 原子部署到 `isvoro-hk:/opt/meshharbor/releases-local/agent-v<version>`。待新版本生效并度过宽限期（`>= 15 min`）后，执行 `scripts/publish-release-edges.py --prune-old-releases --keep agent-v<version>` 清理过期 `meshharbor-releases` 对象与旧目录（不提前删除在途下载、不留备份目录）。
+     3. **PersonalWeb 应用下载站（Direct-to-Shield + CAS 去重）**：通过 `scripts/publish-release-edges.py --publish-public-installers`（零落盘 `isvoro-hk`）以 **Direct-to-Shield** + `replace_target` 将以下 3 个公开安装包发布至 `applications/MeshHarbor`（保留既有标签与系列下载计数，全网 10 节点 CAS 同 SHA-256 与 `meshharbor-releases` 自动去重，零额外物理占用），同步保持 `MeshHarbor-latest-Linux-install.sh` 与 `scripts/install.sh` 一致，并通过 `https://www.itachi.fans/api/applications` 实测确认版本号、大小与标签全部生效：
         - `MeshHarbor-<version>-Linux-x86_64.deb`（来自 `meshharbor_<version>_amd64.deb`）
         - `MeshHarbor-<version>-macOS-arm64.pkg`（来自 `meshharbord-<version>-aarch64-apple-darwin.pkg`）
         - `MeshHarbor-<version>-Windows-x64.msi`（来自 **perUser** `meshharbor-<version>-x86_64-pc-windows-msvc.msi`）

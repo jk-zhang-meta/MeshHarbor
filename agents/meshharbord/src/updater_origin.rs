@@ -60,6 +60,65 @@ fn within(url: &Url, boundary: &Url) -> bool {
     url.origin() == boundary.origin() && url.path().starts_with(boundary.path())
 }
 
+fn is_itachi_fans_center_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower.strip_suffix(".itachi.fans").is_some_and(|prefix| {
+        !prefix.is_empty()
+            && !prefix.starts_with('.')
+            && !prefix.ends_with('.')
+            && prefix != "dl"
+            && !prefix.ends_with(".dl")
+    })
+}
+
+fn valid_edge_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+fn is_allowed_itachi_edge_asset_url(url: &Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.port_or_known_default(), Some(443 | 2087))
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower_host = host.to_ascii_lowercase();
+    let Some(label) = lower_host.strip_suffix(".dl.itachi.fans") else {
+        return false;
+    };
+    if !valid_edge_dns_label(label) {
+        return false;
+    }
+    let Some(rest) = url.path().strip_prefix("/d/") else {
+        return false;
+    };
+    let mut segs = rest.split('/');
+    let (Some(token), Some(filename), None) = (segs.next(), segs.next(), segs.next()) else {
+        return false;
+    };
+    !token.is_empty()
+        && token != "."
+        && token != ".."
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !filename.is_empty()
+        && filename != "."
+        && filename != ".."
+}
+
 impl UpdateOrigin {
     pub fn resolve(
         center: &str,
@@ -100,19 +159,34 @@ impl UpdateOrigin {
         Ok(url)
     }
 
+    pub fn is_same_asset_origin(&self, url: &Url) -> bool {
+        within(url, &self.asset_base)
+    }
+
+    pub fn permits_same_origin_asset_redirect(&self, raw: &str, previous: usize) -> bool {
+        if previous >= 3 {
+            return false;
+        }
+        checked_url(raw).is_ok_and(|url| within(&url, &self.asset_base))
+    }
+
+    fn allows_itachi_edge_redirect(&self) -> bool {
+        self.asset_base
+            .host_str()
+            .is_some_and(is_itachi_fans_center_host)
+    }
+
     pub fn permits_redirect(&self, raw: &str, asset: bool, previous: usize) -> bool {
         if previous >= 3 {
             return false;
         }
         checked_url(raw).is_ok_and(|url| {
-            within(
-                &url,
-                if asset {
-                    &self.asset_base
-                } else {
-                    &self.feed_base
-                },
-            )
+            if asset {
+                within(&url, &self.asset_base)
+                    || (self.allows_itachi_edge_redirect() && is_allowed_itachi_edge_asset_url(&url))
+            } else {
+                within(&url, &self.feed_base)
+            }
         })
     }
 }
@@ -246,6 +320,61 @@ mod tests {
         assert!(p.permits_redirect("https://www.itachi.fans/meshharbor/downloads/a", true, 1));
         assert!(!p.permits_redirect("https://evil.invalid/meshharbor/downloads/a", true, 1));
         assert!(!p.permits_redirect("https://www.itachi.fans/other/a", true, 1));
+    }
+    #[test]
+    fn itachi_edge_redirects_are_allowed_only_for_assets_on_itachi_centers() {
+        let p = UpdateOrigin::resolve(DEFAULT_CENTER_URL, None, None).unwrap();
+        // Valid edge asset redirects on :443 (default or explicit) and :2087.
+        for ok in [
+            "https://hkg.dl.itachi.fans/d/v1.payload.sig/meshharbor_9.6.0_amd64.deb",
+            "https://can.dl.itachi.fans:2087/d/v1.payload.sig/meshharbor_9.6.0_amd64.deb",
+            "https://hnd.dl.itachi.fans:443/d/v1.payload.sig/meshharbor_9.6.0_amd64.deb",
+        ] {
+            assert!(p.permits_redirect(ok, true, 1), "asset redirect should allow {ok}");
+            assert!(!p.permits_redirect(ok, false, 1), "manifest redirect must reject {ok}");
+            assert!(
+                !p.permits_same_origin_asset_redirect(ok, 1),
+                "same-origin sidecar redirect must reject {ok}"
+            );
+        }
+        // Invalid edge URLs: wrong port, multi-label host, bare suffix, query, fragment,
+        // userinfo, traversal, non-/d/ path, http, evil host.
+        for bad in [
+            "http://hkg.dl.itachi.fans/d/v1.payload.sig/a.deb",
+            "https://dl.itachi.fans/d/v1.payload.sig/a.deb",
+            "https://a.b.dl.itachi.fans/d/v1.payload.sig/a.deb",
+            "https://-hkg.dl.itachi.fans/d/v1.payload.sig/a.deb",
+            "https://hkg.dl.itachi.fans:8443/d/v1.payload.sig/a.deb",
+            "https://hkg.dl.itachi.fans:2083/d/v1.payload.sig/a.deb",
+            "https://user@hkg.dl.itachi.fans/d/v1.payload.sig/a.deb",
+            "https://hkg.dl.itachi.fans/d/v1.payload.sig/a.deb?x=1",
+            "https://hkg.dl.itachi.fans/d/v1.payload.sig/a.deb#frag",
+            "https://hkg.dl.itachi.fans/d/v1.payload.sig/../a.deb",
+            "https://hkg.dl.itachi.fans/d/v1.payload.sig/a%2fb.deb",
+            "https://hkg.dl.itachi.fans/other/v1.payload.sig/a.deb",
+            "https://hkg.dl.itachi.fans/d/v1.payload.sig/",
+            "https://hkg.dl.itachi.fans.evil.invalid/d/v1.payload.sig/a.deb",
+        ] {
+            assert!(!p.permits_redirect(bad, true, 1), "must reject {bad}");
+        }
+        // Custom self-hosted centers and custom asset bases remain strictly same-origin.
+        let custom = UpdateOrigin::resolve("https://center.invalid/meshharbor", None, None).unwrap();
+        assert!(!custom.permits_redirect(
+            "https://hkg.dl.itachi.fans/d/v1.payload.sig/a.deb",
+            true,
+            1
+        ));
+        let custom_cdn = UpdateOrigin::resolve(
+            DEFAULT_CENTER_URL,
+            None,
+            Some("https://owned-cdn.invalid/releases"),
+        )
+        .unwrap();
+        assert!(!custom_cdn.permits_redirect(
+            "https://hkg.dl.itachi.fans/d/v1.payload.sig/a.deb",
+            true,
+            1
+        ));
     }
     #[test]
     fn staging_names_cannot_escape_or_use_windows_drive_syntax() {
