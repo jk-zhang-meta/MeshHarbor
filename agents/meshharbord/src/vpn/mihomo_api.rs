@@ -472,6 +472,34 @@ pub struct MihomoConnectionsSnapshot {
     pub connections: Vec<LocalVpnLiveConnection>,
 }
 
+/// Lightweight untruncated connection byte-counter entry fetched from `GET /connections`
+/// for downlink-blackhole detection (omits heavy metadata fields so all active flows are observed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MihomoConnectionCounter {
+    pub id: String,
+    pub chains: Vec<String>,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoConnCounterWire {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    upload: u64,
+    #[serde(default)]
+    download: u64,
+    #[serde(default)]
+    chains: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoConnCountersWire {
+    #[serde(default)]
+    connections: Option<Vec<MihomoConnCounterWire>>,
+}
+
 fn default_rule_size() -> i64 {
     -1
 }
@@ -1647,6 +1675,41 @@ impl MihomoRuntimeHandle {
             .await
     }
 
+    /// Fetch untruncated `(id, chains, upload, download)` counters across ALL active Mihomo
+    /// connections via `GET /connections` for accurate downlink-blackhole detection.
+    pub async fn get_connection_counters(&self) -> Result<Vec<MihomoConnectionCounter>> {
+        let url = format!("{}/connections", self.ctrl_base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .context("Mihomo GET /connections (counters)")?;
+        if !resp.status().is_success() {
+            bail!(
+                "Mihomo GET /connections (counters) returned HTTP {}",
+                resp.status()
+            );
+        }
+        let wire: MihomoConnCountersWire = resp
+            .json()
+            .await
+            .context("parse Mihomo /connections counters JSON")?;
+        Ok(wire
+            .connections
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| MihomoConnectionCounter {
+                id: c.id,
+                chains: c.chains,
+                upload: c.upload,
+                download: c.download,
+            })
+            .collect())
+    }
+
     /// Fetch upload/download byte totals and up to `max_connections` active connections via `GET /connections`.
     pub async fn get_connections_with_limit(
         &self,
@@ -1811,6 +1874,35 @@ impl MihomoRuntimeHandle {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             bail!("Mihomo close_connection returned HTTP {status}: {body}");
+        }
+        Ok(())
+    }
+
+    /// Close a single active connection by ID (`DELETE /connections/{percent_encoded_id}`)
+    /// with a bounded 2s timeout so confirmed downlink-blackhole failover closes ONLY the
+    /// stalled `download == 0` flows without dropping healthy LAN/DIRECT connections.
+    pub async fn close_connection_by_id(&self, id: &str) -> Result<()> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("connection_id cannot be blank"));
+        }
+        let url = format!(
+            "{}/connections/{}",
+            self.ctrl_base_url,
+            percent_encode_path_segment(trimmed)
+        );
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .with_context(|| format!("Mihomo DELETE /connections/{trimmed}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo close_connection_by_id({trimmed}) returned HTTP {status}: {body}");
         }
         Ok(())
     }
@@ -2208,14 +2300,23 @@ mod tests {
             .await
             .expect("non-blank id closes one connection");
         handle
+            .close_connection_by_id("conn-88/a")
+            .await
+            .expect("close_connection_by_id percent-encodes and closes single connection");
+        assert!(
+            handle.close_connection_by_id("   ").await.is_err(),
+            "close_connection_by_id must reject blank IDs"
+        );
+        handle
             .close_connection(None)
             .await
             .expect("None closes all connections");
 
         let reqs = recorded.lock().await.clone();
-        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs.len(), 3);
         assert!(reqs[0].starts_with("DELETE /connections/conn-77 "));
-        assert!(reqs[1].starts_with("DELETE /connections "));
+        assert!(reqs[1].starts_with("DELETE /connections/conn-88%2Fa "));
+        assert!(reqs[2].starts_with("DELETE /connections "));
         srv.abort();
     }
 

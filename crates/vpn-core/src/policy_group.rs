@@ -69,6 +69,16 @@ const MAX_SMART_FAILOVER_ATTEMPTS: usize = 4;
 const SMART_CANDIDATE_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(4);
 const SMART_PRIMARY_UDP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2400);
 const DEFAULT_UDP_DIAL_DEADLINE: Duration = Duration::from_secs(10);
+/// Default first-byte downlink blackhole timeout for smart-routed TCP paths
+/// (`SS2022` / non-443 high-port paths).
+#[cfg(feature = "smart-route")]
+pub const DEFAULT_FIRST_BYTE_BLACKHOLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded application-layer HTTP 204 confirmation probe timeout run before a guarded TCP
+/// stream applies a path-wide blackhole penalty, preventing solitary slow endpoints from
+/// triggering false-positive failover.
+#[cfg(feature = "smart-route")]
+pub const DEFAULT_FIRST_BYTE_CONFIRM_PROBE_TIMEOUT: Duration = Duration::from_millis(3_500);
 const MAX_GROUP_DEPTH: usize = 8;
 
 /// Latency probe result for a single member inside a policy group.
@@ -139,6 +149,10 @@ pub struct PolicyGroupManager {
     /// Single-flight deduplication keyed by `(profile_epoch, group_name)` so overlapping
     /// UI/timer probe requests share one in-flight probe without crossing profile reloads (P1-11).
     inflight_group_probes: SyncMutex<HashMap<(u64, String), ProbeFlightTx>>,
+    /// Single-flight deduplication for active candidate-specific first-byte blackhole
+    /// confirmation probes keyed by `(topology_epoch, candidate_id)`.
+    #[cfg(feature = "smart-route")]
+    blackhole_confirm_coord: Arc<BlackholeConfirmCoordinator>,
     inner: RwLock<PolicyGroupState>,
 }
 
@@ -202,6 +216,8 @@ impl PolicyGroupManager {
             candidate_probe_sem: Arc::new(Semaphore::new(candidate_probe_concurrency)),
             router_flow_sem,
             inflight_group_probes: SyncMutex::new(HashMap::new()),
+            #[cfg(feature = "smart-route")]
+            blackhole_confirm_coord: Arc::new(BlackholeConfirmCoordinator::default()),
             inner: RwLock::new(PolicyGroupState {
                 profile_epoch: 1,
                 outbounds: HashMap::new(),
@@ -1219,6 +1235,36 @@ impl PolicyGroupManager {
                             #[cfg(feature = "smart-route")]
                             if let Some(ref pid) = cur_pid {
                                 let rtt = started.elapsed().as_millis().max(1) as u32;
+                                if self
+                                    .smart_route
+                                    .should_guard_first_byte_blackhole(exit_id, pid)
+                                {
+                                    // TCP connect alone is NOT downlink proof on blackholed links:
+                                    // record dial RTT without clearing any active blackhole cooldown.
+                                    let _ = self.smart_route.record_dial_rtt_for_epoch(
+                                        cur_epoch,
+                                        pid,
+                                        rtt,
+                                        Instant::now(),
+                                    );
+                                    let probe_url = self.inner.read().default_probe_url.clone();
+                                    let confirm_probe = self.blackhole_confirm_coord.make_probe(
+                                        cur_epoch,
+                                        pid.clone(),
+                                        Arc::clone(&cur_ob),
+                                        probe_url,
+                                        DEFAULT_FIRST_BYTE_CONFIRM_PROBE_TIMEOUT,
+                                    );
+                                    return Ok(Box::new(FirstByteBlackholeStream::new(
+                                        stream,
+                                        Arc::clone(&self.smart_route),
+                                        pid.clone(),
+                                        cur_epoch,
+                                        DEFAULT_FIRST_BYTE_BLACKHOLE_TIMEOUT,
+                                        cur_lease.take(),
+                                        confirm_probe,
+                                    )));
+                                }
                                 let _ = self.smart_route.record_probe_for_epoch(
                                     cur_epoch,
                                     pid,
@@ -1437,13 +1483,27 @@ impl PolicyGroupManager {
                             #[cfg(feature = "smart-route")]
                             if let Some(ref pid) = cur_pid {
                                 let rtt = started.elapsed().as_millis().max(1) as u32;
-                                let _ = self.smart_route.record_probe_for_epoch(
-                                    cur_epoch,
-                                    pid,
-                                    Some(rtt),
-                                    0,
-                                    Instant::now(),
-                                );
+                                if self
+                                    .smart_route
+                                    .should_guard_first_byte_blackhole(exit_id, pid)
+                                {
+                                    // Local UDP socket creation carries zero downlink data-plane
+                                    // proof; never clear an active TCP blackhole cooldown!
+                                    let _ = self.smart_route.record_dial_rtt_for_epoch(
+                                        cur_epoch,
+                                        pid,
+                                        rtt,
+                                        Instant::now(),
+                                    );
+                                } else {
+                                    let _ = self.smart_route.record_probe_for_epoch(
+                                        cur_epoch,
+                                        pid,
+                                        Some(rtt),
+                                        0,
+                                        Instant::now(),
+                                    );
+                                }
                             }
                             #[cfg(feature = "smart-route")]
                             if let Some(lease) = cur_lease.take() {
@@ -2544,7 +2604,7 @@ impl PolicyGroupManager {
         {
             self.smart_route
                 .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
-            self.smart_route.reset_unhealthy();
+            self.smart_route.on_network_roam();
         }
         let obs: Vec<Arc<dyn Outbound>> = {
             let st = self.inner.read();
@@ -3574,6 +3634,373 @@ pub enum ResolvedDialPlan {
 struct LeasedOutboundStream {
     inner: OutboundStream,
     _lease: Arc<FlowLoadLease>,
+}
+
+/// Candidate-specific active confirmation probe invoked when a guarded TCP stream hits its
+/// first-byte deadline with zero recent downlink proof on the path.
+///
+/// Must perform a real application-layer round-trip through the candidate outbound and resolve
+/// to `true` iff real downlink bytes were received (keeping solitary slow flows and the path
+/// alive) or `false` if the candidate itself failed to deliver downlink data (confirmed
+/// blackhole).
+#[cfg(feature = "smart-route")]
+pub type BlackholeConfirmProbe = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+>;
+
+#[cfg(feature = "smart-route")]
+type BlackholeConfirmInflightMap =
+    HashMap<(u64, String), tokio::sync::watch::Receiver<Option<bool>>>;
+
+/// Coalesces concurrent first-byte blackhole confirmation probes per `(topology_epoch, candidate_id)`
+/// so a burst of stalled streams on the same candidate triggers at most ONE HTTP 204 probe.
+#[cfg(feature = "smart-route")]
+#[derive(Default)]
+struct BlackholeConfirmCoordinator {
+    inflight: SyncMutex<BlackholeConfirmInflightMap>,
+}
+
+#[cfg(feature = "smart-route")]
+struct BlackholeConfirmFlightGuard {
+    coord: Arc<BlackholeConfirmCoordinator>,
+    key: (u64, String),
+}
+
+#[cfg(feature = "smart-route")]
+impl Drop for BlackholeConfirmFlightGuard {
+    fn drop(&mut self) {
+        self.coord.inflight.lock().remove(&self.key);
+    }
+}
+
+#[cfg(feature = "smart-route")]
+impl BlackholeConfirmCoordinator {
+    fn make_probe(
+        self: &Arc<Self>,
+        epoch: u64,
+        candidate_id: String,
+        outbound: Arc<dyn Outbound>,
+        probe_url: String,
+        timeout: Duration,
+    ) -> BlackholeConfirmProbe {
+        let coord = Arc::clone(self);
+        Arc::new(move || {
+            let coord = Arc::clone(&coord);
+            let candidate_id = candidate_id.clone();
+            let outbound = Arc::clone(&outbound);
+            let probe_url = probe_url.clone();
+            Box::pin(async move {
+                let mut rx = {
+                    let mut map = coord.inflight.lock();
+                    let key = (epoch, candidate_id.clone());
+                    if let Some(existing) = map.get(&key) {
+                        existing.clone()
+                    } else {
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        map.insert(key.clone(), rx.clone());
+                        let guard = BlackholeConfirmFlightGuard {
+                            coord: Arc::clone(&coord),
+                            key,
+                        };
+                        let probe_name = candidate_id;
+                        tokio::spawn(async move {
+                            let lat = probe_single_outbound_timeout(
+                                probe_name,
+                                outbound,
+                                &probe_url,
+                                timeout,
+                                false,
+                            )
+                            .await;
+                            let alive = lat.rtt_ms.is_some();
+                            drop(guard);
+                            let _ = tx.send(Some(alive));
+                        });
+                        rx
+                    }
+                };
+                match rx.wait_for(|v| v.is_some()).await {
+                    Ok(val) => val.unwrap_or(true),
+                    // Fail-safe against spurious penalties if the runtime is shutting down.
+                    Err(_) => true,
+                }
+            })
+        })
+    }
+}
+
+/// Lightweight TCP stream wrapper that detects DPI downlink blackholes where TCP connect
+/// and uplink payload writes succeed, but 0 downlink bytes ever arrive.
+///
+/// - Arms a bounded `timeout` (default `5s`) strictly after the first `poll_write(n > 0)`
+///   while `got_first_read == false`.
+/// - If `timeout` expires before the first downlink byte arrives:
+///   1. Checks lock-free sibling downlink activity (`has_downlink_activity_since`) — if any
+///      sibling flow received bytes on this path since `first_write_at`, disarms immediately.
+///   2. Otherwise runs a candidate-specific active application-layer confirmation probe
+///      (`confirm_probe`, single-flight coalesced per `(topology_epoch, candidate_id)`),
+///      continuing to service `self.inner.poll_read` while the probe runs.
+///   3. Only if the active confirmation probe ALSO fails (and no sibling delivered bytes in
+///      the meantime) does it fail `poll_read` with `io::ErrorKind::TimedOut` and invoke
+///      `smart_route.record_first_byte_blackhole_for_epoch(...)` at most once per stream.
+/// - Once the first downlink byte arrives (`got_first_read = true`), drops its timer and
+///   becomes a zero-allocation pass-through that records ongoing receive timestamps via a
+///   lock-free atomic handle so established sibling downloads keep proving path liveness.
+#[cfg(feature = "smart-route")]
+pub struct FirstByteBlackholeStream {
+    inner: OutboundStream,
+    smart_route: Arc<SmartPathSelector>,
+    candidate_id: String,
+    topology_epoch: u64,
+    timeout: Duration,
+    first_write_at: Option<Instant>,
+    got_first_read: bool,
+    blackhole_reported: bool,
+    timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    confirm_probe: BlackholeConfirmProbe,
+    confirm_fut: Option<std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>>,
+    read_waker: Option<std::task::Waker>,
+    downlink_activity: Option<crate::smart_route::DownlinkActivityHandle>,
+    _lease: Option<Arc<FlowLoadLease>>,
+}
+
+#[cfg(feature = "smart-route")]
+impl FirstByteBlackholeStream {
+    pub fn new(
+        inner: OutboundStream,
+        smart_route: Arc<SmartPathSelector>,
+        candidate_id: String,
+        topology_epoch: u64,
+        timeout: Duration,
+        lease: Option<Arc<FlowLoadLease>>,
+        confirm_probe: BlackholeConfirmProbe,
+    ) -> Self {
+        let downlink_activity =
+            smart_route.downlink_activity_handle_for_epoch(topology_epoch, &candidate_id);
+        Self {
+            inner,
+            smart_route,
+            candidate_id,
+            topology_epoch,
+            timeout,
+            first_write_at: None,
+            got_first_read: false,
+            blackhole_reported: false,
+            timer: None,
+            confirm_probe,
+            confirm_fut: None,
+            read_waker: None,
+            downlink_activity,
+            _lease: lease,
+        }
+    }
+
+    fn on_write_progress(&mut self, written: usize) {
+        if written > 0 && !self.got_first_read && self.first_write_at.is_none() {
+            self.first_write_at = Some(Instant::now());
+            self.timer = Some(Box::pin(tokio::time::sleep(self.timeout)));
+            if let Some(waker) = self.read_waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    fn report_blackhole_once(&mut self) {
+        if !self.blackhole_reported {
+            self.blackhole_reported = true;
+            let _ = self.smart_route.record_first_byte_blackhole_for_epoch(
+                self.topology_epoch,
+                &self.candidate_id,
+                Instant::now(),
+            );
+        }
+    }
+
+    fn resolve_confirm_outcome(
+        &mut self,
+        probe_alive: bool,
+        first_write_at: Instant,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if probe_alive {
+            let _ = self.smart_route.confirm_downlink_for_epoch(
+                self.topology_epoch,
+                &self.candidate_id,
+                Instant::now(),
+            );
+            self.got_first_read = true;
+            return std::task::Poll::Pending;
+        }
+        if self.smart_route.has_downlink_activity_since(
+            self.topology_epoch,
+            &self.candidate_id,
+            first_write_at,
+        ) {
+            self.got_first_read = true;
+            return std::task::Poll::Pending;
+        }
+        self.report_blackhole_once();
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "first-byte downlink blackhole timeout ({:?}) confirmed on candidate '{}'",
+                self.timeout, self.candidate_id
+            ),
+        )))
+    }
+}
+
+#[cfg(feature = "smart-route")]
+impl tokio::io::AsyncRead for FirstByteBlackholeStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.got_first_read {
+            let before = buf.filled().len();
+            let res = std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf);
+            if matches!(res, std::task::Poll::Ready(Ok(())))
+                && buf.filled().len() > before
+                && let Some(ref handle) = self.downlink_activity
+            {
+                handle.record_rx(Instant::now());
+            }
+            return res;
+        }
+        let before = buf.filled().len();
+        match std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    let now = Instant::now();
+                    self.got_first_read = true;
+                    self.timer = None;
+                    self.confirm_fut = None;
+                    self.read_waker = None;
+                    if let Some(ref handle) = self.downlink_activity {
+                        handle.record_rx(now);
+                    }
+                    let _ = self.smart_route.confirm_downlink_for_epoch(
+                        self.topology_epoch,
+                        &self.candidate_id,
+                        now,
+                    );
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => {
+                if self.blackhole_reported {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "first-byte downlink blackhole timeout ({:?}) confirmed on candidate '{}'",
+                            self.timeout, self.candidate_id
+                        ),
+                    )));
+                }
+                if let Some(first_write_at) = self.first_write_at {
+                    self.read_waker = None;
+                    if let Some(confirm_fut) = self.confirm_fut.as_mut() {
+                        if let std::task::Poll::Ready(probe_alive) =
+                            std::future::Future::poll(confirm_fut.as_mut(), cx)
+                        {
+                            self.confirm_fut = None;
+                            return self.resolve_confirm_outcome(probe_alive, first_write_at);
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                    if let Some(timer) = self.timer.as_mut()
+                        && std::future::Future::poll(timer.as_mut(), cx).is_ready()
+                    {
+                        self.timer = None;
+                        // Fast path 1: sibling downlink activity already proves the path alive.
+                        if self.smart_route.has_downlink_activity_since(
+                            self.topology_epoch,
+                            &self.candidate_id,
+                            first_write_at,
+                        ) {
+                            self.got_first_read = true;
+                            return std::task::Poll::Pending;
+                        }
+                        // Fast path 2: candidate is ALREADY under an active confirmed blackhole
+                        // cooldown in this epoch -> fail fast without re-probing.
+                        if self.smart_route.is_actively_blackholed_for_epoch(
+                            self.topology_epoch,
+                            &self.candidate_id,
+                            Instant::now(),
+                        ) {
+                            self.blackhole_reported = true;
+                            return std::task::Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!(
+                                    "first-byte downlink blackhole timeout ({:?}) on already-blackholed candidate '{}'",
+                                    self.timeout, self.candidate_id
+                                ),
+                            )));
+                        }
+                        // Mandatory active confirmation probe before any path-wide penalty.
+                        let mut fut = (self.confirm_probe)();
+                        match std::future::Future::poll(fut.as_mut(), cx) {
+                            std::task::Poll::Ready(probe_alive) => {
+                                return self.resolve_confirm_outcome(probe_alive, first_write_at);
+                            }
+                            std::task::Poll::Pending => {
+                                self.confirm_fut = Some(fut);
+                            }
+                        }
+                    }
+                } else {
+                    self.read_waker = Some(cx.waker().clone());
+                }
+                std::task::Poll::Pending
+            }
+        }
+    }
+}
+
+#[cfg(feature = "smart-route")]
+impl tokio::io::AsyncWrite for FirstByteBlackholeStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            self.on_write_progress(n);
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            self.on_write_progress(n);
+        }
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
 }
 
 #[cfg(feature = "smart-route")]
@@ -7883,5 +8310,482 @@ mod tests {
             "DIRECT fallback chain must return first successful RTT: {fb_res:?}"
         );
         ok_srv.abort();
+    }
+
+    #[cfg(feature = "smart-route")]
+    #[tokio::test]
+    async fn first_byte_blackhole_stream_times_out_marks_selector_and_roam_restores_tier1() {
+        use crate::topology::{
+            AdminTransitPolicy, NodeScheduleHint, TransitPolicyMode, VpnExitNodeInfo,
+            VpnProtocolEndpoint, VpnTopologySnapshot,
+        };
+
+        // 1. Set up SmartPathSelector with Tier-1 SS2022 + Tier-3 VLESS-REALITY :443 on same exit.
+        let topo = VpnTopologySnapshot {
+            tenant_id: "t-bh".into(),
+            credential_rev: 1,
+            user_vpn_token: [9u8; 32],
+            allow_direct_exit: true,
+            client_region_code: Some("CN".into()),
+            transit_policy: AdminTransitPolicy {
+                mode: TransitPolicyMode::DirectOnly,
+                pinned_entries: vec![],
+                protocol_order: vec!["ss2022".into(), "vless-reality".into()],
+                forbid_direct_udp: false,
+                transit_chains: vec![],
+                fallback_to_auto: true,
+                policy_rev: 1,
+            },
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-houston".into(),
+                name: "Houston".into(),
+                overlay_ip: "100.64.0.22".into(),
+                flow_port: 18443,
+                online: true,
+                rtt_ms: Some(150),
+                region_code: "US".into(),
+                region_label: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![
+                    VpnProtocolEndpoint {
+                        protocol: "ss2022".into(),
+                        host: "203.0.113.22".into(),
+                        port: 58120,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_udp: true,
+                        supports_ipv6: false,
+                    },
+                    VpnProtocolEndpoint {
+                        protocol: "vless-reality".into(),
+                        host: "203.0.113.22".into(),
+                        port: 443,
+                        sni: Some("www.cloudflare.com".into()),
+                        public_key: Some("pubkey".into()),
+                        short_id: Some("01234567".into()),
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_udp: true,
+                        supports_ipv6: false,
+                    },
+                ],
+                schedule_hint: NodeScheduleHint::default(),
+            }],
+            ..Default::default()
+        };
+
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.set_overlay_reachable(false);
+        sel.update_topology(topo);
+        let ss_id = "direct:exit-houston:ss2022:58120";
+        let reality443_id = "direct:exit-houston:vless-reality:443";
+        let epoch = sel.topology_epoch();
+        let now = Instant::now();
+        sel.set_metrics(ss_id, Some(30), 0, true, now);
+        sel.set_metrics(reality443_id, Some(45), 0, true, now);
+
+        assert_eq!(
+            sel.evaluate_and_select("exit-houston", false, false, now)
+                .unwrap()
+                .id,
+            ss_id
+        );
+
+        let confirm_coord = Arc::new(BlackholeConfirmCoordinator::default());
+        let direct_ob: Arc<dyn Outbound> = Arc::new(DirectOutbound::new(
+            Arc::new(NoopSocketBinder),
+            vec![],
+        ));
+        let always_fail_probe: BlackholeConfirmProbe = Arc::new(|| Box::pin(async { false }));
+
+        // Spawn two real loopback HTTP probe servers for end-to-end BlackholeConfirmCoordinator tests:
+        // (a) Healthy 204 responder
+        let ok_probe_hits = Arc::new(AtomicUsize::new(0));
+        let ok_probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_probe_addr = ok_probe_listener.local_addr().unwrap();
+        let ok_probe_hits_srv = Arc::clone(&ok_probe_hits);
+        let ok_probe_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = ok_probe_listener.accept().await {
+                ok_probe_hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req = [0u8; 512];
+                    let _ = sock.read(&mut req).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let ok_probe_url = format!("http://127.0.0.1:{}/generate_204", ok_probe_addr.port());
+
+        // (b) Blackholed probe listener (accepts TCP + reads request, NEVER writes downlink bytes)
+        let bh_probe_hits = Arc::new(AtomicUsize::new(0));
+        let bh_probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bh_probe_addr = bh_probe_listener.local_addr().unwrap();
+        let bh_probe_hits_srv = Arc::clone(&bh_probe_hits);
+        let bh_probe_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = bh_probe_listener.accept().await {
+                bh_probe_hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req = [0u8; 512];
+                    let _ = sock.read(&mut req).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        let bh_probe_url = format!("http://127.0.0.1:{}/generate_204", bh_probe_addr.port());
+
+        // 2a. SOLITARY slow flow with ZERO sibling traffic: server waits 120ms (> 60ms deadline),
+        //     but real HTTP 204 confirmation probe over the candidate outbound SUCCEEDS ->
+        //     stream MUST NOT time out, receives "SOLITARY_OK", and SS2022 stays 100% healthy!
+        let (sol_client, mut sol_server) = tokio::io::duplex(4096);
+        let sol_task = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let _ = sol_server.read(&mut b).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            sol_server.write_all(b"SOLITARY_OK").await.unwrap();
+        });
+        let ok_confirm = confirm_coord.make_probe(
+            epoch,
+            ss_id.to_string(),
+            Arc::clone(&direct_ob),
+            ok_probe_url.clone(),
+            Duration::from_millis(500),
+        );
+        let mut sol_stream = FirstByteBlackholeStream::new(
+            Box::new(sol_client),
+            Arc::clone(&sel),
+            ss_id.to_string(),
+            epoch,
+            Duration::from_millis(60),
+            None,
+            ok_confirm,
+        );
+        sol_stream.write_all(b"GET /solitary-slow HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut sol_resp = [0u8; 11];
+        sol_stream
+            .read_exact(&mut sol_resp)
+            .await
+            .expect("solitary slow flow MUST survive when active 204 confirmation probe succeeds");
+        assert_eq!(&sol_resp, b"SOLITARY_OK");
+        assert!(
+            ok_probe_hits.load(Ordering::SeqCst) >= 1,
+            "active 204 confirmation probe must have executed for solitary slow flow"
+        );
+        assert!(
+            sel.metrics_for(ss_id)
+                .unwrap()
+                .is_effectively_healthy(Instant::now()),
+            "passing 204 confirmation probe must keep SS2022 healthy without failover"
+        );
+        assert_eq!(
+            sel.evaluate_and_select("exit-houston", false, false, Instant::now())
+                .unwrap()
+                .id,
+            ss_id
+        );
+        sol_task.abort();
+
+        // 2b. Confirmed blackhole via real failing loopback probe + single-flight coalescing:
+        //     3 concurrent stalled flows share ONE probe connection, all time out, and
+        //     blackhole_count increments once (base 120s cooldown) -> failover to vless-reality :443!
+        sel.on_network_roam();
+        let bh_epoch = sel.topology_epoch();
+        let mut stalled_handles = Vec::new();
+        let mut sink_tasks = Vec::new();
+        for _ in 0..3 {
+            let (client_io, mut server_sink) = tokio::io::duplex(4096);
+            sink_tasks.push(tokio::spawn(async move {
+                let mut sink_buf = [0u8; 512];
+                let _ = server_sink.read(&mut sink_buf).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }));
+            let bh_confirm = confirm_coord.make_probe(
+                bh_epoch,
+                ss_id.to_string(),
+                Arc::clone(&direct_ob),
+                bh_probe_url.clone(),
+                Duration::from_millis(80),
+            );
+            let mut guarded = FirstByteBlackholeStream::new(
+                Box::new(client_io),
+                Arc::clone(&sel),
+                ss_id.to_string(),
+                bh_epoch,
+                Duration::from_millis(60),
+                None,
+                bh_confirm,
+            );
+            stalled_handles.push(tokio::spawn(async move {
+                guarded.write_all(&[0xABu8; 256]).await.unwrap();
+                guarded.flush().await.unwrap();
+                let mut read_buf = [0u8; 64];
+                guarded.read(&mut read_buf).await
+            }));
+        }
+        for h in stalled_handles {
+            let err = h
+                .await
+                .unwrap()
+                .expect_err("blackholed stream must time out once active probe confirms blackhole");
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        }
+        for t in sink_tasks {
+            t.abort();
+        }
+        assert_eq!(
+            bh_probe_hits.load(Ordering::SeqCst),
+            1,
+            "single-flight coordinator must coalesce 3 concurrent stalled streams into 1 probe"
+        );
+        assert_eq!(
+            sel.metrics_for(ss_id).unwrap().blackhole_count,
+            1,
+            "concurrent burst must record base blackhole tier (1) rather than escalating to max"
+        );
+
+        // 3. SmartPathSelector MUST now skip blackholed SS2022 and choose vless-reality :443!
+        let next = sel
+            .evaluate_and_select("exit-houston", false, false, Instant::now())
+            .expect("must fail over to vless-reality :443");
+        assert_eq!(next.id, reality443_id);
+
+        // 4. on_network_roam() clears blackhole cooldown and restores Tier-1 SS2022!
+        sel.on_network_roam();
+        let after_roam_now = Instant::now();
+        sel.set_metrics(ss_id, Some(30), 0, true, after_roam_now);
+        sel.set_metrics(reality443_id, Some(45), 0, true, after_roam_now);
+        let restored = sel
+            .evaluate_and_select("exit-houston", false, false, after_roam_now)
+            .expect("must recover Tier-1 after roam");
+        assert_eq!(restored.id, ss_id);
+
+        // 5. Verify pass-through mode once first downlink byte arrives (never times out later)
+        //    and verify pre-roam stream timing out AFTER on_network_roam() does NOT re-blacklist!
+        let pre_roam_epoch = sel.topology_epoch();
+        let (pre_client, mut pre_sink) = tokio::io::duplex(4096);
+        let pre_sink_task = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let _ = pre_sink.read(&mut b).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut pre_guarded = FirstByteBlackholeStream::new(
+            Box::new(pre_client),
+            Arc::clone(&sel),
+            ss_id.to_string(),
+            pre_roam_epoch,
+            Duration::from_millis(60),
+            None,
+            Arc::clone(&always_fail_probe),
+        );
+        pre_guarded.write_all(b"PRE-ROAM").await.unwrap();
+        // Roam happens BEFORE the pre-roam stream times out!
+        sel.on_network_roam();
+        let mut rb = [0u8; 16];
+        let pre_err = pre_guarded
+            .read(&mut rb)
+            .await
+            .expect_err("stream itself still times out");
+        assert_eq!(pre_err.kind(), std::io::ErrorKind::TimedOut);
+        pre_sink_task.abort();
+        assert!(
+            sel.metrics_for(ss_id)
+                .unwrap()
+                .is_effectively_healthy(Instant::now()),
+            "pre-roam stream timeout MUST NOT re-blacklist candidate after on_network_roam()"
+        );
+
+        let cur_epoch = sel.topology_epoch();
+        let (client_ok, mut server_ok) = tokio::io::duplex(4096);
+        let ok_task = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let _ = server_ok.read(&mut b).await;
+            server_ok.write_all(b"OK").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            server_ok.write_all(b"LATER").await.unwrap();
+        });
+        let mut ok_stream = FirstByteBlackholeStream::new(
+            Box::new(client_ok),
+            Arc::clone(&sel),
+            ss_id.to_string(),
+            cur_epoch,
+            Duration::from_millis(60),
+            None,
+            Arc::clone(&always_fail_probe),
+        );
+        ok_stream.write_all(b"HELLO").await.unwrap();
+        let mut r1 = [0u8; 2];
+        ok_stream.read_exact(&mut r1).await.unwrap();
+        assert_eq!(&r1, b"OK");
+        // Second chunk arrives after 120ms (> 60ms first-byte deadline) -> succeeds cleanly!
+        let mut r2 = [0u8; 5];
+        ok_stream.read_exact(&mut r2).await.unwrap();
+        assert_eq!(&r2, b"LATER");
+        ok_task.abort();
+
+        // 6. Verify slow-site fast-path suppression with an ALREADY-ESTABLISHED sibling stream B:
+        //    B received its 1st byte BEFORE slow stream A wrote; B's subsequent download
+        //    chunk AFTER A's first_write_at refreshes downlink activity lock-free so
+        //    slow stream A (> timeout) disarms with ZERO confirmation probes fired!
+        let slow_epoch = sel.topology_epoch();
+        let sib_probe_calls = Arc::new(AtomicUsize::new(0));
+        let sib_probe_calls_fn = Arc::clone(&sib_probe_calls);
+        let counting_fail_probe: BlackholeConfirmProbe = Arc::new(move || {
+            sib_probe_calls_fn.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { false })
+        });
+        let (sib_client, mut sib_server) = tokio::io::duplex(4096);
+        let mut sib_stream = FirstByteBlackholeStream::new(
+            Box::new(sib_client),
+            Arc::clone(&sel),
+            ss_id.to_string(),
+            slow_epoch,
+            Duration::from_millis(60),
+            None,
+            Arc::clone(&counting_fail_probe),
+        );
+        sib_stream.write_all(b"GET /download").await.unwrap();
+        sib_server.write_all(b"CHUNK1").await.unwrap();
+        let mut c1 = [0u8; 6];
+        sib_stream.read_exact(&mut c1).await.unwrap();
+        assert_eq!(&c1, b"CHUNK1");
+
+        // Now open slow stream A AFTER B already got its 1st byte.
+        let (slow_client, mut slow_server) = tokio::io::duplex(4096);
+        let slow_task = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let _ = slow_server.read(&mut b).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            slow_server.write_all(b"SLOW_OK").await.unwrap();
+        });
+        let mut slow_stream = FirstByteBlackholeStream::new(
+            Box::new(slow_client),
+            Arc::clone(&sel),
+            ss_id.to_string(),
+            slow_epoch,
+            Duration::from_millis(60),
+            None,
+            Arc::clone(&counting_fail_probe),
+        );
+        slow_stream.write_all(b"GET /slow HTTP/1.1\r\n\r\n").await.unwrap();
+        // Spawn sibling B's second chunk strictly AFTER slow_stream's first_write_at!
+        let sib_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sib_server.write_all(b"CHUNK2").await.unwrap();
+            let mut c2 = [0u8; 6];
+            sib_stream.read_exact(&mut c2).await.unwrap();
+            assert_eq!(&c2, b"CHUNK2");
+            (sib_stream, sib_server)
+        });
+        let mut slow_resp = [0u8; 7];
+        slow_stream
+            .read_exact(&mut slow_resp)
+            .await
+            .expect("slow stream on a path with established sibling downloads must NOT time out");
+        assert_eq!(&slow_resp, b"SLOW_OK");
+        assert_eq!(
+            sib_probe_calls.load(Ordering::SeqCst),
+            0,
+            "lock-free sibling downlink activity must disarm slow stream without firing probes"
+        );
+        assert!(
+            sel.metrics_for(ss_id)
+                .unwrap()
+                .is_effectively_healthy(Instant::now()),
+            "established sibling download progress must prevent penalizing healthy path"
+        );
+        let (mut sib_stream, mut sib_server) = sib_task.await.unwrap();
+        slow_task.abort();
+
+        // 7. Verify pre-roam established sibling B receiving late buffered bytes AFTER
+        //    on_network_roam() does NOT suppress a post-roam blackhole stream!
+        sel.on_network_roam();
+        let post_roam_epoch = sel.topology_epoch();
+        let (post_client, mut post_server) = tokio::io::duplex(4096);
+        let post_sink_task = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let _ = post_server.read(&mut b).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut post_stream = FirstByteBlackholeStream::new(
+            Box::new(post_client),
+            Arc::clone(&sel),
+            ss_id.to_string(),
+            post_roam_epoch,
+            Duration::from_millis(60),
+            None,
+            Arc::clone(&always_fail_probe),
+        );
+        post_stream.write_all(b"POST-ROAM").await.unwrap();
+        let old_sib_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            sib_server.write_all(b"LATE").await.unwrap();
+            let mut c3 = [0u8; 4];
+            sib_stream.read_exact(&mut c3).await.unwrap();
+            assert_eq!(&c3, b"LATE");
+        });
+        let mut post_buf = [0u8; 16];
+        let post_err = post_stream
+            .read(&mut post_buf)
+            .await
+            .expect_err("detached pre-roam sibling must NOT suppress post-roam blackhole");
+        assert_eq!(post_err.kind(), std::io::ErrorKind::TimedOut);
+        old_sib_task.await.unwrap();
+        post_sink_task.abort();
+        assert!(
+            !sel.metrics_for(ss_id)
+                .unwrap()
+                .is_effectively_healthy(Instant::now()),
+            "post-roam blackhole must still penalize ss2022"
+        );
+        sel.on_network_roam();
+
+        // 8. Verify concurrent TCP dial / UDP socket creation (`record_dial_rtt_for_epoch`)
+        //    during a stalled stream's wait window NEVER suppresses a true downlink blackhole!
+        let dial_epoch = sel.topology_epoch();
+        let (bh_client, mut bh_server) = tokio::io::duplex(4096);
+        let sel_dial = Arc::clone(&sel);
+        let bh_task = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let _ = bh_server.read(&mut b).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Another TCP connect / UDP bind succeeds while downlink is 100% blackholed:
+            assert!(sel_dial.record_dial_rtt_for_epoch(dial_epoch, ss_id, 18, Instant::now()));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut bh_stream = FirstByteBlackholeStream::new(
+            Box::new(bh_client),
+            Arc::clone(&sel),
+            ss_id.to_string(),
+            dial_epoch,
+            Duration::from_millis(60),
+            None,
+            Arc::clone(&always_fail_probe),
+        );
+        bh_stream.write_all(b"GET /stalled").await.unwrap();
+        let mut bh_buf = [0u8; 16];
+        let bh_err = bh_stream
+            .read(&mut bh_buf)
+            .await
+            .expect_err("dial RTT without downlink bytes MUST NOT suppress blackhole timeout");
+        assert_eq!(bh_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            !sel.metrics_for(ss_id)
+                .unwrap()
+                .is_effectively_healthy(Instant::now()),
+            "blackhole must penalize ss2022 even when concurrent TCP dials succeed"
+        );
+        bh_task.abort();
+        ok_probe_srv.abort();
+        bh_probe_srv.abort();
     }
 }

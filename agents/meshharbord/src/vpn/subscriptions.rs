@@ -96,6 +96,15 @@ pub enum ServerCanonicalProxyProtocol {
         #[serde(default)]
         vision: bool,
     },
+    Hysteria2 {
+        password: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sni: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        obfs: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        obfs_password: Option<String>,
+    },
 }
 
 /// Exact serde representation of one proxy node returned inside `auto_profile.nodes`.
@@ -112,6 +121,8 @@ pub struct ServerCanonicalProxyNode {
     pub region: String,
     #[serde(default)]
     pub line_name: String,
+    #[serde(default)]
+    pub exit_id: String,
     #[serde(default)]
     pub exit_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,12 +367,78 @@ pub struct NormalizedProxyNode {
     #[serde(default)]
     pub line_name: String,
     #[serde(default)]
+    pub exit_id: String,
+    #[serde(default)]
     pub exit_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_exit_ip: Option<String>,
     #[serde(default)]
     pub multiplier_ppm: u32,
     pub protocol: NormalizedProxyProtocol,
+}
+
+impl NormalizedProxyNode {
+    /// Convert this normalized proxy node into a [`meshharbor_vpn_core::protocol_selector::ProxyProtocolCandidate`]
+    /// using the exact rendered Mihomo proxy name (stripping any leading `"📍"` prefix).
+    pub fn to_protocol_candidate(
+        &self,
+    ) -> meshharbor_vpn_core::protocol_selector::ProxyProtocolCandidate {
+        let proto_kind: &str = match &self.protocol {
+            NormalizedProxyProtocol::Ss2022 { .. } => "ss2022",
+            NormalizedProxyProtocol::Shadowsocks { .. } => "shadowsocks",
+            NormalizedProxyProtocol::VlessReality { .. } => "vless_reality",
+            NormalizedProxyProtocol::Vless { tls, network, .. } => {
+                if *tls {
+                    if network.eq_ignore_ascii_case("ws") {
+                        "wss"
+                    } else {
+                        "tls"
+                    }
+                } else {
+                    "vless_plain"
+                }
+            }
+            NormalizedProxyProtocol::Vmess { tls, network, .. } => {
+                if *tls {
+                    if network.eq_ignore_ascii_case("ws") {
+                        "wss"
+                    } else {
+                        "tls"
+                    }
+                } else {
+                    "vmess"
+                }
+            }
+            NormalizedProxyProtocol::Trojan { .. } => "trojan",
+            NormalizedProxyProtocol::Hysteria2 { .. } => "hysteria2",
+            NormalizedProxyProtocol::GenericClash { proxy_type, .. } => proxy_type.as_str(),
+        };
+        let rendered_name = self.name.trim().trim_start_matches("📍").trim();
+        let name = if rendered_name.is_empty() {
+            format!("{}:{}", self.server.trim(), self.port)
+        } else {
+            rendered_name.to_string()
+        };
+        meshharbor_vpn_core::protocol_selector::ProxyProtocolCandidate {
+            name,
+            exit_id: self.exit_id.trim().to_string(),
+            exit_name: self.exit_name.trim().to_string(),
+            verified_exit_ip: self
+                .verified_exit_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            city: self.city.trim().to_string(),
+            server: self.server.trim().to_string(),
+            port: self.port,
+            tier: meshharbor_vpn_core::protocol_selector::classify_protocol_tier(
+                proto_kind,
+                self.port,
+            ),
+            multiplier_ppm: self.multiplier_ppm,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,6 +541,32 @@ impl ResolvedSubscriptionProfile {
                     ws_host: None,
                     grpc_service_name: None,
                 },
+                ServerCanonicalProxyProtocol::Hysteria2 {
+                    password,
+                    sni,
+                    obfs,
+                    obfs_password,
+                } => NormalizedProxyProtocol::Hysteria2 {
+                    password: password.trim().to_string(),
+                    sni: sni
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    skip_cert_verify: false,
+                    obfs: obfs
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    obfs_password: obfs_password
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    alpn: Vec::new(),
+                    ports: None,
+                },
             };
             nodes.push(NormalizedProxyNode {
                 name: unique_name,
@@ -473,6 +576,7 @@ impl ResolvedSubscriptionProfile {
                 country: n.country.trim().to_ascii_uppercase(),
                 region: n.region.trim().to_string(),
                 line_name: n.line_name.trim().to_string(),
+                exit_id: n.exit_id.trim().to_string(),
                 exit_name: n.exit_name.trim().to_string(),
                 verified_exit_ip: n
                     .verified_exit_ip
@@ -1646,6 +1750,7 @@ pub(crate) fn normalize_clash_proxy_objects(items: &[serde_json::Value]) -> Vec<
             country: String::new(),
             region: String::new(),
             line_name: String::new(),
+            exit_id: String::new(),
             exit_name: String::new(),
             verified_exit_ip: None,
             multiplier_ppm: 1_000_000,
@@ -1800,6 +1905,7 @@ fn parse_ss_uri(rest: &str) -> Option<NormalizedProxyNode> {
         country: String::new(),
         region: String::new(),
         line_name: String::new(),
+        exit_id: String::new(),
         exit_name: String::new(),
         verified_exit_ip: None,
         multiplier_ppm: 1_000_000,
@@ -1901,6 +2007,7 @@ fn parse_vless_uri(rest: &str) -> Option<NormalizedProxyNode> {
         country: String::new(),
         region: String::new(),
         line_name: String::new(),
+        exit_id: String::new(),
         exit_name: String::new(),
         verified_exit_ip: None,
         multiplier_ppm: 1_000_000,
@@ -1935,6 +2042,7 @@ fn parse_vmess_uri(rest: &str) -> Option<NormalizedProxyNode> {
         country: String::new(),
         region: String::new(),
         line_name: String::new(),
+        exit_id: String::new(),
         exit_name: String::new(),
         verified_exit_ip: None,
         multiplier_ppm: 1_000_000,
@@ -2008,6 +2116,7 @@ fn parse_trojan_uri(rest: &str) -> Option<NormalizedProxyNode> {
         country: String::new(),
         region: String::new(),
         line_name: String::new(),
+        exit_id: String::new(),
         exit_name: String::new(),
         verified_exit_ip: None,
         multiplier_ppm: 1_000_000,
@@ -2069,6 +2178,7 @@ fn parse_hysteria2_uri(rest: &str) -> Option<NormalizedProxyNode> {
         country: String::new(),
         region: String::new(),
         line_name: String::new(),
+        exit_id: String::new(),
         exit_name: String::new(),
         verified_exit_ip: None,
         multiplier_ppm: 1_000_000,
@@ -4288,6 +4398,7 @@ rules:
                     country: "SG".into(),
                     region: "SG".into(),
                     line_name: "po0-gz".into(),
+                    exit_id: "exit-sg-1".into(),
                     exit_name: "legend-sg".into(),
                     verified_exit_ip: Some("217.116.175.208".into()),
                     multiplier_ppm: 1_000_000,

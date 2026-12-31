@@ -18,6 +18,7 @@ pub mod ingress;
 pub mod local_proxy;
 pub mod outbounds;
 pub mod policy_group;
+pub mod protocol_selector;
 pub mod quota;
 pub mod router_lan_policy;
 pub mod rules;

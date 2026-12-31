@@ -27,6 +27,8 @@ pub mod openwrt_mix;
 #[cfg(feature = "vpn-client")]
 pub mod profile_overrides;
 #[cfg(feature = "vpn-client")]
+pub mod protocol_watchdog;
+#[cfg(feature = "vpn-client")]
 pub mod runtime_settings;
 #[cfg(feature = "vpn-client")]
 pub mod subscriptions;
@@ -1452,7 +1454,7 @@ mod runtime {
     /// Top-level Smart Mesh VPN daemon runtime shared by `signaling`, `LocalAPI`, and `main`.
     pub struct VpnRuntimeManager {
         self_weak: std::sync::Weak<Self>,
-        shutting_down: std::sync::atomic::AtomicBool,
+        shutting_down: Arc<std::sync::atomic::AtomicBool>,
         extra_tun_exclude_ips: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
         /// Wakes the debounced live TUN exclude watcher when carrier IPs are
         /// added/removed while TUN is running (`P1-8`).
@@ -1484,6 +1486,15 @@ mod runtime {
         sys_proxy_guard_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
         /// Bounded live Mihomo `/logs` WebSocket collector + 5,000-entry redacted ring buffer.
         log_collector: logs::MihomoLogCollector,
+        /// Network-aware automatic protocol selection & downlink-blackhole state machine
+        /// (strictly active ONLY for MeshHarbor's `auto` subscription profile).
+        protocol_selector:
+            Arc<std::sync::Mutex<meshharbor_vpn_core::protocol_selector::ProtocolSelector>>,
+        /// Serializes user manual `PUT /proxies/{group}` selections against automatic
+        /// protocol-watchdog switches so an automatic switch can never overwrite a newer manual choice.
+        selector_write_lock: Arc<tokio::sync::Mutex<()>>,
+        /// Active cancellable Mihomo automatic protocol watchdog task handle (one per generation).
+        protocol_watchdog: std::sync::Mutex<Option<protocol_watchdog::ProtocolWatchdogHandle>>,
         /// Monotonic mutation revision returned by fast-path runtime operations (`VpnSelectMember`).
         runtime_rev: std::sync::atomic::AtomicU64,
         /// Monotonic cache-invalidation revision bumped on every config, subscription, template,
@@ -2210,7 +2221,7 @@ mod runtime {
 
             let mgr = Arc::new_cyclic(|weak| Self {
                 self_weak: weak.clone(),
-                shutting_down: std::sync::atomic::AtomicBool::new(false),
+                shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 extra_tun_exclude_ips: Arc::new(std::sync::Mutex::new(
                     std::collections::BTreeSet::new(),
                 )),
@@ -2228,6 +2239,11 @@ mod runtime {
                 sys_proxy_guard_tx,
                 sys_proxy_guard_task: std::sync::Mutex::new(None),
                 log_collector: logs::MihomoLogCollector::new(),
+                protocol_selector: Arc::new(std::sync::Mutex::new(
+                    meshharbor_vpn_core::protocol_selector::ProtocolSelector::new(),
+                )),
+                selector_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                protocol_watchdog: std::sync::Mutex::new(None),
                 runtime_rev: std::sync::atomic::AtomicU64::new(init_applied_rev),
                 preview_config_rev: std::sync::atomic::AtomicU64::new(1),
                 web_ui_cfg: tokio::sync::Mutex::new(web_ui_cfg),
@@ -2972,33 +2988,52 @@ mod runtime {
             Ok(())
         }
 
+        async fn stop_protocol_watchdog_and_wait(&self) {
+            let wd_opt = self
+                .protocol_watchdog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(wd) = wd_opt {
+                wd.stop_and_wait().await;
+            }
+        }
+
         async fn clear_mihomo_handle_if_current(&self, target: &Arc<mihomo_api::MihomoRuntimeHandle>) {
-            let mut st = self.state.lock().await;
-            if st
-                .mihomo
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, target))
-            {
-                st.mihomo = None;
-                st.mihomo_purpose = MihomoPurpose::Off;
-                st.mihomo_gateway_mode = None;
-                st.mihomo_ctrl_port = None;
-                st.mihomo_ctrl_secret = None;
-                st.mihomo_group_order.clear();
-                st.mihomo_effective_rules.clear();
-                #[cfg(target_os = "linux")]
+            let matched = {
+                let mut st = self.state.lock().await;
+                if st
+                    .mihomo
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, target))
                 {
-                    st.mihomo_listener_health = None;
+                    st.mihomo = None;
+                    st.mihomo_purpose = MihomoPurpose::Off;
+                    st.mihomo_gateway_mode = None;
+                    st.mihomo_ctrl_port = None;
+                    st.mihomo_ctrl_secret = None;
+                    st.mihomo_group_order.clear();
+                    st.mihomo_effective_rules.clear();
+                    #[cfg(target_os = "linux")]
+                    {
+                        st.mihomo_listener_health = None;
+                    }
+                    st.active_core_binary_sha256 = None;
+                    st.applied_profile_id = None;
+                    st.standby_probe_fingerprint = None;
+                    st.cached_live_groups = None;
+                    st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
+                    st.groups_revision = st.groups_revision.wrapping_add(1);
+                    st.tls_fallback_enabled = false;
+                    st.running = false;
+                    st.listen_addr = None;
+                    true
+                } else {
+                    false
                 }
-                st.active_core_binary_sha256 = None;
-                st.applied_profile_id = None;
-                st.standby_probe_fingerprint = None;
-                st.cached_live_groups = None;
-                st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
-                st.groups_revision = st.groups_revision.wrapping_add(1);
-                st.tls_fallback_enabled = false;
-                st.running = false;
-                st.listen_addr = None;
+            };
+            if matched {
+                self.stop_protocol_watchdog_and_wait().await;
             }
         }
 
@@ -3011,6 +3046,7 @@ mod runtime {
             backup_path: &std::path::Path,
             config_path: &std::path::Path,
         ) {
+            self.stop_protocol_watchdog_and_wait().await;
             self.log_collector.detach();
             self.clear_mihomo_handle_if_current(&active).await;
             active.stop_and_wait().await;
@@ -3020,6 +3056,7 @@ mod runtime {
         }
 
         async fn stop_mihomo_and_bridge(&self) {
+            self.stop_protocol_watchdog_and_wait().await;
             self.log_collector.detach();
             let (mihomo_opt, bridge_opt) = {
                 let mut st = self.state.lock().await;
@@ -3178,6 +3215,7 @@ mod runtime {
                 task.abort();
             }
             self.log_collector.shutdown();
+            self.stop_protocol_watchdog_and_wait().await;
             self.clear_pending_mihomo_recovery();
             let _reconcile_guard = self.reconcile_lock.lock().await;
             if let Some(mut wd) = self.state.lock().await.rollback_watchdog.take() {
@@ -3260,6 +3298,16 @@ mod runtime {
             if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
+            let network_fp = protocol_watchdog::compute_host_network_fingerprint(summary);
+            let roam_network_epoch = {
+                let mut sel = self
+                    .protocol_selector
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                sel.on_network_roam(&network_fp, std::time::Instant::now());
+                sel.network_epoch()
+            };
+            self.engine.smart_route().on_network_roam();
             let (mihomo_opt, should_retry_core) = {
                 let st = self.state.lock().await;
                 let retry = st.cfg.enabled
@@ -3302,6 +3350,13 @@ mod runtime {
                 let force_reapply_drift = self.state.lock().await.cfg.advanced.system_proxy_guard;
                 self.reconcile_system_proxy_drift_if_active(force_reapply_drift)
                     .await;
+                if let Some(ref wd) = *self
+                    .protocol_watchdog
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                {
+                    wd.notify_roam_at_epoch(&network_fp, roam_network_epoch);
+                }
             } else if should_retry_core
                 && let Some(mgr) = self.self_weak.upgrade()
                 && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -3525,6 +3580,7 @@ mod runtime {
                 }
                 (removed, recover)
             };
+            self.stop_protocol_watchdog_and_wait().await;
             let _ = self.disable_system_proxy_async().await;
             if let Some(m) = removed {
                 m.stop_and_wait().await;
@@ -6955,6 +7011,19 @@ mod runtime {
                 }
             };
 
+            let is_auto_protocol_active = running
+                && st.mihomo.is_some()
+                && st.applied_profile_id.as_deref() == Some(subscriptions::AUTO_PROFILE_ID);
+            let auto_protocol_status = {
+                let sel = self
+                    .protocol_selector
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let dto =
+                    protocol_watchdog::to_local_auto_protocol_status(&sel, is_auto_protocol_active);
+                (dto.active || dto.switched_to.is_some()).then_some(dto)
+            };
+
             LocalVpnStatus {
                 running,
                 gateway_mode: st.cfg.gateway_mode.clone(),
@@ -7034,6 +7103,7 @@ mod runtime {
                 dns_listener_healthy,
                 rollback_pending_apply_id,
                 rollback_expires_at_ms,
+                auto_protocol_status,
             }
         }
 
@@ -7908,18 +7978,34 @@ mod runtime {
                         .await;
                     bail!("{reason}");
                 }
-                let selected_name =
-                    match select_mihomo_proxy_for_groups(&mihomo, group, member, &live_groups).await
-                    {
-                        Ok(resolved) => resolved,
-                        Err(err) => {
-                            if let Some(reason) = mihomo.try_check_exited() {
-                                self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
-                                    .await;
-                            }
-                            return Err(err);
+                // Serialize manual `PUT /proxies/{group}` with automatic protocol-watchdog writes
+                // so an in-flight automatic failover/restore can NEVER overwrite a newer manual choice.
+                let select_res = {
+                    let _sel_write_guard = self.selector_write_lock.lock().await;
+                    self.protocol_selector
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .bump_manual_selection_epoch();
+                    let res =
+                        select_mihomo_proxy_for_groups(&mihomo, group, member, &live_groups).await;
+                    if let Ok(resolved) = res {
+                        self.protocol_selector
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_manual_selection(group, resolved);
+                    }
+                    res
+                };
+                let selected_name = match select_res {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        if let Some(reason) = mihomo.try_check_exited() {
+                            self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
+                                .await;
                         }
-                    };
+                        return Err(err);
+                    }
+                };
                 if self.engine.select_group_member(group, member).is_err()
                     && selected_name != member
                 {
@@ -7952,6 +8038,10 @@ mod runtime {
                     .ok_or_else(|| {
                         anyhow!("member `{member}` is not in policy group `{group}`")
                     })?;
+                self.protocol_selector
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_manual_selection(group, &matched_member);
                 (matched_member, is_running)
             } else {
                 self.engine.select_group_member(group, member)?;
@@ -7960,6 +8050,10 @@ mod runtime {
                     .policy_groups()
                     .selected_member(group)
                     .unwrap_or_else(|| member.to_string());
+                self.protocol_selector
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_manual_selection(group, &sel);
                 (sel, is_running)
             };
             let cfg_to_persist = {
@@ -11117,6 +11211,11 @@ mod runtime {
             } else {
                 cfg_snap.route_mode.as_str()
             };
+            // P0: Stop and await any previous auto-protocol watchdog strictly BEFORE hot-reloading
+            // or restarting Mihomo so an outgoing `"auto"` watchdog can NEVER mutate a newly loaded
+            // external/custom profile on a reused Mihomo handle!
+            self.stop_protocol_watchdog_and_wait().await;
+
             let active_mihomo = if can_reuse_child {
                 let existing = existing_mihomo.unwrap();
                 match existing.reload_config(&config_path).await {
@@ -11493,6 +11592,13 @@ mod runtime {
                 .lock()
                 .await
                 .mark_reconciled(active_sub_fp);
+            let auto_watchdog_candidates = if !game_only_mode
+                && compiled_profile_id.as_deref() == Some(subscriptions::AUTO_PROFILE_ID)
+            {
+                rendered.auto_protocol_candidates
+            } else {
+                Vec::new()
+            };
             if !rendered.uses_legacy_bridge {
                 let old_bridge = self.state.lock().await.smart_bridge.take();
                 if let Some((_, b)) = old_bridge {
@@ -11507,7 +11613,14 @@ mod runtime {
             self.ensure_netwatch_roam_listener();
             self.attach_mihomo_watchdog(&active_mihomo);
             self.log_collector.attach(ctrl_port, ctrl_secret.clone());
-            {
+            self.stop_protocol_watchdog_and_wait().await;
+            let watchdog_mihomo = Arc::clone(&active_mihomo);
+            let watchdog_profile_id = if game_only_mode {
+                None
+            } else {
+                compiled_profile_id.clone()
+            };
+            let persisted_group_selections = {
                 let mut st = self.state.lock().await;
                 st.mihomo = Some(active_mihomo);
                 st.mihomo_purpose = if game_only_mode {
@@ -11546,6 +11659,38 @@ mod runtime {
                 st.running = !game_only_mode;
                 st.listen_addr = (!game_only_mode).then_some(listen_addr_str);
                 self.clear_pending_mihomo_recovery_keep_streak();
+                st.cfg.group_selections.clone()
+            };
+            if let Some(ref pid) = watchdog_profile_id
+                && pid == subscriptions::AUTO_PROFILE_ID
+                && !auto_watchdog_candidates.is_empty()
+            {
+                let boot_fp = protocol_watchdog::compute_host_network_fingerprint("boot");
+                {
+                    let mut sel = self
+                        .protocol_selector
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if sel.active_fingerprint().as_str() == "boot" && boot_fp != "boot" {
+                        sel.on_network_roam(&boot_fp, std::time::Instant::now());
+                    }
+                    for (g, m) in &persisted_group_selections {
+                        sel.ensure_preferred_member(g, m);
+                    }
+                }
+                let spawned = protocol_watchdog::spawn_protocol_watchdog(
+                    pid,
+                    auto_watchdog_candidates,
+                    watchdog_mihomo,
+                    Arc::clone(&self.protocol_selector),
+                    Arc::clone(&self.selector_write_lock),
+                    Arc::clone(&self.shutting_down),
+                    protocol_watchdog::ProtocolWatchdogConfig::default(),
+                );
+                *self
+                    .protocol_watchdog
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = spawned;
             }
 
             Ok(true)
@@ -18511,6 +18656,7 @@ mod runtime {
                                 country: "SG".into(),
                                 region: "SG".into(),
                                 line_name: "po0-gz".into(),
+                                exit_id: "exit-sg-1".into(),
                                 exit_name: "legend-sg".into(),
                                 verified_exit_ip: None,
                                 multiplier_ppm: 1_000_000,
@@ -20300,6 +20446,7 @@ prepend-rules:
                 unresolved_pinned_game_target: None,
                 tun_enabled: false,
                 tun_extra_exclude_ips: vec![],
+                auto_protocol_candidates: vec![],
             };
             let mut selections = BTreeMap::new();
             selections.insert("Proxy".into(), "US-01".into());

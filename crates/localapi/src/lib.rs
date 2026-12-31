@@ -2632,6 +2632,30 @@ pub struct LocalVpnStatus {
     pub rollback_pending_apply_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_expires_at_ms: Option<i64>,
+    /// Optional network-aware automatic protocol selection & downlink-blackhole failover telemetry
+    /// (populated only for MeshHarbor's `auto` subscription profile).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_protocol_status: Option<LocalVpnAutoProtocolStatus>,
+}
+
+/// Lightweight serializable telemetry for network-aware automatic protocol failover.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnAutoProtocolStatus {
+    pub active: bool,
+    pub network_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switched_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switched_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_switch_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switched_at_ms: Option<i64>,
+    #[serde(default)]
+    pub active_failover_count: usize,
 }
 
 /// Accept either a JSON string array (`["localhost", "*.local"]`) or a delimited

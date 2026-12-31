@@ -36,6 +36,11 @@ use crate::types::{EntryLoadSummary, SelectedPathSummary, TransportCaps, is_mesh
 
 /// Duration an unhealthy path is suppressed from selection when healthy alternatives exist.
 const UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(30);
+/// Base cooldown applied when a candidate triggers a first-byte downlink blackhole timeout
+/// (stronger than transient dial failure; cleared immediately on `on_network_roam()`).
+const FIRST_BYTE_BLACKHOLE_BASE_COOLDOWN: Duration = Duration::from_secs(120);
+/// Maximum exponential cooldown cap for repeated first-byte downlink blackholes.
+const FIRST_BYTE_BLACKHOLE_MAX_COOLDOWN: Duration = Duration::from_secs(600);
 /// Shorter half-open retry cooldown when EVERY eligible candidate for an exit is unhealthy
 /// (e.g. after a brief Wi-Fi outage), allowing automatic self-healing on subsequent requests.
 const ALL_UNHEALTHY_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
@@ -681,6 +686,12 @@ pub struct PathHealthMetrics {
     pub healthy: bool,
     pub last_updated: Option<Instant>,
     pub measurement_gen: u64,
+    /// Active downlink-blackhole suppression deadline (stronger cooldown `>= 120s`,
+    /// cleared immediately by `SmartPathSelector::on_network_roam()` or healthy probe).
+    pub blackholed_until: Option<Instant>,
+    pub blackhole_count: u32,
+    /// Last timestamp at which any real downlink data (or 204 probe response) arrived on this path.
+    pub last_downlink_at: Option<Instant>,
 }
 
 impl Default for PathHealthMetrics {
@@ -696,11 +707,27 @@ impl Default for PathHealthMetrics {
             healthy: true,
             last_updated: None,
             measurement_gen: 0,
+            blackholed_until: None,
+            blackhole_count: 0,
+            last_downlink_at: None,
         }
     }
 }
 
 impl PathHealthMetrics {
+    /// Returns `true` when this candidate is eligible as healthy at `now`, enforcing both
+    /// standard transient unhealthy cooldown (`30s`) and stronger downlink-blackhole cooldown (`>= 120s`).
+    #[inline]
+    pub fn is_effectively_healthy(&self, now: Instant) -> bool {
+        if self.blackholed_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.healthy
+            || self
+                .last_updated
+                .is_some_and(|t| now.saturating_duration_since(t) >= UNHEALTHY_COOLDOWN)
+    }
+
     #[inline]
     pub fn effective_peak_rtt_ms(&self) -> f64 {
         self.peak_rtt_ms.unwrap_or_else(|| {
@@ -767,6 +794,53 @@ struct AffinityEntry {
     last_used: Instant,
 }
 
+/// Lock-free monotonic downlink timestamp handle bound to a single `SmartPathSelector` epoch.
+///
+/// Stores `ns + 1` elapsed since `base` (`0` = no downlink bytes observed in this epoch).
+/// Detached automatically on `on_network_roam()` / `reset_unhealthy()` / `purge_idle_state()`
+/// so pre-roam streams can never pollute post-roam blackhole detection.
+#[derive(Clone, Debug)]
+pub struct DownlinkActivityHandle {
+    base: Instant,
+    last_rx_ns: Arc<AtomicU64>,
+}
+
+impl DownlinkActivityHandle {
+    fn new(base: Instant) -> Self {
+        Self {
+            base,
+            last_rx_ns: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn encode_ns(base: Instant, t: Instant) -> Option<u64> {
+        let dur = t.checked_duration_since(base)?;
+        let ns = dur.as_nanos().min((u64::MAX - 1) as u128) as u64;
+        Some(ns.saturating_add(1))
+    }
+
+    /// Record real application-layer downlink bytes arriving at `now` without locks or allocations.
+    #[inline]
+    pub fn record_rx(&self, now: Instant) {
+        if let Some(stamp) = Self::encode_ns(self.base, now) {
+            self.last_rx_ns.fetch_max(stamp, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn has_activity_since(&self, since: Instant) -> bool {
+        let stamp = self.last_rx_ns.load(Ordering::Acquire);
+        if stamp == 0 {
+            return false;
+        }
+        match Self::encode_ns(self.base, since) {
+            Some(since_stamp) => stamp >= since_stamp,
+            None => true,
+        }
+    }
+}
+
 struct SelectorInner {
     topology: VpnTopologySnapshot,
     candidates_by_exit: HashMap<String, Vec<CandidatePath>>,
@@ -775,6 +849,10 @@ struct SelectorInner {
     load_counters: HashMap<String, Arc<PathLoadCounter>>,
     /// Per-entry aggregate lock-free active flow load counters keyed by `entry_id`.
     entry_load_counters: HashMap<String, Arc<PathLoadCounter>>,
+    /// Per-candidate lock-free downlink activity stamps keyed by `path_id`.
+    /// Replaced on `on_network_roam()` / `reset_unhealthy()` and cleared on `purge_idle_state()`
+    /// so pre-roam streams cannot pollute post-roam blackhole detection.
+    downlink_activity: HashMap<String, DownlinkActivityHandle>,
     /// Bounded destination-affinity cache keyed by `(exit_id_hash, traffic_class, dst_host_hash)`.
     affinity_cache: HashMap<(u64, TrafficClass, u64), AffinityEntry>,
     /// Monotonic flow nonce fed into Efraimidis-Spirakis Weighted Rendezvous hashing.
@@ -801,6 +879,7 @@ impl Default for SelectorInner {
             metrics: HashMap::new(),
             load_counters: HashMap::new(),
             entry_load_counters: HashMap::new(),
+            downlink_activity: HashMap::new(),
             affinity_cache: HashMap::new(),
             lb_cursor: 0,
             wrv_seed: rand::rng().next_u64(),
@@ -815,6 +894,7 @@ impl Default for SelectorInner {
 /// Smart Multi-Hop Path Selector shared by `PolicyGroupManager`, `TunLoop`, and `LocalProxy`.
 pub struct SmartPathSelector {
     hysteresis: HysteresisConfig,
+    created_at: Instant,
     inner: RwLock<SelectorInner>,
 }
 
@@ -822,6 +902,7 @@ impl SmartPathSelector {
     pub fn new(hysteresis: HysteresisConfig) -> Arc<Self> {
         Arc::new(Self {
             hysteresis,
+            created_at: Instant::now(),
             inner: RwLock::new(SelectorInner::default()),
         })
     }
@@ -845,6 +926,8 @@ impl SmartPathSelector {
         g.load_counters.shrink_to_fit();
         g.entry_load_counters.clear();
         g.entry_load_counters.shrink_to_fit();
+        g.downlink_activity.clear();
+        g.downlink_activity.shrink_to_fit();
         g.affinity_cache.clear();
         g.affinity_cache.shrink_to_fit();
         g.lb_cursor = 0;
@@ -873,6 +956,9 @@ impl SmartPathSelector {
             for p in &paths {
                 valid_path_ids.insert(p.id.clone());
                 g.load_counters.entry(p.id.clone()).or_default();
+                g.downlink_activity
+                    .entry(p.id.clone())
+                    .or_insert_with(|| DownlinkActivityHandle::new(self.created_at));
                 for hid in p.distinct_transit_hop_ids() {
                     valid_entry_ids.insert(hid.to_string());
                     g.entry_load_counters.entry(hid.to_string()).or_default();
@@ -913,6 +999,9 @@ impl SmartPathSelector {
                         healthy: exit.online,
                         last_updated: None,
                         measurement_gen: 0,
+                        blackholed_until: None,
+                        blackhole_count: 0,
+                        last_downlink_at: None,
                     }
                 });
             }
@@ -923,6 +1012,8 @@ impl SmartPathSelector {
         g.load_counters.retain(|id, _| valid_path_ids.contains(id));
         g.entry_load_counters
             .retain(|id, _| valid_entry_ids.contains(id));
+        g.downlink_activity
+            .retain(|id, _| valid_path_ids.contains(id));
 
         let policy_changed = g.topology.transit_policy != topology.transit_policy
             || g.topology.exit_transit_policies != topology.exit_transit_policies
@@ -979,14 +1070,144 @@ impl SmartPathSelector {
         self.inner.read().overlay_reachable
     }
 
-    /// Clear transient unhealthy marks across all candidates (e.g. after network rebind).
+    /// Clear transient unhealthy marks across all candidates (e.g. after network rebind),
+    /// advancing `topology_epoch` so pre-rebind streams cannot reapply stale failures.
     pub fn reset_unhealthy(&self) {
         let mut g = self.inner.write();
+        g.topology_epoch = g.topology_epoch.wrapping_add(1).max(1);
         for m in g.metrics.values_mut() {
             m.healthy = true;
             m.consecutive_failures = 0;
             m.loss_ppm = 0;
+            m.blackholed_until = None;
+            m.blackhole_count = 0;
+            m.last_downlink_at = None;
         }
+        for handle in g.downlink_activity.values_mut() {
+            *handle = DownlinkActivityHandle::new(self.created_at);
+        }
+    }
+
+    /// React to a network roam (Wi-Fi <-> 5G / interface change) by advancing `topology_epoch`
+    /// (fencing pre-roam in-flight streams from reapplying cleared cooldowns) and clearing stale
+    /// per-network unhealthy & downlink-blackhole marks plus sticky slot/affinity pins so Tier-1
+    /// fast paths recover immediately on clean broadband.
+    pub fn on_network_roam(&self) {
+        let mut g = self.inner.write();
+        g.topology_epoch = g.topology_epoch.wrapping_add(1).max(1);
+        for m in g.metrics.values_mut() {
+            m.healthy = true;
+            m.consecutive_failures = 0;
+            m.loss_ppm = 0;
+            m.blackholed_until = None;
+            m.blackhole_count = 0;
+            m.last_downlink_at = None;
+        }
+        for handle in g.downlink_activity.values_mut() {
+            *handle = DownlinkActivityHandle::new(self.created_at);
+        }
+        g.active_slots.clear();
+        g.affinity_cache.clear();
+    }
+
+    /// Record a confirmed first-byte downlink blackhole on `candidate_id` (TCP connected and
+    /// uplink payload sent, but 0 downlink bytes received before the first-byte deadline).
+    ///
+    /// Applies a stronger blackhole cooldown (`>= 120s`, doubling up to `600s` on repeat
+    /// failures) and evicts sticky slot & destination-affinity pins for `candidate_id` so
+    /// subsequent flows immediately fail over to higher-traversal protocols (e.g. `vless-reality`
+    /// `:443`). Cleared automatically by [`Self::on_network_roam`].
+    pub fn record_first_byte_blackhole(&self, candidate_id: &str) {
+        self.record_first_byte_blackhole_at(candidate_id, Instant::now());
+    }
+
+    /// Deterministic time-injected variant of [`Self::record_first_byte_blackhole`].
+    pub fn record_first_byte_blackhole_at(&self, candidate_id: &str, now: Instant) {
+        let mut g = self.inner.write();
+        if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(candidate_id) {
+            return;
+        }
+        Self::record_first_byte_blackhole_locked(&mut g, candidate_id, now);
+    }
+
+    /// Epoch-fenced variant of [`Self::record_first_byte_blackhole_at`] preventing late
+    /// first-byte timeouts after a topology reload from polluting or recreating pruned metrics.
+    pub fn record_first_byte_blackhole_for_epoch(
+        &self,
+        expected_epoch: u64,
+        candidate_id: &str,
+        now: Instant,
+    ) -> bool {
+        let mut g = self.inner.write();
+        if g.topology_epoch != expected_epoch {
+            return false;
+        }
+        if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(candidate_id) {
+            return false;
+        }
+        Self::record_first_byte_blackhole_locked(&mut g, candidate_id, now);
+        true
+    }
+
+    fn record_first_byte_blackhole_locked(
+        g: &mut SelectorInner,
+        candidate_id: &str,
+        now: Instant,
+    ) {
+        let entry = g.metrics.entry(candidate_id.to_string()).or_default();
+        if entry.blackholed_until.is_some_and(|until| now < until) {
+            // Already under active blackhole suppression from a concurrent flow in this burst:
+            // preserve current backoff tier instead of escalating on N simultaneous streams.
+            g.active_slots
+                .retain(|_, slot| slot.active_path_id != candidate_id);
+            g.affinity_cache
+                .retain(|_, aff| aff.path_id != candidate_id);
+            return;
+        }
+        entry.measured_rtt_ms = None;
+        entry.peak_rtt_ms = None;
+        entry.last_rtt_ms = None;
+        entry.jitter_ms = 0.0;
+        entry.loss_ppm = 1_000_000;
+        entry.healthy = false;
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(3);
+        entry.blackhole_count = entry.blackhole_count.saturating_add(1).min(4);
+        let shift = entry.blackhole_count.saturating_sub(1).min(2);
+        let cd_secs = FIRST_BYTE_BLACKHOLE_BASE_COOLDOWN
+            .as_secs()
+            .saturating_mul(1u64 << shift);
+        let cooldown = Duration::from_secs(cd_secs).min(FIRST_BYTE_BLACKHOLE_MAX_COOLDOWN);
+        entry.blackholed_until = Some(now + cooldown);
+        entry.last_updated = Some(now);
+        entry.measurement_gen = entry.measurement_gen.saturating_add(1);
+
+        // Immediately clear any sticky slot or destination affinity pointing at the blackholed path.
+        g.active_slots
+            .retain(|_, slot| slot.active_path_id != candidate_id);
+        g.affinity_cache
+            .retain(|_, aff| aff.path_id != candidate_id);
+    }
+
+    /// Returns `true` when TCP candidate `path_id` for `exit_id` uses a traversal tier
+    /// susceptible to DPI downlink blackholing (`Fast` or non-443 `StealthHighPort`),
+    /// so `PolicyGroupManager` wraps its TCP stream with `FirstByteBlackholeStream`.
+    pub fn should_guard_first_byte_blackhole(&self, exit_id: &str, path_id: &str) -> bool {
+        let g = self.inner.read();
+        let Some(cand) = g
+            .candidates_by_exit
+            .get(exit_id)
+            .and_then(|list| list.iter().find(|c| c.id == path_id))
+        else {
+            return false;
+        };
+        let port = match &cand.kind {
+            CandidatePathKind::DirectOverlayMhvf { overlay_addr, .. } => overlay_addr.port(),
+            CandidatePathKind::DirectExitEndpoint { endpoint, .. } => endpoint.port,
+            CandidatePathKind::EntryTransit { entry_endpoint, .. } => entry_endpoint.port,
+            CandidatePathKind::ChainTransit { hop0_endpoint, .. } => hop0_endpoint.port,
+        };
+        crate::protocol_selector::classify_protocol_tier(&cand.protocol, port)
+            != crate::protocol_selector::ProtocolTraversalTier::Escape443
     }
 
     pub fn topology(&self) -> VpnTopologySnapshot {
@@ -1013,7 +1234,7 @@ impl SmartPathSelector {
         if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(path_id) {
             return;
         }
-        Self::record_probe_locked(&mut g, path_id, rtt_ms, loss_ppm, now);
+        Self::record_probe_locked(&mut g, path_id, rtt_ms, loss_ppm, now, true);
     }
 
     /// Epoch-fenced variant of [`Self::record_probe`] that silently discards late probe
@@ -1034,8 +1255,148 @@ impl SmartPathSelector {
         if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(path_id) {
             return false;
         }
-        Self::record_probe_locked(&mut g, path_id, rtt_ms, loss_ppm, now);
+        Self::record_probe_locked(&mut g, path_id, rtt_ms, loss_ppm, now, true);
         true
+    }
+
+    /// Epoch-fenced dial-connect RTT observation for first-byte-guarded TCP/UDP transports
+    /// (e.g. `SS2022` where TCP SYN-ACK or UDP socket creation succeeds even during a downlink
+    /// DPI blackhole).
+    ///
+    /// Updates RTT ONLY when the candidate is NOT under active blackhole suppression, NEVER
+    /// clears `blackholed_until` / `blackhole_count`, and NEVER marks `last_downlink_at`.
+    pub fn record_dial_rtt_for_epoch(
+        &self,
+        expected_epoch: u64,
+        path_id: &str,
+        rtt_ms: u32,
+        now: Instant,
+    ) -> bool {
+        let mut g = self.inner.write();
+        if g.topology_epoch != expected_epoch {
+            return false;
+        }
+        if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(path_id) {
+            return false;
+        }
+        if g.metrics
+            .get(path_id)
+            .and_then(|m| m.blackholed_until)
+            .is_some_and(|until| now < until)
+        {
+            return false;
+        }
+        Self::record_probe_locked(&mut g, path_id, Some(rtt_ms), 0, now, false);
+        true
+    }
+
+    /// Obtain the lock-free monotonic downlink timestamp handle for `path_id` within
+    /// `expected_epoch`, enabling established streams to publish ongoing receive progress
+    /// without taking `self.inner` locks on the hot read path.
+    pub fn downlink_activity_handle_for_epoch(
+        &self,
+        expected_epoch: u64,
+        path_id: &str,
+    ) -> Option<DownlinkActivityHandle> {
+        {
+            let g = self.inner.read();
+            if g.topology_epoch != expected_epoch {
+                return None;
+            }
+            if let Some(handle) = g.downlink_activity.get(path_id) {
+                return Some(handle.clone());
+            }
+            if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(path_id) {
+                return None;
+            }
+        }
+        let mut g = self.inner.write();
+        if g.topology_epoch != expected_epoch {
+            return None;
+        }
+        if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(path_id) {
+            return None;
+        }
+        Some(
+            g.downlink_activity
+                .entry(path_id.to_string())
+                .or_insert_with(|| DownlinkActivityHandle::new(self.created_at))
+                .clone(),
+        )
+    }
+
+    /// Epoch-fenced downlink confirmation called once real application-layer downlink bytes
+    /// arrive on a guarded stream, clearing any active blackhole suppression on `path_id`.
+    pub fn confirm_downlink_for_epoch(
+        &self,
+        expected_epoch: u64,
+        path_id: &str,
+        now: Instant,
+    ) -> bool {
+        let mut g = self.inner.write();
+        if g.topology_epoch != expected_epoch {
+            return false;
+        }
+        if !g.candidates_by_exit.is_empty() && !g.metrics.contains_key(path_id) {
+            return false;
+        }
+        let entry = g.metrics.entry(path_id.to_string()).or_default();
+        entry.blackholed_until = None;
+        entry.blackhole_count = 0;
+        entry.healthy = true;
+        entry.consecutive_failures = 0;
+        entry.loss_ppm = 0;
+        entry.last_downlink_at = Some(now);
+        entry.last_updated = Some(now);
+        if let Some(handle) = g.downlink_activity.get(path_id) {
+            handle.record_rx(now);
+        }
+        true
+    }
+
+    /// Returns `true` when `candidate_id` is already under an active confirmed downlink
+    /// blackhole cooldown within `expected_epoch`, allowing concurrent stalled streams to
+    /// fail fast without issuing redundant confirmation probes.
+    pub fn is_actively_blackholed_for_epoch(
+        &self,
+        expected_epoch: u64,
+        candidate_id: &str,
+        now: Instant,
+    ) -> bool {
+        let g = self.inner.read();
+        if g.topology_epoch != expected_epoch {
+            return false;
+        }
+        g.metrics
+            .get(candidate_id)
+            .and_then(|m| m.blackholed_until)
+            .is_some_and(|until| now < until)
+    }
+
+    /// Returns `true` when real downlink bytes (from any first-byte or established sibling
+    /// stream, or a passing end-to-end health probe) were observed on `candidate_id` at or
+    /// after `since` within `expected_epoch`, proving the transport path is delivering
+    /// downlink data so a single slow application flow is NOT misclassified as a blackhole.
+    pub fn has_downlink_activity_since(
+        &self,
+        expected_epoch: u64,
+        candidate_id: &str,
+        since: Instant,
+    ) -> bool {
+        let g = self.inner.read();
+        if g.topology_epoch != expected_epoch {
+            return false;
+        }
+        if g.metrics
+            .get(candidate_id)
+            .and_then(|m| m.last_downlink_at)
+            .is_some_and(|t| t >= since)
+        {
+            return true;
+        }
+        g.downlink_activity
+            .get(candidate_id)
+            .is_some_and(|h| h.has_activity_since(since))
     }
 
     /// Epoch-fenced variant of [`Self::mark_unhealthy`] preventing late dial failures after a
@@ -1055,6 +1416,7 @@ impl SmartPathSelector {
         rtt_ms: Option<u32>,
         loss_ppm: u32,
         now: Instant,
+        confirm_downlink: bool,
     ) {
         let entry = g.metrics.entry(path_id.to_string()).or_default();
         match rtt_ms {
@@ -1094,6 +1456,11 @@ impl SmartPathSelector {
                 entry.loss_ppm = loss_ppm;
                 entry.consecutive_failures = 0;
                 entry.healthy = loss_ppm < 500_000;
+                if entry.healthy && confirm_downlink {
+                    entry.blackholed_until = None;
+                    entry.blackhole_count = 0;
+                    entry.last_downlink_at = Some(now);
+                }
                 entry.measurement_gen = entry.measurement_gen.saturating_add(1);
             }
             None => {
@@ -1138,6 +1505,9 @@ impl SmartPathSelector {
                 healthy,
                 last_updated: Some(now),
                 measurement_gen: next_gen,
+                blackholed_until: None,
+                blackhole_count: 0,
+                last_downlink_at: None,
             },
         );
     }
@@ -1393,9 +1763,7 @@ impl SmartPathSelector {
                         metrics: &HashMap<String, PathHealthMetrics>|
          -> (bool, u64) {
             let m = metrics.get(&c.id).cloned().unwrap_or_default();
-            let eff_healthy = m.healthy
-                || m.last_updated
-                    .is_some_and(|t| now.saturating_duration_since(t) >= UNHEALTHY_COOLDOWN);
+            let eff_healthy = m.is_effectively_healthy(now);
             let base = m
                 .score_ms(c.policy_rank)
                 .saturating_add(c.cross_zone_penalty_ms);
@@ -1960,11 +2328,7 @@ impl SmartPathSelector {
 
         let is_healthy_at = |c: &CandidatePath, metrics: &HashMap<String, PathHealthMetrics>| -> bool {
             let m = metrics.get(&c.id);
-            m.map_or(true, |m| {
-                m.healthy
-                    || m.last_updated
-                        .is_some_and(|t| now.saturating_duration_since(t) >= UNHEALTHY_COOLDOWN)
-            })
+            m.map_or(true, |m| m.is_effectively_healthy(now))
         };
 
         // Preserve identical failover route-diversity narrowing.
@@ -2326,11 +2690,7 @@ impl SmartPathSelector {
                 });
                 agg.any_candidate = true;
                 let m = g.metrics.get(&c.id);
-                let eff_healthy = m.map_or(true, |m| {
-                    m.healthy
-                        || m.last_updated
-                            .is_some_and(|t| now.saturating_duration_since(t) >= UNHEALTHY_COOLDOWN)
-                });
+                let eff_healthy = m.map_or(true, |m| m.is_effectively_healthy(now));
                 let score = m
                     .map(|m| m.score_ms(c.policy_rank))
                     .unwrap_or_else(|| PathHealthMetrics::default().score_ms(c.policy_rank));
@@ -4695,6 +5055,171 @@ mod tests {
         assert!(
             sel.metrics_for(p_sz).is_none(),
             "pruned path metric MUST NEVER be recreated by late dial completions"
+        );
+    }
+
+    #[test]
+    fn first_byte_blackhole_applies_120s_cooldown_and_on_network_roam_restores_tier1() {
+        let topo = VpnTopologySnapshot {
+            tenant_id: "t1".into(),
+            credential_rev: 1,
+            user_vpn_token: [7u8; 32],
+            allow_direct_exit: true,
+            client_region_code: Some("CN".into()),
+            transit_policy: AdminTransitPolicy {
+                mode: TransitPolicyMode::DirectOnly,
+                pinned_entries: vec![],
+                protocol_order: vec!["ss2022".into(), "vless-reality".into()],
+                forbid_direct_udp: false,
+                transit_chains: vec![],
+                fallback_to_auto: true,
+                policy_rev: 1,
+            },
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-houston".into(),
+                name: "Houston".into(),
+                overlay_ip: "100.64.0.10".into(),
+                flow_port: 18443,
+                online: true,
+                rtt_ms: Some(180),
+                region_code: "US".into(),
+                region_label: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![
+                    VpnProtocolEndpoint {
+                        protocol: "ss2022".into(),
+                        host: "203.0.113.10".into(),
+                        port: 58120,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_udp: true,
+                        supports_ipv6: false,
+                    },
+                    VpnProtocolEndpoint {
+                        protocol: "vless-reality".into(),
+                        host: "203.0.113.10".into(),
+                        port: 443,
+                        sni: Some("www.cloudflare.com".into()),
+                        public_key: Some("pubkey".into()),
+                        short_id: Some("01234567".into()),
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_udp: true,
+                        supports_ipv6: false,
+                    },
+                ],
+                schedule_hint: NodeScheduleHint::default(),
+            }],
+            ..Default::default()
+        };
+
+        let sel = SmartPathSelector::new(HysteresisConfig::default());
+        sel.set_overlay_reachable(false);
+        sel.update_topology(topo);
+
+        let ss_id = "direct:exit-houston:ss2022:58120";
+        let reality443_id = "direct:exit-houston:vless-reality:443";
+        let t0 = Instant::now();
+
+        assert!(sel.should_guard_first_byte_blackhole("exit-houston", ss_id));
+        assert!(!sel.should_guard_first_byte_blackhole("exit-houston", reality443_id));
+
+        // On clean network, SS2022 is preferred first (policy_rank 0).
+        sel.set_metrics(ss_id, Some(40), 0, true, t0);
+        sel.set_metrics(reality443_id, Some(45), 0, true, t0);
+        let initial = sel
+            .evaluate_and_select("exit-houston", false, false, t0)
+            .expect("initial selection");
+        assert_eq!(initial.id, ss_id);
+
+        // First-byte blackhole marks SS2022 suppressed for >= 120s -> immediate failover to vless-reality :443.
+        sel.record_first_byte_blackhole_at(ss_id, t0);
+        let after_bh = sel
+            .evaluate_and_select("exit-houston", false, false, t0 + Duration::from_secs(60))
+            .expect("failover selection at 60s");
+        assert_eq!(
+            after_bh.id, reality443_id,
+            "blackhole cooldown must still suppress SS2022 at 60s (past normal 30s dial cooldown)"
+        );
+
+        // Network roam clears blackhole marks and restores Tier-1 SS2022 immediately!
+        sel.on_network_roam();
+        sel.set_metrics(ss_id, Some(40), 0, true, t0 + Duration::from_secs(61));
+        sel.set_metrics(reality443_id, Some(45), 0, true, t0 + Duration::from_secs(61));
+        let after_roam = sel
+            .evaluate_and_select("exit-houston", false, false, t0 + Duration::from_secs(61))
+            .expect("post-roam selection");
+        assert_eq!(
+            after_roam.id, ss_id,
+            "on_network_roam() must clear blackhole cooldown and recover Tier-1 SS2022"
+        );
+
+        // Dial-connect RTT alone must NEVER count as downlink activity, even on a healthy path!
+        let ep_dial = sel.topology_epoch();
+        let t_dial_since = Instant::now();
+        assert!(sel.record_dial_rtt_for_epoch(
+            ep_dial,
+            ss_id,
+            25,
+            t_dial_since + Duration::from_millis(5)
+        ));
+        assert!(
+            !sel.has_downlink_activity_since(ep_dial, ss_id, t_dial_since),
+            "TCP dial connect / UDP socket creation must NOT count as downlink activity"
+        );
+
+        // Lock-free downlink activity handle reflects ongoing receives and detaches on roam.
+        let handle_before_roam = sel
+            .downlink_activity_handle_for_epoch(ep_dial, ss_id)
+            .expect("handle exists for valid candidate");
+        handle_before_roam.record_rx(t_dial_since + Duration::from_millis(10));
+        assert!(sel.has_downlink_activity_since(ep_dial, ss_id, t_dial_since));
+
+        // Concurrent dial-connect RTT must NEVER clear an active blackhole cooldown, whereas
+        // real downlink confirmation DOES clear it; and pre-roam epoch & handle are fenced after roam.
+        let ep_before = sel.topology_epoch();
+        sel.record_first_byte_blackhole_at(ss_id, t0 + Duration::from_secs(70));
+        assert!(
+            !sel.record_dial_rtt_for_epoch(ep_before, ss_id, 25, t0 + Duration::from_secs(71)),
+            "TCP dial connect without downlink bytes must NOT clear active blackhole cooldown"
+        );
+        assert!(
+            !sel.metrics_for(ss_id)
+                .unwrap()
+                .is_effectively_healthy(t0 + Duration::from_secs(72))
+        );
+        assert!(sel.confirm_downlink_for_epoch(ep_before, ss_id, t0 + Duration::from_secs(73)));
+        assert!(
+            sel.metrics_for(ss_id)
+                .unwrap()
+                .is_effectively_healthy(t0 + Duration::from_secs(73))
+        );
+
+        sel.on_network_roam();
+        let ep_after = sel.topology_epoch();
+        assert!(ep_after > ep_before);
+        let t_post_roam = Instant::now();
+        handle_before_roam.record_rx(t_post_roam + Duration::from_millis(10));
+        assert!(
+            !sel.has_downlink_activity_since(ep_after, ss_id, t_post_roam),
+            "detached pre-roam downlink handle must NOT pollute post-roam blackhole detection"
+        );
+        assert!(
+            !sel.record_first_byte_blackhole_for_epoch(
+                ep_before,
+                ss_id,
+                t0 + Duration::from_secs(74)
+            ),
+            "pre-roam stream timing out after on_network_roam() must be fenced by epoch"
         );
     }
 }

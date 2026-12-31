@@ -671,6 +671,11 @@ pub struct MihomoRenderedConfig {
     /// Exact normalized `extra_exclude_ips` snapshot baked into this rendered YAML
     /// so `VpnRuntimeManager` commits it ONLY after activation succeeds (`Codex R3 #8`).
     pub tun_extra_exclude_ips: Vec<String>,
+    /// Exact final rendered Mihomo proxy candidates derived strictly from MeshHarbor's
+    /// `auto` subscription nodes (preserving post-override collision renames and excluding
+    /// user-prepended/appended override proxies).
+    pub auto_protocol_candidates:
+        Vec<meshharbor_vpn_core::protocol_selector::ProxyProtocolCandidate>,
 }
 
 impl MihomoRenderedConfig {
@@ -780,6 +785,7 @@ struct RenderedProxy {
     region_label: Option<String>,
     city: Option<String>,
     transport: RenderedProxyTransport,
+    auto_candidate: Option<meshharbor_vpn_core::protocol_selector::ProxyProtocolCandidate>,
 }
 
 #[derive(Debug, Clone)]
@@ -912,10 +918,16 @@ fn build_proxies(
         && sub.allowed
         && !sub.nodes.is_empty()
     {
+        let is_auto = sub.profile_id == super::subscriptions::AUTO_PROFILE_ID;
         let mut used_names: HashSet<String> = HashSet::new();
         let mut out = Vec::with_capacity(sub.nodes.len());
         for node in &sub.nodes {
-            if let Some(rp) = build_native_proxy(node, &mut used_names) {
+            if let Some(mut rp) = build_native_proxy(node, &mut used_names) {
+                if is_auto {
+                    let mut cand = node.to_protocol_candidate();
+                    cand.name = rp.name.clone();
+                    rp.auto_candidate = Some(cand);
+                }
                 out.push(rp);
             }
         }
@@ -961,6 +973,7 @@ fn build_proxies(
             transport: RenderedProxyTransport::LegacyBridge {
                 node_id: ex.node_id.clone(),
             },
+            auto_candidate: None,
         });
     }
     let uses_legacy = !out.is_empty();
@@ -1263,6 +1276,7 @@ fn build_native_proxy(
             port: node.port,
             protocol: node.protocol.clone(),
         },
+        auto_candidate: None,
     })
 }
 
@@ -2690,6 +2704,7 @@ fn render_game_only_mihomo_config(
         unresolved_pinned_game_target,
         tun_enabled: true,
         tun_extra_exclude_ips: input.extra_exclude_ips.to_vec(),
+        auto_protocol_candidates: Vec::new(),
     }
 }
 
@@ -2749,6 +2764,9 @@ pub fn render_mihomo_config_with_game_boost(
     }
     for mut p in base_proxies {
         if used_proxy_names.insert(p.name.clone()) {
+            if let Some(ref mut cand) = p.auto_candidate {
+                cand.name = p.name.clone();
+            }
             proxies.push(p);
         } else {
             let mut idx = 2usize;
@@ -2756,6 +2774,9 @@ pub fn render_mihomo_config_with_game_boost(
                 let candidate = format!("{} #{idx}", p.name);
                 if used_proxy_names.insert(candidate.clone()) {
                     p.name = candidate;
+                    if let Some(ref mut cand) = p.auto_candidate {
+                        cand.name = p.name.clone();
+                    }
                     proxies.push(p);
                     break;
                 }
@@ -4233,6 +4254,11 @@ pub fn render_mihomo_config_with_game_boost(
         })
         .collect();
 
+    let auto_protocol_candidates = proxies
+        .iter()
+        .filter_map(|p| p.auto_candidate.clone())
+        .collect();
+
     MihomoRenderedConfig {
         yaml,
         tls_fallback_enabled,
@@ -4249,6 +4275,7 @@ pub fn render_mihomo_config_with_game_boost(
             || surgical_game_tun_with_proxy
             || router_mix_tun_mode,
         tun_extra_exclude_ips: input.extra_exclude_ips.to_vec(),
+        auto_protocol_candidates,
     }
 }
 
@@ -5698,6 +5725,7 @@ tls-fallback:
                     country: country.to_string(),
                     region: country.to_string(),
                     line_name: line_name.to_string(),
+                    exit_id: String::new(),
                     exit_name: exit_name.to_string(),
                     verified_exit_ip: Some(verified_ip.to_string()),
                     multiplier_ppm: 1_000_000,
@@ -6497,6 +6525,7 @@ append-rules:
                     region: "JP".into(),
                     city: "Tokyo".into(),
                     line_name: String::new(),
+                    exit_id: String::new(),
                     exit_name: "JP-Tokyo-01".into(),
                     verified_exit_ip: None,
                     multiplier_ppm: 1_000_000,
@@ -6517,6 +6546,7 @@ append-rules:
                     region: "HK".into(),
                     city: "HongKong".into(),
                     line_name: String::new(),
+                    exit_id: String::new(),
                     exit_name: "HK-01".into(),
                     verified_exit_ip: None,
                     multiplier_ppm: 1_000_000,
@@ -7018,6 +7048,7 @@ prepend-rules:
                 country: country.into(),
                 region: "APAC".into(),
                 line_name: line.into(),
+                exit_id: String::new(),
                 exit_name: exit.into(),
                 verified_exit_ip: None,
                 multiplier_ppm: 1_000_000,
@@ -7183,5 +7214,95 @@ prepend-rules:
         assert_eq!(yaml_scalar_in_section(&dns_sec, "fake-ip-range6").as_deref(), Some("fc00::/16"));
         assert!(daily.effective_rules.iter().any(|r| r == "PROCESS-NAME,meshharbord.exe,DIRECT"));
         assert!(daily.effective_rules.iter().any(|r| r == "PROCESS-NAME,meshharbord,DIRECT"));
+    }
+
+    #[test]
+    fn auto_protocol_candidates_preserve_post_override_renames_and_exclude_override_proxies() {
+        let sub = ResolvedSubscriptionProfile {
+            profile_id: crate::vpn::subscriptions::AUTO_PROFILE_ID.into(),
+            subscription_id: "sub-auto".into(),
+            label: "MeshHarbor VPN".into(),
+            revision: 1,
+            allowed: true,
+            deny_reason: None,
+            expires_at_ms: None,
+            userinfo: None,
+            confirmed_ip_groups: vec![],
+            nodes: vec![NormalizedProxyNode {
+                name: "Houston(po0-gz)".into(),
+                server: "po0-gz.example.com".into(),
+                port: 58120,
+                city: "Houston".into(),
+                country: "US".into(),
+                region: "US".into(),
+                line_name: "po0-gz".into(),
+                exit_id: "exit-houston-1".into(),
+                exit_name: "houston-meteor".into(),
+                verified_exit_ip: Some("23.133.1.1".into()),
+                multiplier_ppm: 1_000_000,
+                protocol: NormalizedProxyProtocol::Ss2022 {
+                    cipher: "2022-blake3-aes-256-gcm".into(),
+                    server_psk_b64: "srv".into(),
+                    user_psk_b64: "usr".into(),
+                },
+            }],
+            fetched_at_ms: 0,
+        };
+        let mut ov = ParsedProfileOverride::default();
+        ov.prepend_proxies.push(NormalizedProxyNode {
+            name: "Houston(po0-gz)".into(),
+            server: "override.example.com".into(),
+            port: 443,
+            city: String::new(),
+            country: String::new(),
+            region: String::new(),
+            line_name: String::new(),
+            exit_id: String::new(),
+            exit_name: String::new(),
+            verified_exit_ip: None,
+            multiplier_ppm: 1_000_000,
+            protocol: NormalizedProxyProtocol::Shadowsocks {
+                cipher: "aes-256-gcm".into(),
+                password: "pw".into(),
+                udp: true,
+                plugin: None,
+                plugin_opts: BTreeMap::new(),
+            },
+        });
+        let rendered = render_mihomo_config_with_game_boost(
+            &MihomoConfigInput {
+                gateway_mode: "proxy",
+                route_mode: "rule",
+                listen_port: 7890,
+                redir_port: DEFAULT_REDIR_PORT,
+                tproxy_port: DEFAULT_TPROXY_PORT,
+                dns_port: 1053,
+                routing_mark: None,
+                allow_lan: false,
+                ipv6_policy: "prefer_ipv4",
+                cn_bypass: true,
+                adblock_enabled: false,
+                template_preset: "none",
+                custom_rules: &[],
+                topology: None,
+                subscription_profile: Some(&sub),
+                template: None,
+                bridge_port: 41234,
+                bridge_secret: "s",
+                ctrl_port: 49090,
+                ctrl_secret: "c",
+                extra_exclude_ips: &[],
+            },
+            None,
+            None,
+            Some(&ov),
+            None,
+        );
+        // Override keeps "Houston(po0-gz)"; genuine auto node is renamed to "Houston(po0-gz) #2".
+        assert!(rendered.proxy_names.iter().any(|n| n == "Houston(po0-gz)"));
+        assert!(rendered.proxy_names.iter().any(|n| n == "Houston(po0-gz) #2"));
+        assert_eq!(rendered.auto_protocol_candidates.len(), 1);
+        assert_eq!(rendered.auto_protocol_candidates[0].name, "Houston(po0-gz) #2");
+        assert_eq!(rendered.auto_protocol_candidates[0].exit_id, "exit-houston-1");
     }
 }
