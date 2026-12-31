@@ -333,10 +333,10 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
     expect(initialDeviceUrl).toContain('country=JP')
     expect(initialDeviceUrl).toContain('zone=ap-jp')
     expect(initialDeviceUrl).toContain('tag=prod')
-    expect(initialDeviceUrl).toContain('scope=tenant')
+    expect(initialDeviceUrl).toContain('scope=own')
 
     // Filters button displays active count and Reset button clears everything.
-    expect(w.find('[data-testid="device-more-filters-btn"]').text()).toContain('(8)')
+    expect(w.find('[data-testid="device-more-filters-btn"]').text()).toContain('(7)')
     await w.find('[data-testid="device-filters-reset-btn"]').trigger('click')
     await vi.waitFor(() => {
       expect(router.currentRoute.value.query.presence).toBeUndefined()
@@ -651,37 +651,44 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
 
     const guestBadges = w.findAll('[data-testid="device-guest-badge"]')
     const managerBadges = w.findAll('[data-testid="device-manager-badge"]')
-    expect(guestBadges).toHaveLength(1)
-    expect(guestBadges[0]!.text()).toContain('Guest')
+    const tierBadges = w.findAll('[data-testid="device-tier-badge"]')
+    // Default Devices view is strictly own-only: unlogged-in Guest devices and
+    // Guest filter chips are hidden here (moved to dedicated Superadmin page).
+    expect(guestBadges).toHaveLength(0)
     expect(managerBadges).toHaveLength(1)
-    expect(managerBadges[0]!.text()).toContain('Manager')
+    expect(managerBadges[0]!.text()).toContain('Management')
+    expect(tierBadges).toHaveLength(1)
+    expect(tierBadges[0]!.text()).toContain('Standard')
 
-    const guestQuickChip = w.find('[data-testid="facet-chip-guest"]')
+    expect(w.find('[data-testid="facet-chip-guest"]').exists()).toBe(false)
     const managerQuickChip = w.find('[data-testid="facet-chip-management"]')
-    expect(guestQuickChip.exists()).toBe(true)
-    expect(guestQuickChip.text()).toContain('Guest')
-    expect(guestQuickChip.text()).toContain('3')
     expect(managerQuickChip.exists()).toBe(true)
     expect(managerQuickChip.text()).toContain('Manager')
 
-    // Switch locale to zh-CN and verify localized badge and quick-filter copy.
+    // Switch locale to zh-CN and verify localized 3-tier badge and quick-filter copy.
     setLocale('zh-CN')
     await flushPromises()
-    expect(w.find('[data-testid="device-guest-badge"]').text()).toContain('访客')
-    expect(w.find('[data-testid="device-manager-badge"]').text()).toContain('管理设备')
-    expect(w.find('[data-testid="facet-chip-guest"]').text()).toContain('访客设备')
+    expect(w.find('[data-testid="device-manager-badge"]').text()).toContain('管理')
+    expect(w.find('[data-testid="device-tier-badge"]').text()).toContain('普通')
     expect(w.find('[data-testid="facet-chip-management"]').text()).toContain('管理设备')
   })
 
-  it('filters by access=guest via both quick-filter pill and filter-select-access dropdown, and resets cleanly', async () => {
-    const { wrapper: w, router } = await mountAgentsSection({
+  it('keeps default AgentsSection strictly own-only: hides Guest chip, Guest access option, Scope selector, and filters out Guest rows', async () => {
+    const { wrapper: w } = await mountAgentsSection({
       admin: true,
       platformAdmin: true,
+      platformActive: true,
+      platformAdminActive: true,
       rows: [
         makeRow({
           id: '66f000000000000000000311',
           name: 'guest-laptop',
           is_guest: true,
+        }),
+        makeRow({
+          id: '66f000000000000000000312',
+          name: 'own-laptop',
+          is_guest: false,
         }),
       ],
       facets: makeFacets({
@@ -692,67 +699,34 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
       }),
     })
 
-    // 1. Click 1-click Guest quick-filter pill -> passes access=guest to API & URL.
-    mockApi.get.mockClear()
-    await w.find('[data-testid="facet-chip-guest"]').trigger('click')
-    await vi.waitFor(() => {
-      expect(router.currentRoute.value.query.access).toBe('guest')
-    })
-    await flushPromises()
-    const pillCall = mockApi.get.mock.calls
+    // Default Devices view requests scope=own and hides Guest rows & Guest filters.
+    const initialCall = mockApi.get.mock.calls
       .map((c) => String(c[0]))
       .find((u) => u.startsWith(`/tenant/${TID}/device?`))
-    expect(pillCall).toContain('access=guest')
-    expect(w.find('[data-testid="device-more-filters-btn"]').text()).toContain('(1)')
+    expect(initialCall).toContain('scope=own')
+    expect(w.text()).toContain('own-laptop')
+    expect(w.text()).not.toContain('guest-laptop')
+    expect(w.find('[data-testid="facet-chip-guest"]').exists()).toBe(false)
+    expect(w.find('[data-testid="pair-management-browser-chip"]').exists()).toBe(false)
 
-    // 2. Click Reset -> clears access=guest cleanly.
-    mockApi.get.mockClear()
-    await w.find('[data-testid="device-filters-reset-btn"]').trigger('click')
-    await vi.waitFor(() => {
-      expect(router.currentRoute.value.query.access).toBeUndefined()
-    })
-    await flushPromises()
-    const resetCall = mockApi.get.mock.calls
-      .map((c) => String(c[0]))
-      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
-    expect(resetCall).not.toContain('access=')
-
-    // 3. Open Filters popover, verify Guest option with live count in filter-select-access, and select 'guest'.
     await w.find('[data-testid="device-more-filters-btn"]').trigger('click')
     await flushPromises()
+    expect(
+      w.findAllComponents(components.VSelect).some((c) => c.attributes('data-testid') === 'filter-select-scope'),
+    ).toBe(false)
     const accessSelect = w
       .findAllComponents(components.VSelect)
       .find((c) => c.attributes('data-testid') === 'filter-select-access')
     expect(accessSelect).toBeDefined()
     const accessItems = accessSelect!.props('items') as Array<{ title: string; value: string }>
-    const guestOption = accessItems.find((opt) => opt.value === 'guest')
-    expect(guestOption).toBeDefined()
-    expect(guestOption!.title).toContain('Guest')
-    expect(guestOption!.title).toContain('2')
-
-    mockApi.get.mockClear()
-    accessSelect!.vm.$emit('update:modelValue', 'guest')
-    await vi.waitFor(() => {
-      expect(router.currentRoute.value.query.access).toBe('guest')
-    })
-    await flushPromises()
-    const dropdownCall = mockApi.get.mock.calls
-      .map((c) => String(c[0]))
-      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
-    expect(dropdownCall).toContain('access=guest')
-
-    // 4. Clicking All quick chip also clears access=guest cleanly.
-    await w.find('[data-testid="facet-chip-all"]').trigger('click')
-    await vi.waitFor(() => {
-      expect(router.currentRoute.value.query.access).toBeUndefined()
-    })
+    expect(accessItems.some((opt) => opt.value === 'guest')).toBe(false)
   })
 
   it('filters by role=management via both quick-filter pill and filter-select-role dropdown and hydrates from URL', async () => {
     const { wrapper: w, router } = await mountAgentsSection({
       admin: true,
       platformAdmin: true,
-      initialQuery: { access: 'guest', role: 'management' },
+      initialQuery: { role: 'management' },
       rows: [
         makeRow({
           id: '66f000000000000000000321',
@@ -762,12 +736,13 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
       ],
     })
 
-    // Initial URL hydration passes both access=guest and role=management.
+    // Initial URL hydration passes scope=own and role=management (never access=guest).
     const initialCall = mockApi.get.mock.calls
       .map((c) => String(c[0]))
       .find((u) => u.startsWith(`/tenant/${TID}/device?`))
-    expect(initialCall).toContain('access=guest')
+    expect(initialCall).toContain('scope=own')
     expect(initialCall).toContain('role=management')
+    expect(initialCall).not.toContain('access=guest')
 
     // Reset, then click Manager quick chip -> passes role=management.
     await w.find('[data-testid="device-filters-reset-btn"]').trigger('click')
@@ -815,388 +790,29 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
     expect(dropdownCall).toContain('role=management')
   })
 
-  it('keeps all inline management actions enabled and actionable on Guest devices for super-admin', async () => {
-    const GUEST_TID = '66f000000000000000000999'
-    const GUEST_AGENT_ID = '66f000000000000000000331'
-    const { wrapper: w } = await mountAgentsSection({
-      admin: false, // Even without tenant-local membership bit, platformAdmin grants full management.
-      platformAdmin: true,
-      withApp: true,
-      rows: [
-        makeRow({
-          id: GUEST_AGENT_ID,
-          tenant_id: GUEST_TID,
-          tenant_name: 'Guest Pool',
-          owner_user_id: 'u-guest-1',
-          owner_display_name: 'Guest User',
-          name: 'guest-workstation',
-          is_guest: true,
-          is_online: true,
-        }),
-      ],
-    })
-
-    const agentStore = useAgentStore()
-    agentStore.agents = [
-      {
-        id: GUEST_AGENT_ID,
-        tenant_id: GUEST_TID,
-        owner_user_id: 'u-guest-1',
-        name: 'guest-workstation',
-        machine_id: 'm-guest',
-        os: 'linux',
-        agent_version: '7.18.0',
-        status: 'online',
-        presence: 'online',
-        is_online: true,
-        is_guest: true,
-        last_seen_at: '2026-12-21T00:00:00Z',
-        access_policy: {
-          consent_mode: 'auto',
-          allowed_role_ids: [],
-          allowed_user_ids: [],
-          auto_terminate_idle_minutes: null,
-        },
-      } as never,
-    ]
-    await flushPromises()
-
-    // Guest badge renders on the row.
-    expect(w.find('[data-testid="device-guest-badge"]').exists()).toBe(true)
-
-    // Remote Desktop button (also entry for File Manager) is enabled and points to the guest device's tenant.
-    const connectBtn = w.find('a[aria-label="Connect to guest-workstation"]')
-    expect(connectBtn.exists()).toBe(true)
-    expect(connectBtn.attributes('aria-disabled')).not.toBe('true')
-    expect(connectBtn.attributes('href')).toBe(`/tenant/${GUEST_TID}/agent/${GUEST_AGENT_ID}/remote`)
-
-    // Actions menu exposes Details/Settings, Edit, Console/Exec, SSH policy, Exec policy, Remote Config, Delete.
-    const menuTrigger = w.find('button[aria-label="Actions for guest-workstation"]')
-    expect(menuTrigger.exists()).toBe(true)
-    await menuTrigger.trigger('click')
-    await flushPromises()
-
-    const menuItems = [...document.body.querySelectorAll('.v-list-item')] as HTMLElement[]
-    const titles = menuItems.map((el) => el.querySelector('.v-list-item-title')?.textContent?.trim() ?? '')
-    expect(titles).toContain('Device settings')
-    expect(titles).toContain('Edit name & tags')
-    expect(titles).toContain('Device console')
-    expect(titles).toContain('SSH policy')
-    expect(titles).toContain('Execution policy')
-    expect(titles).toContain('Device configuration')
-    expect(titles).toContain('Delete device')
-
-    // Click Device console (Exec) -> opens console dialog for the guest device.
-    menuItems.find((el) => el.textContent?.includes('Device console'))!.click()
-    await flushPromises()
-    expect(document.body.textContent).toContain('guest-workstation')
-
-    // Re-open menu and click SSH policy -> opens SSH policy dialog for the guest device.
-    await menuTrigger.trigger('click')
-    await flushPromises()
-    document.body.querySelector<HTMLElement>('[data-testid="menu-ssh-policy"]')!.click()
-    await flushPromises()
-    expect(document.body.textContent).toContain('SSH policy — guest-workstation')
-
-    // Re-open menu and click Execution policy -> opens Exec policy dialog for the guest device.
-    await menuTrigger.trigger('click')
-    await flushPromises()
-    document.body.querySelector<HTMLElement>('[data-testid="menu-exec-policy"]')!.click()
-    await flushPromises()
-    expect(document.body.textContent).toContain('Execution policy — guest-workstation')
-
-    // Re-open menu and click Device settings -> opens settings drawer for the guest device.
-    await menuTrigger.trigger('click')
-    await flushPromises()
-    document.body.querySelector<HTMLElement>('[data-testid="menu-device-settings"]')!.click()
-    await flushPromises()
-    expect(document.body.querySelector('[data-testid="device-settings-drawer"]')).not.toBeNull()
-
-    // Re-open menu and click Delete device -> opens delete confirmation targeting the guest device.
-    await menuTrigger.trigger('click')
-    await flushPromises()
-    const deleteItem = ([...document.body.querySelectorAll('.v-list-item')] as HTMLElement[]).find((el) =>
-      el.textContent?.includes('Delete device'),
-    )!
-    deleteItem.click()
-    await flushPromises()
-    expect(document.body.textContent).toContain('Remove this device from the organization?')
-  })
-
-  it('gates Guest chip, Guest access option, and Scope filter on platform_admin_active and never renders pair-management-browser-chip', async () => {
-    // Account Management view (platform_admin_active: false): hide Guest & Scope controls, no intrusive pairing chip.
-    const accountView = await mountAgentsSection({
-      admin: true,
-      platformAdmin: true,
-      platformAdminActive: false,
-      facets: makeFacets({
-        access: [
-          { value: 'owned', count: 2 },
-          { value: 'guest', count: 3 },
-        ],
-      }),
-    })
-    expect(accountView.wrapper.find('[data-testid="facet-chip-guest"]').exists()).toBe(false)
-    expect(accountView.wrapper.find('[data-testid="pair-management-browser-chip"]').exists()).toBe(false)
-
-    await accountView.wrapper.find('[data-testid="device-more-filters-btn"]').trigger('click')
-    await flushPromises()
-    expect(
-      accountView.wrapper
-        .findAllComponents(components.VSelect)
-        .some((c) => c.attributes('data-testid') === 'filter-select-scope'),
-    ).toBe(false)
-    const accountAccessSelect = accountView.wrapper
-      .findAllComponents(components.VSelect)
-      .find((c) => c.attributes('data-testid') === 'filter-select-access')
-    expect(accountAccessSelect).toBeDefined()
-    const accountAccessItems = accountAccessSelect!.props('items') as Array<{ value: string }>
-    expect(accountAccessItems.some((opt) => opt.value === 'guest')).toBe(false)
-    accountView.wrapper.unmount()
-
-    // Platform Ops view (platform_admin_active: true): show Guest & Scope controls, still no pairing chip.
-    const platformView = await mountAgentsSection({
-      admin: true,
-      platformAdmin: true,
-      platformActive: true,
-      platformAdminActive: true,
-      facets: makeFacets({
-        access: [
-          { value: 'owned', count: 2 },
-          { value: 'guest', count: 3 },
-        ],
-      }),
-    })
-    expect(platformView.wrapper.find('[data-testid="facet-chip-guest"]').exists()).toBe(true)
-    expect(platformView.wrapper.find('[data-testid="pair-management-browser-chip"]').exists()).toBe(false)
-
-    await platformView.wrapper.find('[data-testid="device-more-filters-btn"]').trigger('click')
-    await flushPromises()
-    expect(
-      platformView.wrapper
-        .findAllComponents(components.VSelect)
-        .some((c) => c.attributes('data-testid') === 'filter-select-scope'),
-    ).toBe(true)
-    const platformAccessSelect = platformView.wrapper
-      .findAllComponents(components.VSelect)
-      .find((c) => c.attributes('data-testid') === 'filter-select-access')
-    const platformAccessItems = platformAccessSelect!.props('items') as Array<{ value: string }>
-    expect(platformAccessItems.some((opt) => opt.value === 'guest')).toBe(true)
-  })
-
-  it('keeps Guest access and Account owner filters mutually exclusive in both directions', async () => {
-    const { wrapper: w, router } = await mountAgentsSection({
-      admin: true,
-      platformAdmin: true,
-      platformActive: true,
-      platformAdminActive: true,
-      initialQuery: { owner: 'u-admin' },
-      owners: [
-        { user_id: 'u-admin', email: 'admin@example.com', display_name: 'Admin', count: 2 },
-        { user_id: 'u-bob', email: 'bob@example.com', display_name: 'Bob', count: 1 },
-      ],
-      facets: makeFacets({
-        access: [
-          { value: 'owned', count: 2 },
-          { value: 'guest', count: 2 },
-        ],
-      }),
-    })
-
-    // 1. Clicking Guest quick chip while gridOwner is active clears owner and sends access=guest without owner_user_id.
-    mockApi.get.mockClear()
-    await w.find('[data-testid="facet-chip-guest"]').trigger('click')
-    await vi.waitFor(() => {
-      expect(router.currentRoute.value.query.access).toBe('guest')
-      expect(router.currentRoute.value.query.owner).toBeUndefined()
-    })
-    await flushPromises()
-    const guestCall = mockApi.get.mock.calls
-      .map((c) => String(c[0]))
-      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
-    expect(guestCall).toContain('access=guest')
-    expect(guestCall).not.toContain('owner_user_id=')
-
-    // 2. Symmetrically, selecting an account while access=guest is active clears access=guest and sends owner_user_id.
-    mockApi.get.mockClear()
-    const ownerAutocomplete = w
-      .findAllComponents(components.VAutocomplete)
-      .find((c) => c.attributes('data-testid') === 'device-owner-filter')
-    expect(ownerAutocomplete).toBeDefined()
-    ownerAutocomplete!.vm.$emit('update:modelValue', 'u-bob')
-    await vi.waitFor(() => {
-      expect(router.currentRoute.value.query.owner).toBe('u-bob')
-      expect(router.currentRoute.value.query.access).toBeUndefined()
-    })
-    await flushPromises()
-    const ownerCall = mockApi.get.mock.calls
-      .map((c) => String(c[0]))
-      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
-    expect(ownerCall).toContain('owner_user_id=u-bob')
-    expect(ownerCall).not.toContain('access=guest')
-  })
-
-  it('reloads devices automatically on pairing.generation or auth.platformActive changes and clears guest filter when deactivated', async () => {
-    let serverPlatformActive = true
+  it('reloads own devices automatically on pairing.generation changes and strips ?access=guest on default own view', async () => {
     const { wrapper: w, router } = await mountAgentsSection({
       admin: true,
       platformAdmin: true,
       platformActive: true,
       platformAdminActive: true,
       initialQuery: { access: 'guest' },
-      facets: makeFacets({
-        access: [
-          { value: 'owned', count: 2 },
-          { value: 'guest', count: 2 },
-        ],
-      }),
+      facets: makeFacets(),
     })
 
-    const origImpl = mockApi.get.getMockImplementation() as ((url: string) => Promise<unknown>)
-    mockApi.get.mockImplementation(async (url: string) => {
-      if (url.startsWith(`/tenant/${TID}/device?`)) {
-        return {
-          items: [makeRow()],
-          total: 1,
-          page: 1,
-          per_page: 50,
-          total_pages: 1,
-          owners: [{ user_id: 'u-admin', email: 'admin@example.com', count: 1 }],
-          facets: makeFacets(),
-          platform_admin_active: serverPlatformActive,
-        }
-      }
-      return origImpl(url)
-    })
+    // On default own Devices view, ?access=guest is never forwarded to the backend.
+    const initialUrls = mockApi.get.mock.calls
+      .map(([url]) => String(url))
+      .filter((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(initialUrls.every((u) => !u.includes('access=guest'))).toBe(true)
+    expect(initialUrls.some((u) => u.includes('scope=own'))).toBe(true)
 
-    // 1. Incrementing pairing.generation triggers an immediate device reload.
     mockApi.get.mockClear()
     pairing.generation += 1
     await flushPromises()
     expect(
       mockApi.get.mock.calls.some(([url]) => String(url).startsWith(`/tenant/${TID}/device?`)),
     ).toBe(true)
-    expect(w.find('[data-testid="facet-chip-guest"]').exists()).toBe(true)
-
-    // 2. Exiting Platform Ops (auth.platformActive -> false) triggers reload and clears active access=guest filter.
-    mockApi.get.mockClear()
-    serverPlatformActive = false
-    useAuthStore().platformActive = false
-    await vi.waitFor(() => {
-      expect(router.currentRoute.value.query.access).toBeUndefined()
-    })
-    await flushPromises()
-    const deviceUrls = mockApi.get.mock.calls
-      .map(([url]) => String(url))
-      .filter((u) => u.startsWith(`/tenant/${TID}/device?`))
-    expect(deviceUrls.length).toBeGreaterThanOrEqual(2)
-    expect(deviceUrls[deviceUrls.length - 1]).not.toContain('access=guest')
-    expect(w.find('[data-testid="facet-chip-guest"]').exists()).toBe(false)
-  })
-
-  it('preserves ?access=guest deep link during cold-load hydration until server authoritatively confirms or denies (P2 #7)', async () => {
-    const pinia = createPinia()
-    setActivePinia(pinia)
-    const auth = useAuthStore()
-    // Simulate cold load before /auth/me & /platform/access hydrate (user is null, platformAdminActive is null).
-    auth.user = null
-    auth.platformAccess = null
-    auth.platformActive = false
-
-    const tenantStore = useTenantStore()
-    tenantStore.myPermissions = ADMINISTRATOR
-    tenantStore.isOwner = true
-    vi.spyOn(tenantStore, 'ensureMyMembership').mockResolvedValue()
-
-    const caps = useCapabilitiesStore()
-    caps.modules = ['fleet', 'network', 'remote'] as never
-
-    let resolveInitialDeviceFetch!: (v: unknown) => void
-    let callCount = 0
-    mockApi.get.mockImplementation((url: string) => {
-      if (url.startsWith(`/tenant/${TID}/device?`)) {
-        callCount += 1
-        if (callCount === 1) {
-          return new Promise((r) => {
-            resolveInitialDeviceFetch = r
-          })
-        }
-        return Promise.resolve({
-          items: [makeRow({ id: '66f000000000000000000901', name: 'guest-deep-link', is_guest: true })],
-          total: 1,
-          page: 1,
-          per_page: 50,
-          total_pages: 1,
-          owners: [],
-          facets: makeFacets({ access: [{ value: 'guest', count: 1 }] }),
-          platform_admin_active: true,
-        })
-      }
-      return Promise.resolve({ items: [], total: 0 })
-    })
-
-    const router = createRouter({
-      history: createMemoryHistory(),
-      routes: [
-        { path: '/tenant/:tenantId/devices', name: 'devices', component: { template: '<div />' } },
-        { path: '/tenant/:tenantId/agent/:agentId/remote', name: 'agent-remote', component: { template: '<div />' } },
-        { path: '/tenant/:tenantId/devices/:agentId/vpn', name: 'device-vpn', component: { template: '<div />' } },
-        { path: '/tenant/:tenantId/gpu', name: 'gpu', component: { template: '<div />' } },
-      ],
-    })
-    await router.push({ path: `/tenant/${TID}/devices`, query: { access: 'guest' } })
-    await router.isReady()
-
-    vi.spyOn(useAgentStore(), 'fetchAgents').mockResolvedValue()
-
-    wrapper = mount(AgentsSection, {
-      props: { tenantId: TID },
-      global: { plugins: [pinia, vuetify, router] },
-      attachTo: document.body,
-    })
-    await flushPromises()
-
-    // While auth.user & platformAdminActive are unresolved, ?access=guest MUST NOT be cleared!
-    expect(router.currentRoute.value.query.access).toBe('guest')
-
-    // PersonalWeb trusted_workspace resolves and activates before/while initial pre-platform fetch resolves.
-    auth.platformAccess = {
-      eligible: true,
-      tenant_id: TID,
-      paired: true,
-      active: true,
-      expires_at: Math.floor(Date.now() / 1000) + 86_400,
-      trusted_workspace: true,
-    }
-    resolveInitialDeviceFetch({
-      items: [],
-      total: 0,
-      page: 1,
-      per_page: 50,
-      total_pages: 1,
-      owners: [],
-      facets: makeFacets(),
-      platform_admin_active: false,
-    })
-    await flushPromises()
-    // Still preserved because trusted_workspace activation is in progress.
-    expect(router.currentRoute.value.query.access).toBe('guest')
-
-    auth.user = {
-      id: 'u-admin',
-      username: 'admin',
-      email: 'admin@example.com',
-      display_name: 'Admin',
-      is_platform_admin: true,
-    } as never
-    auth.platformActive = true
-    await flushPromises()
-
-    expect(router.currentRoute.value.query.access).toBe('guest')
-    const deviceUrls = mockApi.get.mock.calls
-      .map(([url]) => String(url))
-      .filter((u) => u.startsWith(`/tenant/${TID}/device?`))
-    expect(deviceUrls[deviceUrls.length - 1]).toContain('access=guest')
-    expect(wrapper.find('[data-testid="facet-chip-guest"]').exists()).toBe(true)
+    expect(router.currentRoute.value.query.access).toBeUndefined()
   })
 })

@@ -152,7 +152,10 @@ describe('strict PersonalWeb trusted_workspace vs non-PersonalWeb personal separ
 
     expect(useAuthStore().isSuperAdminWorkspace).toBe(true)
     expect(currentPlatformView()?.tenantId).toBe(managedOrg)
-    expect(page.get('[data-testid="nav-devices"]').text()).toContain('All devices')
+    // Default Devices nav stays calm ("Devices", never renamed to platform inventory);
+    // cross-account & Guest browsing lives in the dedicated Superadmin console.
+    expect(page.get('[data-testid="nav-devices"]').text()).toContain('Devices')
+    expect(page.find('[data-testid="nav-superadmin"]').exists()).toBe(true)
     expect(page.find('[data-testid="nav-platform-accounts"]').exists()).toBe(true)
     expect(page.find('[data-testid="nav-observability"]').exists()).toBe(true)
 

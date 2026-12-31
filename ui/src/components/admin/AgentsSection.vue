@@ -302,7 +302,7 @@
         </v-btn>
         <v-spacer />
         <span class="text-caption text-medium-emphasis mr-2">
-          {{ gridKind === 'tunnel_client' ? $t('mh.dev.countTunnels', { n: deviceStore.total }, deviceStore.total) : $t('mh.dev.countDevices', { n: deviceStore.total }, deviceStore.total) }}
+          {{ gridKind === 'tunnel_client' ? $t('mh.dev.countTunnels', { n: visibleGridTotal }, visibleGridTotal) : $t('mh.dev.countDevices', { n: visibleGridTotal }, visibleGridTotal) }}
         </span>
         <!-- Columns are a grid concept; the cards have none. -->
         <v-btn
@@ -548,8 +548,8 @@
           v-model:items-per-page="gridPerPage"
           :show-select="mayManageAgents"
           :headers="effectiveHeaders"
-          :items="deviceStore.items"
-          :items-length="deviceStore.total"
+          :items="visibleGridItems"
+          :items-length="visibleGridTotal"
           :loading="showTableLoading"
           :items-per-page-options="[10, 25, 50, 100]"
           density="compact"
@@ -587,6 +587,7 @@
                 :client="clientFor(item)"
                 :node="nodeFor(item)"
                 :can-manage-agents="mayManageAgents"
+                :can-toggle-management="canToggleManagement(item)"
                 :can-open-vpn-panel="canOpenDeviceVpnPanel(item)"
                 :can-power-control="canPowerControl(item)"
                 :network-mounted="caps.has('network')"
@@ -632,16 +633,41 @@
                 {{ $t('mh.dev.guestBadge') }}
               </FactChip>
               <FactChip
-                v-if="item.is_management_device"
+                v-if="item.kind === 'agent' && rowTier(item) === 'management'"
                 size="x-small"
                 color="primary"
                 variant="tonal"
                 class="ml-2 device-manager-badge"
                 prepend-icon="mdi-shield-crown-outline"
                 data-testid="device-manager-badge"
-                :explain="$t('mh.dev.managerBadgeTitle')"
+                data-tier="management"
+                :explain="trOr('mh.mgmtDevices.tierDesc.management', 'Trusted control device that manages your standard and invited/shared devices one-way.', '可单向管理您的普通设备与邀请/分享设备，同时受保护不被反向控制。')"
               >
-                {{ $t('mh.dev.managerBadge') }}
+                {{ trOr('mh.mgmtDevices.tier.management', 'Management', '管理') }}
+              </FactChip>
+              <FactChip
+                v-else-if="item.kind === 'agent' && rowTier(item) === 'invited'"
+                size="x-small"
+                color="info"
+                variant="tonal"
+                class="ml-2 device-tier-badge"
+                prepend-icon="mdi-account-arrow-right-outline"
+                data-testid="device-tier-badge"
+                data-tier="invited"
+                :explain="trOr('mh.mgmtDevices.tierDesc.invited', 'External device joined through a temporary invitation or device share.', '通过临时邀请或设备分享接入的外部设备，无法反向控制您的管理设备。')"
+              >
+                {{ trOr('mh.mgmtDevices.tier.invited', 'Invited · Shared', '邀请·分享') }}
+              </FactChip>
+              <FactChip
+                v-else-if="item.kind === 'agent'"
+                size="x-small"
+                variant="tonal"
+                class="ml-2 device-tier-badge"
+                data-testid="device-tier-badge"
+                data-tier="standard"
+                :explain="trOr('mh.mgmtDevices.tierDesc.standard', 'Standard personal device managed one-way by your Management Devices.', '您的常规个人设备，由管理设备单向管理，不能反向控制管理设备。')"
+              >
+                {{ trOr('mh.mgmtDevices.tier.standard', 'Standard', '普通') }}
               </FactChip>
               <!-- FR-51 — the vanishing must never be a surprise: this device
                    removes itself (reaped after silence; immediately on a clean
@@ -1150,7 +1176,7 @@
         </div>
         <v-row v-else dense>
           <v-col
-            v-for="item in deviceStore.items"
+            v-for="item in visibleGridItems"
             :key="`${item.kind}:${item.id}`"
             cols="12"
             sm="6"
@@ -1281,16 +1307,41 @@
                   {{ $t('mh.dev.guestBadge') }}
                 </FactChip>
                 <FactChip
-                  v-if="item.is_management_device"
+                  v-if="item.kind === 'agent' && rowTier(item) === 'management'"
                   size="x-small"
                   color="primary"
                   variant="tonal"
                   class="device-manager-badge"
                   prepend-icon="mdi-shield-crown-outline"
                   data-testid="device-manager-badge"
-                  :explain="$t('mh.dev.managerBadgeTitle')"
+                  data-tier="management"
+                  :explain="trOr('mh.mgmtDevices.tierDesc.management', 'Trusted control device that manages your standard and invited/shared devices one-way.', '可单向管理您的普通设备与邀请/分享设备，同时受保护不被反向控制。')"
                 >
-                  {{ $t('mh.dev.managerBadge') }}
+                  {{ trOr('mh.mgmtDevices.tier.management', 'Management', '管理') }}
+                </FactChip>
+                <FactChip
+                  v-else-if="item.kind === 'agent' && rowTier(item) === 'invited'"
+                  size="x-small"
+                  color="info"
+                  variant="tonal"
+                  class="device-tier-badge"
+                  prepend-icon="mdi-account-arrow-right-outline"
+                  data-testid="device-tier-badge"
+                  data-tier="invited"
+                  :explain="trOr('mh.mgmtDevices.tierDesc.invited', 'External device joined through a temporary invitation or device share.', '通过临时邀请或设备分享接入的外部设备，无法反向控制您的管理设备。')"
+                >
+                  {{ trOr('mh.mgmtDevices.tier.invited', 'Invited · Shared', '邀请·分享') }}
+                </FactChip>
+                <FactChip
+                  v-else-if="item.kind === 'agent'"
+                  size="x-small"
+                  variant="tonal"
+                  class="device-tier-badge"
+                  data-testid="device-tier-badge"
+                  data-tier="standard"
+                  :explain="trOr('mh.mgmtDevices.tierDesc.standard', 'Standard personal device managed one-way by your Management Devices.', '您的常规个人设备，由管理设备单向管理，不能反向控制管理设备。')"
+                >
+                  {{ trOr('mh.mgmtDevices.tier.standard', 'Standard', '普通') }}
                 </FactChip>
                 <v-chip
                   v-if="showOwnerFilter && item.owner_user_id"
@@ -1666,6 +1717,7 @@
                   :client="clientFor(item)"
                   :node="nodeFor(item)"
                   :can-manage-agents="mayManageAgents"
+                  :can-toggle-management="canToggleManagement(item)"
                   :can-open-vpn-panel="canOpenDeviceVpnPanel(item)"
                   :can-power-control="canPowerControl(item)"
                   :network-mounted="caps.has('network')"
@@ -2350,6 +2402,15 @@ import { policySummary } from './devicePolicy'
 import { twoFactorOn } from '@/utils/twoFactor'
 import FactChip from '@/components/common/FactChip.vue'
 import InviteWindowChip from '@/components/admin/InviteWindowChip.vue'
+import {
+  bumpManagementReadEpoch,
+  getManagementDevices,
+  putManagementDevices,
+  resolveDeviceTier,
+  runSerializedManagementMutation,
+  type DeviceTier,
+} from '@/api/managementDevices'
+import { localizeApiError } from '@/utils/localizedApiError'
 
 const props = defineProps<{ tenantId: string }>()
 
@@ -2365,43 +2426,160 @@ const auth = useAuthStore()
 const tenantStore = useTenantStore()
 const peerRelayStore = usePeerRelaysStore()
 const networkZonesStore = useNetworkZonesStore()
-const isPlatformAdmin = computed(() => auth.isSuperAdminWorkspace)
-const isPlatformAdminActive = computed(() => auth.isSuperAdminWorkspace)
-const guestFilterConfirmedDisallowed = computed(() => {
-  if (auth.isSuperAdminWorkspace) return false
-  if (auth.user === null && deviceStore.platformAdminActive === null) return false
-  if (auth.platformAccess?.trusted_workspace === true && !auth.platformActive) return false
-  return true
-})
+// Default `/tenant/:tid/devices` is ALWAYS own-only (`scope=own`), even when
+// signed into a superadmin account — cross-account & Guest browsing lives in
+// the dedicated Superadmin console (`/tenant/:tid/superadmin`).
+const isPlatformAdmin = computed(() => false)
+const isPlatformAdminActive = computed(() => false)
+const guestFilterConfirmedDisallowed = computed(() => true)
 const mayManageAgents = computed(() =>
   auth.isSuperAdminWorkspace || canManageAgents(tenantStore.myPermissions, tenantStore.isOwner),
 )
 const isAdmin = computed(() =>
   auth.isSuperAdminWorkspace || canManageRelays(tenantStore.myPermissions, tenantStore.isOwner),
 )
+function currentAccountIdentity(): string | null {
+  const uid = auth.user?.id?.trim()
+  return uid || null
+}
+
+function isVerifiedOwnedRow(row: DeviceRow): boolean {
+  if (row.is_guest) return false
+  const uid = currentAccountIdentity()
+  if (!uid) return false
+  if (row.tenant_id && row.tenant_id !== props.tenantId) return false
+  const ownerId = row.owner_user_id?.trim() ?? ''
+  return Boolean(ownerId && ownerId === uid)
+}
+
+const pinnedManagementDeviceIds = ref<Set<string>>(new Set())
+let managementMutationSeq = 0
+
+function rowTier(row: DeviceRow): DeviceTier {
+  return resolveDeviceTier(row)
+}
+function isPinnedManagementRow(row: DeviceRow): boolean {
+  return Boolean(row.is_pinned || pinnedManagementDeviceIds.value.has(row.id))
+}
+function canToggleManagement(row: DeviceRow): boolean {
+  if (row.kind !== 'agent') return false
+  if (row.is_guest || row.ephemeral || rowTier(row) === 'invited') return false
+  if (!isVerifiedOwnedRow(row)) return false
+  if (isPinnedManagementRow(row)) return false
+  return Boolean(tenantStore.isOwner || mayManageAgents.value)
+}
+async function toggleManagementDevice(row: DeviceRow) {
+  if (!canToggleManagement(row)) return
+  // Capture tenant & active account identity BEFORE GET so tenant/account switches
+  // during any await abort cleanly and never submit Tenant A's IDs to Tenant B.
+  const targetTenantId = props.tenantId
+  const startAccount = currentAccountIdentity()
+  if (!targetTenantId || !startAccount) return
+  if (row.tenant_id && row.tenant_id !== targetTenantId) return
+
+  const isSameContext = () =>
+    !agentsSectionDisposed &&
+    props.tenantId === targetTenantId &&
+    currentAccountIdentity() === startAccount
+
+  return runSerializedManagementMutation(targetTenantId, async () => {
+    if (!isSameContext()) return
+    try {
+      const snap = await getManagementDevices(targetTenantId)
+      if (!isSameContext()) return
+
+      const pinnedSet = new Set(snap.pinned_device_ids ?? [])
+      for (const item of snap.devices ?? []) {
+        if (item.is_pinned) pinnedSet.add(item.id)
+      }
+      pinnedManagementDeviceIds.value = pinnedSet
+
+      const nextIds = new Set(snap.management_device_ids)
+      for (const pinnedId of pinnedSet) {
+        nextIds.add(pinnedId)
+      }
+      const currentlyEnabled = nextIds.has(row.id)
+      // Never attempt to remove a pinned management device.
+      if (currentlyEnabled && pinnedSet.has(row.id)) {
+        snackbar.showError(
+          trOr('mh.mgmtDevices.pinnedReadOnlyHint', 'Pinned by server policy', '已由服务端固定为管理设备'),
+        )
+        return
+      }
+      if (currentlyEnabled) nextIds.delete(row.id)
+      else nextIds.add(row.id)
+
+      // Validate captured tenant + account identity immediately before PUT and
+      // invalidate any earlier in-flight reads across ALL views/stores.
+      if (!isSameContext()) return
+      const mutSeq = ++managementMutationSeq
+      bumpManagementReadEpoch()
+      deviceStore.invalidateInFlightFetches()
+
+      const updated = await putManagementDevices(targetTenantId, Array.from(nextIds))
+      bumpManagementReadEpoch()
+      deviceStore.invalidateInFlightFetches()
+      if (!isSameContext()) return
+
+      const updatedPinned = new Set(updated.pinned_device_ids ?? [])
+      for (const item of updated.devices ?? []) {
+        if (item.is_pinned) updatedPinned.add(item.id)
+      }
+      pinnedManagementDeviceIds.value = updatedPinned
+
+      const confirmedMgmt = updated.management_device_ids.includes(row.id)
+      const updatedItem = updated.devices?.find((d) => d.id === row.id)
+      const confirmedTier: DeviceTier = updatedItem
+        ? resolveDeviceTier(updatedItem)
+        : confirmedMgmt
+          ? 'management'
+          : row.invite
+            ? 'invited'
+            : 'standard'
+      deviceStore.patchRow({
+        id: row.id,
+        is_management_device: confirmedMgmt,
+        is_pinned: updatedPinned.has(row.id),
+        device_tier: confirmedTier,
+      })
+      if (deviceStore.facets && typeof deviceStore.facets.management_devices === 'number') {
+        deviceStore.facets.management_devices = updated.management_device_ids.length
+      }
+      const cached = agentFor(row)
+      if (cached) {
+        cached.is_management_device = confirmedMgmt
+        cached.device_tier = confirmedTier
+      }
+      snackbar.showSuccess(
+        confirmedMgmt
+          ? trOr('mh.mgmtDevices.enabledNotice', '{name} is now a Management Device.', '已将 {name} 设为管理设备。', { name: deviceLabel(row) })
+          : trOr('mh.mgmtDevices.disabledNotice', '{name} is no longer a Management Device.', '已取消 {name} 的管理设备设置。', { name: deviceLabel(row) }),
+      )
+      if (mutSeq === managementMutationSeq) {
+        gridResyncWantedVersion += 1
+        void fetchGrid()
+      }
+    } catch (e) {
+      if (!isSameContext()) return
+      snackbar.showError(
+        localizeApiError(e, (k, p) => (p ? tr(k, p) : tr(k)), 'mh.mgmtDevices.saveFailed'),
+      )
+    }
+  })
+}
 function canOpenDeviceVpnPanel(row: DeviceRow): boolean {
   if (row.kind !== 'agent' || !caps.has('network')) {
     return false
   }
-  // Super-Admin Sovereignty (§8): Super-Admin can manage VPN on ALL devices
-  // including Guest and ephemeral devices.
-  if (auth.isSuperAdminWorkspace) return true
   if (row.is_guest || row.ephemeral) {
     return false
   }
-  const uid = auth.user?.id
-  if (!uid) return false
-  const ownerId = row.owner_user_id || agentFor(row)?.owner_user_id
-  return Boolean(ownerId && ownerId === uid)
+  return isVerifiedOwnedRow(row)
 }
 function canPowerControl(row: DeviceRow): boolean {
   if (row.kind !== 'agent') return false
-  if (auth.isSuperAdminWorkspace) return true
   if (row.is_guest || row.ephemeral) return false
-  const uid = auth.user?.id
-  if (!uid) return false
-  const ownerId = row.owner_user_id || agentFor(row)?.owner_user_id
-  return Boolean(ownerId && ownerId === uid)
+  return isVerifiedOwnedRow(row)
 }
 function rowTenantId(target?: { tenant_id?: string | null } | null): string {
   return target?.tenant_id || props.tenantId
@@ -2460,7 +2638,7 @@ const gridVersionState = ref<DeviceVersionStateFilter | null>(versionStateFromQu
 const gridCountry = ref<string | null>(strFromQuery(route.query.country)?.toUpperCase() ?? null)
 const gridZone = ref<string | null>(strFromQuery(route.query.zone))
 const gridTag = ref<string | null>(strFromQuery(route.query.tag))
-const gridScope = ref<'all' | 'tenant'>(scopeFromQuery(route.query.scope))
+const gridScope = ref<'own' | 'tenant'>(scopeFromQuery(route.query.scope))
 const moreFiltersOpen = ref(false)
 const colDialogOpen = ref(false)
 
@@ -2510,8 +2688,8 @@ function versionStateFromQuery(v: unknown): DeviceVersionStateFilter | null {
   const s = strFromQuery(v)?.toLowerCase()
   return s === 'outdated' || s === 'current' ? s : null
 }
-function scopeFromQuery(v: unknown): 'all' | 'tenant' {
-  return strFromQuery(v)?.toLowerCase() === 'tenant' ? 'tenant' : 'all'
+function scopeFromQuery(v: unknown): 'own' | 'tenant' {
+  return strFromQuery(v)?.toLowerCase() === 'tenant' ? 'tenant' : 'own'
 }
 
 const gridTagDraft = computed<string | null>({
@@ -2576,7 +2754,7 @@ function resetAllFilters() {
   gridZone.value = null
   gridTag.value = null
   gridOwner.value = null
-  gridScope.value = 'all'
+  gridScope.value = 'own'
 }
 
 const guestFacetCount = computed<number | null>(() => {
@@ -2599,7 +2777,7 @@ const managementFacetCount = computed<number | null>(() => {
 
 const showManagementQuickChip = computed(
   () =>
-    isPlatformAdmin.value ||
+    mayManageAgents.value ||
     (managementFacetCount.value ?? 0) > 0 ||
     gridRole.value === 'management',
 )
@@ -2847,9 +3025,17 @@ watch(guestFilterConfirmedDisallowed, (disallowed) => {
   }
 })
 
+const visibleGridItems = computed<DeviceRow[]>(() =>
+  deviceStore.items.filter((row) => isVerifiedOwnedRow(row)),
+)
+
+// Preserve the server-wide total consistently across pages so pagination never
+// fluctuates or hides subsequent pages when a rogue row is excluded client-side.
+const visibleGridTotal = computed(() => deviceStore.total)
+
 // Keep selected IDs restricted to rows currently visible on the active page.
 watch(
-  () => deviceStore.items,
+  visibleGridItems,
   (rows) => {
     if (selectedDeviceIds.value.length === 0) return
     const valid = new Set(rows.map((r) => r.id))
@@ -2862,7 +3048,7 @@ watch(
 
 const selectedRows = computed<DeviceRow[]>(() => {
   const wanted = new Set(selectedDeviceIds.value)
-  return deviceStore.items.filter((r) => wanted.has(r.id))
+  return visibleGridItems.value.filter((r) => wanted.has(r.id))
 })
 const selectedOnlineAgents = computed<DeviceRow[]>(() =>
   selectedRows.value.filter((r) => r.kind === 'agent' && r.is_online),
@@ -3042,9 +3228,7 @@ async function confirmBatchRevokeInvites() {
   }
 }
 
-const showOwnerFilter = computed(
-  () => isPlatformAdminActive.value || deviceStore.owners.length > 1 || Boolean(gridOwner.value),
-)
+const showOwnerFilter = computed(() => false)
 
 function formatOwnerFacetTitle(o: DeviceOwnerFacet): string {
   const name = o.display_name?.trim() || o.username?.trim() || shortId(o.user_id)
@@ -3207,6 +3391,7 @@ async function fetchGrid(): Promise<boolean> {
   clearGridPresenceDebounce()
   const queryKeyAtStart = currentGridQueryKey()
   const reconcileVersionAtStart = gridResyncWantedVersion
+  const mutationSeqAtStart = managementMutationSeq
   activeGridFetches += 1
   try {
     const committed = await deviceStore.fetchDevices(tenantAtStart, {
@@ -3217,9 +3402,9 @@ async function fetchGrid(): Promise<boolean> {
       dir: gridDir.value,
       kind: gridKind.value === 'both' ? undefined : gridKind.value,
       ownerUserId: gridOwner.value || undefined,
-      scope: isPlatformAdminActive.value ? gridScope.value : undefined,
+      scope: 'own',
       presence: gridPresence.value || undefined,
-      access: gridAccess.value || undefined,
+      access: gridAccess.value === 'guest' ? undefined : (gridAccess.value || undefined),
       os: gridOs.value || undefined,
       role: gridRole.value || undefined,
       versionState: gridVersionState.value || undefined,
@@ -3231,7 +3416,8 @@ async function fetchGrid(): Promise<boolean> {
       committed &&
       !agentsSectionDisposed &&
       props.tenantId === tenantAtStart &&
-      currentGridQueryKey() === queryKeyAtStart
+      currentGridQueryKey() === queryKeyAtStart &&
+      managementMutationSeq === mutationSeqAtStart
     ) {
       gridResyncCompletedVersion = Math.max(
         gridResyncCompletedVersion,
@@ -3596,6 +3782,7 @@ async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
     case 'exec-policy': return mayManageAgents.value ? openExecPolicy(a) : undefined
     case 'remote-config': return mayManageAgents.value ? openRemoteConfig(a) : undefined
     case 'toggle-gpu-server': return mayManageAgents.value ? void toggleGpuServer(a) : undefined
+    case 'toggle-management': return canToggleManagement(row) ? void toggleManagementDevice(row) : undefined
     case 'delete': return confirmDelete(a)
   }
 }
@@ -3604,6 +3791,7 @@ async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
  *  padding. Mirrors the chip row's own conditions. */
 function cardHasChips(row: DeviceRow): boolean {
   if (
+    row.kind === 'agent' ||
     row.is_guest ||
     row.is_management_device ||
     (showOwnerFilter.value && !!row.owner_user_id) ||
@@ -4727,8 +4915,8 @@ onMounted(() => {
   // no such event, so below md the first page is fetched here.
   if (mobile.value) fetchGrid()
   // The rich per-device stores the action menus and the cards' agent-only
-  // fields read.
-  agentStore.fetchAgents(props.tenantId)
+  // fields read. Always own-only on the default Devices page.
+  agentStore.fetchAgents(props.tenantId, { scope: 'own' })
   agentStore.fetchTenantMembers(props.tenantId)
   loadNetworkStores(props.tenantId)
   // FR-106 — the release list the "not updating" chip reads (cached 30 min).
@@ -4742,23 +4930,23 @@ watch(
     const superAdminChanged = superAdmin !== prevSuperAdmin
     const pairingChanged = gen !== prevGen
     if (!superAdminChanged && !pairingChanged) return
-    if (!superAdmin) {
-      gridScope.value = 'tenant'
-      if (gridAccess.value === 'guest') {
-        gridAccess.value = null
-      }
+    gridScope.value = 'own'
+    if (gridAccess.value === 'guest') {
+      gridAccess.value = null
     }
-    void agentStore.fetchAgents(
-      props.tenantId,
-      superAdmin ? { scope: 'all' } : undefined,
-    )
+    void agentStore.fetchAgents(props.tenantId, { scope: 'own' })
     void fetchGrid()
   },
 )
 
+watch(() => auth.user?.id ?? '', () => {
+  pinnedManagementDeviceIds.value = new Set()
+})
+
 watch(() => props.tenantId, (tid) => {
   settingsDrawerOpen.value = false
   settingsAgentId.value = null
+  pinnedManagementDeviceIds.value = new Set()
   if (tid) {
     gridSearch.value = ''
     selectedDeviceIds.value = []
@@ -4768,7 +4956,7 @@ watch(() => props.tenantId, (tid) => {
       return
     }
     dirtyTenantWhileInactive = false
-    agentStore.fetchAgents(tid)
+    agentStore.fetchAgents(tid, { scope: 'own' })
     agentStore.fetchTenantMembers(tid)
     loadNetworkStores(tid)
     // Reset the grid to a clean first page for the new org.

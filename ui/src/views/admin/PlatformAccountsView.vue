@@ -223,7 +223,7 @@
                     <v-list-item
                       prepend-icon="mdi-monitor-multiple"
                       :title="t('mh.nav.devices')"
-                      :to="{ path: `/tenant/${vpnTenantId}/devices`, query: { user_id: acc.user_id } }"
+                      :to="{ path: `/tenant/${vpnTenantId}/superadmin`, query: { owner: acc.user_id } }"
                     />
                     <v-list-item
                       prepend-icon="mdi-shield-lock-outline"

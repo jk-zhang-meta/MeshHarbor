@@ -399,6 +399,7 @@ const TERMINAL_UPLOAD_STATUSES = new Set(['completed', 'cancelled', 'failed', 'r
 
 export interface SshHostTarget {
   id: string
+  tenantId?: string | null
   name: string
   online: boolean
   tags?: string[]
@@ -415,6 +416,7 @@ export interface SshHistoryEntry {
 interface HostTab {
   id: string
   agentId: string
+  tenantId: string
   agentName: string
   connected: boolean
   draft: string
@@ -513,7 +515,12 @@ const batchTargets = computed(() => {
   if (ids.size > 0) return props.targets.filter((t) => ids.has(t.id) && t.online)
   return tabs.value
     .filter((tab) => tab.connected)
-    .map((tab) => ({ id: tab.agentId, name: tab.agentName, online: tab.connected }))
+    .map((tab) => ({
+      id: tab.agentId,
+      tenantId: tab.tenantId,
+      name: tab.agentName,
+      online: tab.connected,
+    }))
 })
 
 const readOnlySnippetOptions = computed(() =>
@@ -716,15 +723,18 @@ watch(hasLiveSessionOrWork, () => {
 })
 
 function openHostTab(target: SshHostTarget) {
+  const targetTid = target.tenantId?.trim() || props.tenantId
   const existing = tabs.value.find((tab) => tab.agentId === target.id)
   if (existing) {
     existing.connected = target.online
+    existing.tenantId = targetTid
     activeTabId.value = existing.id
     return
   }
   const tab: HostTab = {
     id: `ssh-${target.id}`,
     agentId: target.id,
+    tenantId: targetTid,
     agentName: target.name,
     connected: target.online,
     draft: '',
@@ -810,8 +820,8 @@ async function submitActiveCommand(overrideCmd?: string) {
   executing.value = true
   if (!overrideCmd) tab.draft = ''
   try {
-    // Strictly targets ONLY `tab.agentId` — ZERO implicit broadcast!
-    const res = await agentStore.execOnAgent(props.tenantId, tab.agentId, {
+    // Strictly targets ONLY `tab.agentId` in its owning tenant — ZERO implicit broadcast!
+    const res = await agentStore.execOnAgent(tab.tenantId || props.tenantId, tab.agentId, {
       shell: '',
       command: cmd,
       timeout_ms: 30_000,
@@ -886,7 +896,7 @@ async function runBatchReadOnlySnippet() {
     const settled = await Promise.all(
       batchTargets.value.map(async (target) => {
         try {
-          const res = await agentStore.execOnAgent(props.tenantId, target.id, {
+          const res = await agentStore.execOnAgent(target.tenantId || props.tenantId, target.id, {
             shell: '',
             command: snip.command,
             timeout_ms: 20_000,

@@ -204,7 +204,7 @@
           v-if="showFleetNav"
           :to="`/tenant/${tenantId}/devices`"
           :active="isDevicesActive"
-          :title="t(auth.isSuperAdminWorkspace ? 'mh.platformAccess.inventory' : 'mh.nav.devices')"
+          :title="t('mh.nav.devices')"
           data-testid="nav-devices"
         >
           <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="devices" :size="17" /></span></template>
@@ -305,14 +305,25 @@
         </template>
       </v-list>
 
-      <!-- 3. Platform Super-Admin Console (PersonalWeb trusted_workspace ONLY) -->
-      <template v-if="superAdminBuild && auth.isSuperAdminWorkspace">
+      <!-- 3. Dedicated Superadmin Console (ANY logged-in superadmin account, :443 & :57006)
+              + PersonalWeb trusted_workspace operator pages -->
+      <template v-if="(!isDesktopLocalNav && auth.isPlatformAdmin) || (superAdminBuild && auth.isSuperAdminWorkspace)">
         <v-divider class="my-1" />
         <v-list density="compact" nav class="nav-secondary-list">
           <v-list-subheader v-if="!railActive" class="nav-section-header">
             {{ t('nav.sectionPlatform') }}
           </v-list-subheader>
           <v-list-item
+            v-if="!isDesktopLocalNav && auth.isPlatformAdmin"
+            :to="tenantId ? `/tenant/${tenantId}/superadmin` : '/superadmin'"
+            :active="isSuperadminActive"
+            :title="t('mh.nav.superadmin')"
+            data-testid="nav-superadmin"
+          >
+            <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="superadmin" :size="17" /></span></template>
+          </v-list-item>
+          <v-list-item
+            v-if="superAdminBuild && auth.isSuperAdminWorkspace"
             to="/accounts"
             :active="isAccountsActive"
             :title="t('mh.nav.accounts')"
@@ -321,6 +332,7 @@
             <template #prepend><span class="mh-nav-sf-icon"><SfIcon name="accounts" :size="17" /></span></template>
           </v-list-item>
           <v-list-item
+            v-if="superAdminBuild && auth.isSuperAdminWorkspace"
             to="/observability"
             :title="t('nav.observability')"
             data-testid="nav-observability"
@@ -413,6 +425,13 @@
           </template>
           <v-list density="compact">
             <v-list-item prepend-icon="mdi-account" :title="t('mh.layout.profile')" @click="goToProfile" />
+            <v-list-item
+              v-if="tenantId && !isDesktopLocalNav"
+              prepend-icon="mdi-shield-crown-outline"
+              :title="t('mh.mgmtDevices.title')"
+              :to="{ name: 'management-devices', params: { tenantId } }"
+              data-testid="user-menu-management-devices"
+            />
             <v-list-item
               v-if="tenantId && !auth.isSuperAdminWorkspace"
               prepend-icon="mdi-devices"
@@ -863,7 +882,14 @@ const monitoringTarget = computed(() =>
 )
 
 const isDevicesActive = computed(
-  () => route.name === 'devices' || route.name === 'agent-remote' || route.name === 'device-vpn',
+  () =>
+    route.name === 'devices' ||
+    route.name === 'management-devices' ||
+    route.name === 'agent-remote' ||
+    route.name === 'device-vpn',
+)
+const isSuperadminActive = computed(
+  () => route.name === 'superadmin' || route.name === 'superadmin-root',
 )
 const isSharingActive = computed(
   () => route.name === 'sharing' || route.name === 'device-shares',
@@ -884,7 +910,7 @@ const isAccountsActive = computed(
 watch(
   [tenantId, showFleetNav, () => auth.platformActive] as const,
   ([tid, fleet]) => {
-    if (tid && fleet) void agentStore.fetchAgents(tid).catch(() => {})
+    if (tid && fleet) void agentStore.fetchAgents(tid, { scope: 'own' }).catch(() => {})
   },
   { immediate: true },
 )
@@ -975,7 +1001,7 @@ function runWsResync() {
   wsResyncPending = false
   orgBadges.fetchSummary()
   if (!tenantId.value) return
-  if (showFleetNav.value) void agentStore.fetchAgents(tenantId.value).catch(() => {})
+  if (showFleetNav.value) void agentStore.fetchAgents(tenantId.value, { scope: 'own' }).catch(() => {})
 }
 
 function onWsReconnected() {

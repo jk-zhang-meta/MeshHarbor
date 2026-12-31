@@ -595,6 +595,14 @@ describe('Logical Network Zones, Per-Device Zone Assignment & Admin-Only Relay R
     const caps = useCapabilitiesStore()
     caps.modules = ['fleet', 'network', 'remote']
 
+    const authStore = useAuthStore()
+    authStore.user = {
+      id: 'u1',
+      email: 'u1@example.com',
+      username: 'u1',
+      display_name: 'Owner U1',
+    }
+
     const tenantStore = useTenantStore()
     tenantStore.myPermissions = ADMINISTRATOR
     vi.spyOn(tenantStore, 'ensureMyMembership').mockResolvedValue()
@@ -883,26 +891,12 @@ describe('Logical Network Zones, Per-Device Zone Assignment & Admin-Only Relay R
     await flushPromises()
 
     const menuButtons = wrapper.findAll('button[aria-label^="Actions for "]')
-    expect(menuButtons).toHaveLength(2)
+    // Default Devices view is strictly own-only: foreign colleague-box is excluded,
+    // leaving only the signed-in user's own workstation.
+    expect(menuButtons).toHaveLength(1)
+    expect(menuButtons[0]!.attributes('aria-label')).toContain('my-workstation')
 
-    // Colleague's device -> open DeviceSettingsDrawer via menu -> NO drawer-zone-assignment-btn!
-    const colleagueBtn = menuButtons.find((b) =>
-      b.attributes('aria-label')?.includes('colleague-box'),
-    )!
-    await colleagueBtn.trigger('click')
-    await flushPromises()
-    const settingsMenuItem = document.body.querySelector(
-      '[data-testid="menu-device-settings"]',
-    ) as HTMLElement | null
-    expect(settingsMenuItem).not.toBeNull()
-    settingsMenuItem!.click()
-    await flushPromises()
-    expect(document.body.querySelector('[data-testid="drawer-device-title"]')?.textContent?.trim()).toBe(
-      'colleague-box',
-    )
-    expect(document.body.querySelector('[data-testid="drawer-zone-assignment-btn"]')).toBeNull()
-
-    // Open own device's settings drawer via its consent summary chip -> ALSO NO drawer-zone-assignment-btn (FR-124)!
+    // Open own device's settings drawer via its consent summary chip -> NO drawer-zone-assignment-btn (FR-124)!
     await wrapper.find(`[data-testid="consent-chip-${ownAgent.id}"]`).trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="drawer-device-title"]')?.textContent?.trim()).toBe(
@@ -914,7 +908,7 @@ describe('Logical Network Zones, Per-Device Zone Assignment & Admin-Only Relay R
     ;(document.body.querySelector('[data-testid="device-settings-close"]') as HTMLElement).click()
     await flushPromises()
     const zoneChips = wrapper.findAll('[data-testid="device-zone-chip"]')
-    expect(zoneChips).toHaveLength(2)
+    expect(zoneChips).toHaveLength(1)
     await zoneChips[0]!.trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="zone-opt-pinned"]')).toBeNull()

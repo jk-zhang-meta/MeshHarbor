@@ -1929,6 +1929,8 @@
     "nav": {
       "account": "Account",
       "accounts": "Accounts",
+      "superadmin": "Superadmin",
+      "managementDevices": "Management Devices",
       "safeBrowser": "Safe Browser",
       "myDevices": "My devices & sharing",
       "deviceShares": "Device shares",
@@ -5118,6 +5120,10 @@
     "api": {
       "httpError": "API error {status}",
       "notAMember": "You are no longer a member of that organisation.",
+      "unauthorized": "Your session has expired. Please sign in again.",
+      "forbidden": "You do not have permission to perform this action.",
+      "notFound": "The requested device or resource could not be found.",
+      "conflict": "This configuration was updated elsewhere. Please refresh and try again.",
       "rateLimitedRetryAfter": "Too many requests. Try again in {sec}s.",
       "rateLimited": "Too many requests. Please wait a moment and try again.",
       "unreachable": "Could not reach the server. Please try again.",
@@ -5529,6 +5535,92 @@
       "allAccountsAndGuests": "All Accounts & Guests",
       "guestDevicesOnly": "Guest / Temporary Devices Only",
       "guestBadge": "Guest Device"
+    },
+    "mgmtDevices": {
+      "title": "Management Devices",
+      "subtitle": "Choose which of your own devices act as trusted Management Devices.",
+      "configuredCount": "{n} management",
+      "ruleTitle": "One-way protection across three device tiers",
+      "tier": {
+        "management": "Management",
+        "standard": "Standard",
+        "invited": "Invited · Shared"
+      },
+      "tierDesc": {
+        "management": "Your trusted control devices. Can manage your standard and invited/shared devices one-way while protected from reverse control.",
+        "standard": "Your regular personal devices. Managed by your Management Devices and blocked from controlling or pushing files back to them.",
+        "invited": "External devices joined via temporary invitation or share. Cannot initiate control against your Management Devices."
+      },
+      "filter": {
+        "all": "All"
+      },
+      "pinnedBadge": "Pinned",
+      "invitedReadOnlyHint": "Invited or shared devices cannot be set as Management Devices",
+      "pinnedReadOnlyHint": "Pinned by server policy",
+      "unconfiguredHint": "No Management Device is set yet. Turn on at least one of your own devices below to enable one-way protection.",
+      "searchPlaceholder": "Search device name or OS…",
+      "empty": "No devices are enrolled in this account yet.",
+      "emptyFiltered": "No devices match the current filter.",
+      "toggleAria": "Toggle Management Device for {name}",
+      "enabledNotice": "{name} is now a Management Device.",
+      "disabledNotice": "{name} is no longer a Management Device.",
+      "loadFailed": "Could not load Management Devices.",
+      "saveFailed": "Could not update Management Devices.",
+      "menuSet": "Set as Management Device",
+      "menuUnset": "Remove Management Role"
+    },
+    "superadmin": {
+      "title": "Superadmin Console",
+      "badge": "Superadmin",
+      "subtitle": "View and manage devices across all accounts and unauthenticated Guest devices in one place.",
+      "kpi": {
+        "all": "All Devices",
+        "others": "Other Accounts",
+        "guests": "Unlogged-in Guest",
+        "matching": "In Current View",
+        "onlineCount": "{n} online",
+        "accountsCount": "{n} accounts",
+        "guestsHint": "Unauthenticated guest sessions",
+        "onlineInView": "{n} online in view"
+      },
+      "tabs": {
+        "all": "All",
+        "others": "Other Accounts",
+        "guests": "Unlogged-in Guest"
+      },
+      "presence": {
+        "all": "All Status",
+        "online": "Online",
+        "offline": "Offline"
+      },
+      "searchPlaceholder": "Search device name, account, IP, or tags…",
+      "accountFilterLabel": "Filter by Account",
+      "osFilterLabel": "OS",
+      "guestBadge": "Guest",
+      "guestAccountLabel": "Unlogged-in Guest",
+      "col": {
+        "actions": "Quick Actions",
+        "device": "Device",
+        "account": "Account",
+        "status": "Status",
+        "system": "System",
+        "network": "Network"
+      },
+      "action": {
+        "remoteControl": "Remote Control",
+        "ssh": "SSH",
+        "exec": "Exec",
+        "manage": "Manage"
+      },
+      "emptyAll": "No devices found across the platform.",
+      "emptyOthers": "No devices from other accounts.",
+      "emptyGuests": "No unlogged-in Guest devices online or registered.",
+      "emptyFiltered": "No devices match the current filters.",
+      "emptyHint": "Try switching category tabs or clearing filters.",
+      "loadFailed": "Could not load platform devices.",
+      "execLoadFailed": "Could not open remote command console for this device.",
+      "execForbidden": "You do not have permission to run remote commands on this device.",
+      "upgradeFailed": "Could not send update command to this device."
     },
     "platformClipboard": {
       "title": "Platform Global Clipboard Management",

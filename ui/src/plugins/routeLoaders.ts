@@ -52,6 +52,7 @@ export const routeLoaders = {
   tenantDashboard: onceLoader(() => import('@/views/dashboard/TenantDashboard.vue')),
   personalDevices: onceLoader(() => import('@/views/account/PersonalDevicesView.vue')),
   devices: onceLoader(() => import('@/views/devices/DevicesView.vue')),
+  managementDevices: onceLoader(() => import('@/views/devices/ManagementDevicesView.vue')),
   sharing: onceLoader(() => import('@/views/sharing/SharingInvitationsView.vue')),
   gpuServers: onceLoader(() => import('@/views/gpu/GpuServersView.vue')),
   terminalHub: onceLoader(() => import('@/views/terminal/TerminalHub.vue')),
@@ -63,6 +64,12 @@ export const routeLoaders = {
   monitoringLive: onceLoader(() => import('@/views/monitoring/LiveMonitoringTab.vue')),
   monitoringHistory: onceLoader(() => import('@/views/monitoring/MonitoringHistoryTab.vue')),
   monitoringExec: onceLoader(() => import('@/components/admin/ExecAuditSection.vue')),
+
+  // Dedicated Web Superadmin Console — available in ALL Web builds (workspace-web & personal-web)
+  // whenever logged into a superadmin account; strictly excluded from desktop builds.
+  superadmin: !isDesktopBuild
+    ? onceLoader(() => import('@/views/admin/SuperadminView.vue'))
+    : null,
 
   // Super-Admin routes — strictly guarded by compile-time `superAdminBuild` so
   // desktop bundles exclude them cleanly (`verifyDesktopBundle`).
@@ -105,6 +112,7 @@ export function resolveLoadersForPath(rawPath: string): ModuleLoader[] {
   if (path === '/alerts') return [routeLoaders.alerts]
 
   // Super-admin root shortcuts
+  if (path === '/superadmin') return routeLoaders.superadmin ? [routeLoaders.superadmin] : []
   if (path === '/accounts') return routeLoaders.platformAccounts ? [routeLoaders.platformAccounts] : []
   if (path === '/observability') return routeLoaders.observability ? [routeLoaders.observability] : []
 
@@ -114,6 +122,8 @@ export function resolveLoadersForPath(rawPath: string): ModuleLoader[] {
     const sub = (tenantMatch[1] || '').replace(/\/+$/, '')
     if (!sub) return [routeLoaders.tenantDashboard]
     if (sub === 'devices') return [routeLoaders.devices]
+    if (sub === 'management-devices') return [routeLoaders.managementDevices]
+    if (sub === 'superadmin') return routeLoaders.superadmin ? [routeLoaders.superadmin] : []
     if (sub === 'sharing') return [routeLoaders.sharing]
     if (sub === 'gpu') return [routeLoaders.gpuServers]
     if (sub === 'terminal') return [routeLoaders.terminalHub]

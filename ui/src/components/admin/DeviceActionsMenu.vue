@@ -98,6 +98,13 @@
         data-testid="menu-gpu-server"
         @click="emit('action', 'toggle-gpu-server')"
       />
+      <v-list-item
+        v-if="canToggleManagement"
+        prepend-icon="mdi-shield-crown-outline"
+        :title="row.is_management_device ? trOr('mh.mgmtDevices.menuUnset', 'Remove Management Role', '取消管理设备') : trOr('mh.mgmtDevices.menuSet', 'Set as Management Device', '设为管理设备')"
+        data-testid="menu-toggle-management"
+        @click="emit('action', 'toggle-management')"
+      />
       <template v-if="canPowerControl">
         <v-divider class="my-1" />
         <v-list-item
@@ -196,6 +203,7 @@ export type DeviceAction =
   | 'crashes'
   | 'update'
   | 'toggle-gpu-server'
+  | 'toggle-management'
   | 'wol'
   | 'power-lock'
   | 'power-sleep'
@@ -217,6 +225,8 @@ const props = withDefaults(
     node?: OverlayNode
     /** Caller holds MANAGE_AGENTS (AgentsSection passes `mayManageAgents`). */
     canManageAgents?: boolean
+    /** Caller can toggle this device's Management Device designation. */
+    canToggleManagement?: boolean
     /** Caller is permitted to open this device's built-in VPN panel (owner or trusted Super-Admin). */
     canOpenVpnPanel?: boolean
     /** Caller is permitted to issue WoL / safe power control (strictly Owner or Super-Admin). */
@@ -229,6 +239,7 @@ const props = withDefaults(
   }>(),
   {
     canManageAgents: true,
+    canToggleManagement: false,
     canOpenVpnPanel: false,
     canPowerControl: false,
     networkMounted: true,
