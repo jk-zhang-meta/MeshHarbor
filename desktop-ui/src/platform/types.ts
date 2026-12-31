@@ -233,6 +233,8 @@ export interface DesktopDeviceItem {
   gpu_server?: boolean
   gpu_count?: number
   role?: string
+  is_management_device?: boolean
+  device_tier?: 'management' | 'standard' | 'invited'
   is_guest?: boolean
   is_cross_tenant?: boolean
   tenant_id?: string | null

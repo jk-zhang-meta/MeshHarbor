@@ -23,7 +23,8 @@ import {
   Server,
   Shield,
   ShieldAlert,
-  User,
+  ShieldCheck,
+  UserCheck,
 } from 'lucide-react'
 import {
   desktopApi,
@@ -65,11 +66,11 @@ import {
   DeviceInspectorDrawer,
   extractDevicePingTarget,
   formatCarrierLabel,
-  formatCrossTenantOwnerLabel,
-  formatCrossTenantOwnerTooltip,
   formatDeviceLocation,
   isDeviceOnline,
+  isOwnNonGuestDevice,
   normalizeCarrierKind,
+  resolveDeviceTierBadge,
   type LivePingSample,
 } from '@/features/devices/DeviceInspectorDrawer'
 
@@ -165,8 +166,8 @@ export function OverviewPage() {
   })
 
   const devicesQuery = useQuery({
-    queryKey: queryKeys.daemon.devices(epoch),
-    queryFn: () => desktopApi.daemon.getDevices(1, 100),
+    queryKey: queryKeys.daemon.devicesPage(epoch, 1, 100, 'own'),
+    queryFn: () => desktopApi.daemon.getDevicesPage(1, 100, 'own'),
     refetchInterval: visible ? 15_000 : false,
   })
 
@@ -196,7 +197,10 @@ export function OverviewPage() {
 
   const status = statusQuery.data ?? null
   const deviceView = deviceViewQuery.data ?? null
-  const devices = devicesQuery.data ?? []
+  const devices = useMemo(
+    () => (devicesQuery.data?.items ?? []).filter(isOwnNonGuestDevice),
+    [devicesQuery.data?.items],
+  )
   const mesh = meshQuery.data ?? null
   const vpn = vpnQuery.data ?? null
   const updateInfo = updateQuery.data ?? null
@@ -311,9 +315,6 @@ export function OverviewPage() {
         const onA = isDeviceOnline(a, peerA)
         const onB = isDeviceOnline(b, peerB)
         if (onA !== onB) return onA ? -1 : 1
-        const crossA = Boolean(a.is_cross_tenant)
-        const crossB = Boolean(b.is_cross_tenant)
-        if (crossA !== crossB) return crossA ? 1 : -1
         const rttA = livePings[a.id]?.rttMs ?? peerA?.rtt_ms ?? Number.POSITIVE_INFINITY
         const rttB = livePings[b.id]?.rttMs ?? peerB?.rtt_ms ?? Number.POSITIVE_INFINITY
         if (rttA !== rttB) return rttA - rttB
@@ -961,21 +962,16 @@ export function OverviewPage() {
               {frequentDevices.map((dev) => {
                 const peer = peerLookup.get(dev)
                 const online = isDeviceOnline(dev, peer)
-                const isCrossTenant = Boolean(dev.is_cross_tenant)
-                const isSelf = Boolean(!isCrossTenant && (dev.is_self || (selfDevice && dev.id === selfDevice.id)))
-                const ownerLabel = formatCrossTenantOwnerLabel(dev)
-                const ownerTooltip = formatCrossTenantOwnerTooltip(dev, tr)
-                const ping = isCrossTenant ? undefined : livePings[dev.id]
+                const isSelf = Boolean(dev.is_self || (selfDevice && dev.id === selfDevice.id))
+                const tierInfo = resolveDeviceTierBadge(dev)
+                const ping = livePings[dev.id]
                 const effectiveRtt =
-                  !isCrossTenant && ping && !ping.failed && typeof ping.rttMs === 'number'
+                  ping && !ping.failed && typeof ping.rttMs === 'number'
                     ? ping.rttMs
-                    : !isCrossTenant
-                      ? (peer?.rtt_ms ?? null)
-                      : null
-                const carrier =
-                  isSelf || isCrossTenant
-                    ? null
-                    : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
+                    : (peer?.rtt_ms ?? null)
+                const carrier = isSelf
+                  ? null
+                  : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
                 const carrierLabel = formatCarrierLabel(carrier, tr)
                 const loc = formatDeviceLocation(dev, locale)
 
@@ -1017,24 +1013,25 @@ export function OverviewPage() {
                               {tr('本机', 'This device')}
                             </Badge>
                           )}
-                          {isCrossTenant && (
+                          {tierInfo && (
                             <Badge
-                              tone="warning"
+                              tone={tierInfo.kind === 'management' ? 'primary' : 'neutral'}
                               size="xs"
-                              className="max-w-[128px] shrink-0"
-                              title={ownerTooltip}
-                              data-testid={`overview-device-owner-${dev.id}`}
+                              className="shrink-0"
+                              data-testid={`overview-device-tier-${dev.id}`}
                             >
-                              <User className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                              <span className="min-w-0 truncate">
-                                {ownerLabel ?? tr('其他账号', 'Other account')}
-                              </span>
+                              {tierInfo.kind === 'management' ? (
+                                <ShieldCheck className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <UserCheck className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              )}
+                              <span>{tr(tierInfo.labelZh, tierInfo.labelEn)}</span>
                             </Badge>
                           )}
                         </div>
                         <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] [color:var(--mh-ink-muted)]">
                           <span className="shrink-0 mh-mono">
-                            {!isCrossTenant && dev.overlay_ip ? dev.overlay_ip : '—'}
+                            {dev.overlay_ip || '—'}
                           </span>
                           {loc && (
                             <span title={loc} className="min-w-0 truncate">
@@ -1049,7 +1046,7 @@ export function OverviewPage() {
                       className="flex shrink-0 items-center gap-1.5"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {!isSelf && !isCrossTenant && (
+                      {!isSelf && (
                         <LatencyPill
                           mode="mesh"
                           ms={online ? effectiveRtt : null}

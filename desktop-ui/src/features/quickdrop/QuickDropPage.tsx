@@ -13,7 +13,7 @@ import {
   Send,
   ShieldCheck,
   Upload,
-  User,
+  UserRound,
   Users,
   X,
 } from 'lucide-react'
@@ -32,10 +32,8 @@ import {
 import { formatBytes, formatRelativeTime } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/cn'
-import {
-  formatCrossTenantOwnerLabel,
-  formatCrossTenantOwnerTooltip,
-} from '@/features/devices/DeviceInspectorDrawer'
+import { isOwnNonGuestDevice } from '@/features/devices/DeviceInspectorDrawer'
+import { useOptionalDesktopRouter } from '@/app/RouterContext'
 import {
   AlertBanner,
   Badge,
@@ -142,11 +140,20 @@ export function QuickDropPage() {
   const queryClient = useQueryClient()
   const epoch = useAccountEpoch()
   const visible = useDocumentVisible()
+  const router = useOptionalDesktopRouter()
+  const params = router?.params ?? {}
+  const setRouteParams = router?.setRouteParams
 
   const [targetMode, setTargetMode] = useState<TargetMode>('own')
   const [payloadMode, setPayloadMode] = useState<PayloadMode>('file')
   const [selectedOwnDeviceId, setSelectedOwnDeviceId] = useState<string>('')
-  const [selectedOwnWasCrossTenant, setSelectedOwnWasCrossTenant] = useState(false)
+  const [directSuperadminTarget, setDirectSuperadminTarget] = useState<{
+    id: string
+    name: string
+    os: string | null
+    ownerLabel: string | null
+    isGuest: boolean
+  } | null>(null)
 
   const [recipientQuery, setRecipientQuery] = useState('')
   const [resolvedRecipient, setResolvedRecipient] =
@@ -159,21 +166,32 @@ export function QuickDropPage() {
   const [transfers, setTransfers] = useState<OutgoingTransferEntry[]>([])
 
   const epochRef = useRef(epoch)
+  const handledTargetParamRef = useRef<string | null>(null)
+  const hadOwnSelectionRef = useRef(false)
 
   // Reset per-account ephemeral state cleanly when account epoch changes.
   useEffect(() => {
     if (epochRef.current !== epoch) {
       epochRef.current = epoch
+      handledTargetParamRef.current = null
+      hadOwnSelectionRef.current = false
       setSelectedOwnDeviceId('')
-      setSelectedOwnWasCrossTenant(false)
+      setDirectSuperadminTarget(null)
       setRecipientQuery('')
       setResolvedRecipient(null)
       setSelectedCrossDeviceId('')
       setSelectedFile(null)
       setTextPayload('')
       setTransfers([])
+      setRouteParams?.({
+        targetDevice: undefined,
+        targetName: undefined,
+        targetOs: undefined,
+        targetOwner: undefined,
+        targetGuest: undefined,
+      })
     }
-  }, [epoch])
+  }, [epoch, setRouteParams])
 
   const configQuery = useQuery({
     queryKey: queryKeys.quickDrop.config(epoch),
@@ -190,55 +208,87 @@ export function QuickDropPage() {
   })
 
   const devicesQuery = useQuery({
-    queryKey: queryKeys.daemon.devices(epoch),
-    queryFn: () => desktopApi.daemon.getDevices(),
+    queryKey: queryKeys.daemon.devicesPage(epoch, 1, 100, 'own'),
+    queryFn: () => desktopApi.daemon.getDevicesPage(1, 100, 'own'),
     refetchInterval: visible ? 12_000 : false,
     staleTime: 6_000,
   })
 
-  const onlineOwnDevices = useMemo(
-    () =>
-      (devicesQuery.data ?? [])
-        .filter((d) => !d.is_self && Boolean(d.is_online))
-        .sort((a, b) => {
-          const crossA = Boolean(a.is_cross_tenant)
-          const crossB = Boolean(b.is_cross_tenant)
-          if (crossA !== crossB) return crossA ? 1 : -1
-          return (a.display_name || a.name).localeCompare(b.display_name || b.name)
-        }),
-    [devicesQuery.data],
+  const ownDevices = useMemo(
+    () => (devicesQuery.data?.items ?? []).filter(isOwnNonGuestDevice),
+    [devicesQuery.data?.items],
   )
 
-  const hasCrossTenantOnline = useMemo(
-    () => onlineOwnDevices.some((d) => Boolean(d.is_cross_tenant)),
-    [onlineOwnDevices],
+  const onlineOwnDevices = useMemo(
+    () =>
+      ownDevices
+        .filter((d) => !d.is_self && Boolean(d.is_online))
+        .sort((a, b) =>
+          (a.display_name || a.name).localeCompare(b.display_name || b.name),
+        ),
+    [ownDevices],
   )
 
   const offlineOwnCount = useMemo(
-    () => (devicesQuery.data ?? []).filter((d) => !d.is_self && !d.is_online).length,
-    [devicesQuery.data],
+    () => ownDevices.filter((d) => !d.is_self && !d.is_online).length,
+    [ownDevices],
   )
 
-  // Keep selection valid when device list updates; NEVER auto-select a cross-account device
-  // or retain a selection whose account ownership flipped during refresh.
+  // Deterministically resolve deep-link targets and own-device fallback in one effect.
+  // Fail closed: if a previously selected or deep-linked own device goes offline, clear
+  // selection and require explicit re-selection rather than silently re-targeting another host.
   useEffect(() => {
-    const defaultOwn = onlineOwnDevices.find((d) => !d.is_cross_tenant)
+    const targetId = params.targetDevice?.trim()
+    if (targetId && handledTargetParamRef.current !== targetId) {
+      if (devicesQuery.isLoading) return
+      handledTargetParamRef.current = targetId
+      const ownMatch = onlineOwnDevices.find((d) => d.id === targetId)
+      if (ownMatch) {
+        hadOwnSelectionRef.current = true
+        setDirectSuperadminTarget(null)
+        setTargetMode('own')
+        setSelectedOwnDeviceId(ownMatch.id)
+        return
+      }
+      setDirectSuperadminTarget({
+        id: targetId,
+        name: params.targetName?.trim() || targetId,
+        os: params.targetOs?.trim() || null,
+        ownerLabel: params.targetOwner?.trim() || null,
+        isGuest: params.targetGuest === '1',
+      })
+      return
+    }
+    if (!targetId) {
+      handledTargetParamRef.current = null
+    }
     if (onlineOwnDevices.length === 0) {
       if (selectedOwnDeviceId) {
         setSelectedOwnDeviceId('')
-        setSelectedOwnWasCrossTenant(false)
       }
       return
     }
-    const matched = onlineOwnDevices.find((d) => d.id === selectedOwnDeviceId)
-    const ownershipFlippedToForeign = Boolean(
-      matched && matched.is_cross_tenant && !selectedOwnWasCrossTenant,
-    )
-    if (!matched || ownershipFlippedToForeign) {
-      setSelectedOwnDeviceId(defaultOwn?.id ?? '')
-      setSelectedOwnWasCrossTenant(false)
+    if (selectedOwnDeviceId) {
+      const stillOnline = onlineOwnDevices.some((d) => d.id === selectedOwnDeviceId)
+      if (!stillOnline) {
+        setSelectedOwnDeviceId('')
+      }
+      return
     }
-  }, [onlineOwnDevices, selectedOwnDeviceId, selectedOwnWasCrossTenant])
+    if (!hadOwnSelectionRef.current && !targetId) {
+      hadOwnSelectionRef.current = true
+      setSelectedOwnDeviceId(onlineOwnDevices[0]?.id ?? '')
+    }
+  }, [
+    devicesQuery.isLoading,
+    onlineOwnDevices,
+    params.targetDevice,
+    params.targetGuest,
+    params.targetName,
+    params.targetOs,
+    params.targetOwner,
+    selectedOwnDeviceId,
+  ])
 
   const resolvedOnlineDevices = useMemo<QuickDropRecipientDevice[]>(
     () => (resolvedRecipient?.devices ?? []).filter((d) => d.online),
@@ -246,6 +296,14 @@ export function QuickDropPage() {
   )
 
   const activeTarget = useMemo(() => {
+    if (directSuperadminTarget) {
+      return {
+        id: directSuperadminTarget.id,
+        name: directSuperadminTarget.name,
+        os: directSuperadminTarget.os,
+        crossAccount: true,
+      }
+    }
     if (targetMode === 'own') {
       const dev = onlineOwnDevices.find((d) => d.id === selectedOwnDeviceId)
       if (!dev) return null
@@ -253,7 +311,7 @@ export function QuickDropPage() {
         id: dev.id,
         name: dev.display_name || dev.name,
         os: dev.os ?? null,
-        crossAccount: Boolean(dev.is_cross_tenant),
+        crossAccount: false,
       }
     }
     const dev = resolvedOnlineDevices.find((d) => d.device_id === selectedCrossDeviceId)
@@ -265,6 +323,7 @@ export function QuickDropPage() {
       crossAccount: true,
     }
   }, [
+    directSuperadminTarget,
     targetMode,
     onlineOwnDevices,
     selectedOwnDeviceId,
@@ -812,14 +871,24 @@ export function QuickDropPage() {
               testId="quickdrop-target-mode"
               size="sm"
               value={targetMode}
-              onChange={setTargetMode}
+              onChange={(nextMode) => {
+                if (directSuperadminTarget) {
+                  setDirectSuperadminTarget(null)
+                  setRouteParams?.({
+                    targetDevice: undefined,
+                    targetName: undefined,
+                    targetOs: undefined,
+                    targetOwner: undefined,
+                    targetGuest: undefined,
+                  })
+                }
+                setTargetMode(nextMode)
+              }}
               ariaLabel={tr('投递目标模式', 'Target mode')}
               options={[
                 {
                   value: 'own',
-                  label: hasCrossTenantOnline
-                    ? tr('在线设备', 'Online Devices')
-                    : tr('我的设备', 'My Devices'),
+                  label: tr('我的设备', 'My Devices'),
                   testId: 'quickdrop-mode-own',
                 },
                 {
@@ -831,7 +900,72 @@ export function QuickDropPage() {
             />
           </div>
 
-          {targetMode === 'own' ? (
+          {directSuperadminTarget ? (
+            <div className="flex-1 space-y-2.5">
+              <div
+                data-testid="quickdrop-superadmin-target"
+                className="flex flex-col gap-2.5 rounded-[12px] border [border-color:var(--mh-primary)] [background:var(--mh-tonal-primary)] p-3.5"
+              >
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[9px] [background:var(--mh-primary)] text-white">
+                      <OsIcon os={directSuperadminTarget.os} size={18} />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[13.5px] font-semibold [color:var(--mh-ink)]">
+                          {directSuperadminTarget.name}
+                        </span>
+                        <Badge tone="primary" size="xs">
+                          <ShieldCheck className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                          <span>{tr('超管自动接收', 'Superadmin Auto-Accept')}</span>
+                        </Badge>
+                        {directSuperadminTarget.isGuest ? (
+                          <Badge tone="warning" size="xs">
+                            <UserRound className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                            <span>{tr('未登录访客', 'Guest')}</span>
+                          </Badge>
+                        ) : directSuperadminTarget.ownerLabel ? (
+                          <Badge tone="warning" size="xs">
+                            <span className="truncate">{directSuperadminTarget.ownerLabel}</span>
+                          </Badge>
+                        ) : null}
+                      </div>
+                      <p className="mt-1 text-[12px] [color:var(--mh-ink-secondary)]">
+                        {tr(
+                          '已从超管页面锁定目标设备，发送后对方设备将按超管策略自动接收。',
+                          'Targeted from Superadmin view. Drops are auto-accepted under superadmin policy.',
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    aria-label={tr('切换回普通目标选择', 'Clear direct target')}
+                    data-testid="quickdrop-dismiss-superadmin-target"
+                    icon={<X className="h-3.5 w-3.5" aria-hidden="true" />}
+                    onClick={() => {
+                      setDirectSuperadminTarget(null)
+                      setRouteParams?.({
+                        targetDevice: undefined,
+                        targetName: undefined,
+                        targetOs: undefined,
+                        targetOwner: undefined,
+                        targetGuest: undefined,
+                      })
+                    }}
+                  />
+                </div>
+              </div>
+              <p className="text-[11.5px] [color:var(--mh-ink-muted)]">
+                {tr(
+                  '点击右上角 × 或切换上方选项卡，可恢复选择本账号设备。',
+                  'Dismiss or switch tabs above to return to your own devices.',
+                )}
+              </p>
+            </div>
+          ) : targetMode === 'own' ? (
             <div data-testid="quickdrop-own-devices" className="flex-1 space-y-2.5">
               {devicesQuery.isLoading ? (
                 <LoadingShell compact label={tr('正在读取在线设备…', 'Loading online devices…')} />
@@ -851,9 +985,6 @@ export function QuickDropPage() {
                     {onlineOwnDevices.map((dev) => {
                       const selected = dev.id === selectedOwnDeviceId
                       const label = dev.display_name || dev.name
-                      const isCrossTenant = Boolean(dev.is_cross_tenant)
-                      const ownerLabel = formatCrossTenantOwnerLabel(dev)
-                      const ownerTooltip = formatCrossTenantOwnerTooltip(dev, tr)
                       return (
                         <button
                           key={dev.id}
@@ -861,8 +992,8 @@ export function QuickDropPage() {
                           data-testid={`quickdrop-own-device-${dev.id}`}
                           aria-pressed={selected}
                           onClick={() => {
+                            hadOwnSelectionRef.current = true
                             setSelectedOwnDeviceId(dev.id)
-                            setSelectedOwnWasCrossTenant(isCrossTenant)
                           }}
                           className={cn(
                             'flex min-w-0 items-center gap-2.5 rounded-[11px] border px-3 py-2.5 text-left transition-all duration-150',
@@ -891,20 +1022,6 @@ export function QuickDropPage() {
                                 className="h-[6px] w-[6px] shrink-0 rounded-full [background:var(--mh-success)]"
                               />
                               <span>{tr('在线', 'Online')}</span>
-                              {isCrossTenant && (
-                                <Badge
-                                  tone="warning"
-                                  size="xs"
-                                  className="max-w-[120px]"
-                                  title={ownerTooltip}
-                                  data-testid={`quickdrop-own-owner-${dev.id}`}
-                                >
-                                  <User className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                                  <span className="min-w-0 truncate">
-                                    {ownerLabel ?? tr('其他账号', 'Other account')}
-                                  </span>
-                                </Badge>
-                              )}
                             </div>
                           </div>
                           {selected && (

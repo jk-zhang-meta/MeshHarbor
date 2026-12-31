@@ -17,7 +17,7 @@ import {
   useState,
   useTransition,
 } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import {
   Activity,
   Check,
@@ -30,9 +30,10 @@ import {
   Monitor,
   Radio,
   RefreshCw,
+  ShieldCheck,
   Terminal,
   TerminalSquare,
-  User,
+  UserCheck,
   Zap,
 } from 'lucide-react'
 import {
@@ -74,18 +75,17 @@ import {
   DeviceInspectorDrawer,
   extractDevicePingTarget,
   formatCarrierLabel,
-  formatCrossTenantOwnerLabel,
-  formatCrossTenantOwnerTooltip,
   formatDeviceLocation,
   formatPresenceLabel,
   isDeviceOnline,
+  isOwnNonGuestDevice,
   normalizeCarrierKind,
   resolveDevicePresence,
+  resolveDeviceTierBadge,
   type LivePingSample,
 } from './DeviceInspectorDrawer'
 
 type DevicesStatusFilter = 'all' | 'online' | 'offline'
-type DevicesScopeFilter = 'all' | 'own'
 type DevicesViewMode = 'list' | 'map'
 
 const PING_CONCURRENCY = 4
@@ -94,7 +94,6 @@ export function DevicesPage() {
   const { tr, locale, isZh } = useI18n()
   const { theme } = useTheme()
   const toast = useToast()
-  const queryClient = useQueryClient()
   const { params, setRouteParams, navigate } = useDesktopRouter()
   const epoch = useAccountEpoch()
   const visible = useDocumentVisible()
@@ -102,8 +101,6 @@ export function DevicesPage() {
   const [searchQuery, setSearchQuery] = useState('')
   const deferredSearch = useDeferredValue(searchQuery)
   const [statusFilter, setStatusFilter] = useState<DevicesStatusFilter>('all')
-  const [scopeFilter, setScopeFilter] = useState<DevicesScopeFilter>('all')
-  const [knownSuperadminDevice, setKnownSuperadminDevice] = useState<boolean | null>(null)
   const [viewMode, setViewMode] = useState<DevicesViewMode>(
     params.view === 'map' ? 'map' : 'list',
   )
@@ -135,8 +132,6 @@ export function DevicesPage() {
     setInspectedDeviceId(null)
     setSearchQuery('')
     setStatusFilter('all')
-    setScopeFilter('all')
-    setKnownSuperadminDevice(null)
     setOpeningRemoteId(null)
     handledSelectParamRef.current = null
   }, [epoch])
@@ -163,12 +158,11 @@ export function DevicesPage() {
     refetchInterval: visible ? 8_000 : false,
   })
 
-  const requestedScope = scopeFilter === 'own' ? 'own' : undefined
-
+  // Default Devices screen strictly queries own non-guest devices ONLY.
   const devicesQuery = useQuery({
-    queryKey: queryKeys.daemon.devicesPage(epoch, 1, 100, requestedScope),
+    queryKey: queryKeys.daemon.devicesPage(epoch, 1, 100, 'own'),
     queryFn: async ({ signal }) => {
-      const res = await desktopApi.daemon.getDevicesPage(1, 100, requestedScope)
+      const res = await desktopApi.daemon.getDevicesPage(1, 100, 'own')
       if (signal.aborted) {
         throw new DOMException('Aborted', 'AbortError')
       }
@@ -205,53 +199,10 @@ export function DevicesPage() {
   const status = statusQuery.data ?? null
   const deviceView = deviceViewQuery.data ?? null
   const devicesPage = devicesQuery.data ?? null
-  const rawDevices = devicesPage?.items ?? []
-
-  useEffect(() => {
-    if (!devicesPage) return
-    if (typeof devicesPage.superadmin_device === 'boolean') {
-      setKnownSuperadminDevice(devicesPage.superadmin_device)
-      if (!devicesPage.superadmin_device) {
-        const defaultKey = queryKeys.daemon.devicesPage(epoch, 1, 100, undefined)
-        if (scopeFilter !== 'all') {
-          // Cancel any in-flight default-scope request first, then overwrite stale cached
-          // superadmin page before resetting scope so downgrading from `own` scope can
-          // never resurrect stale foreign rows even if an older `all` request resolves later.
-          void queryClient.cancelQueries({ queryKey: defaultKey }).then(() => {
-            if (getAccountEpoch() !== epoch) return
-            queryClient.setQueryData(defaultKey, {
-              ...devicesPage,
-              items: devicesPage.items.filter((d) => !d.is_cross_tenant),
-              superadmin_device: false,
-            })
-            void queryClient.invalidateQueries({ queryKey: defaultKey })
-          })
-          queryClient.setQueryData(defaultKey, {
-            ...devicesPage,
-            items: devicesPage.items.filter((d) => !d.is_cross_tenant),
-            superadmin_device: false,
-          })
-          setScopeFilter('all')
-        }
-      }
-    } else if (rawDevices.some((d) => Boolean(d.is_cross_tenant))) {
-      setKnownSuperadminDevice(true)
-    }
-  }, [devicesPage, epoch, queryClient, rawDevices, scopeFilter])
-
-  const isSuperadminDevice =
-    typeof devicesPage?.superadmin_device === 'boolean'
-      ? devicesPage.superadmin_device
-      : knownSuperadminDevice !== null
-        ? knownSuperadminDevice
-        : rawDevices.some((d) => Boolean(d.is_cross_tenant))
-
-  const devices = useMemo(() => {
-    if (scopeFilter === 'own' || !isSuperadminDevice) {
-      return rawDevices.filter((d) => !d.is_cross_tenant)
-    }
-    return rawDevices
-  }, [isSuperadminDevice, rawDevices, scopeFilter])
+  const devices = useMemo(
+    () => (devicesPage?.items ?? []).filter(isOwnNonGuestDevice),
+    [devicesPage?.items],
+  )
 
   const mesh = meshQuery.data ?? null
 
@@ -318,9 +269,6 @@ export function DevicesPage() {
           dev.region,
           dev.country,
           dev.country_code,
-          dev.owner_username,
-          dev.owner_display_name,
-          dev.tenant_name,
           ...(dev.tags ?? []),
         ]
           .filter(Boolean)
@@ -333,9 +281,6 @@ export function DevicesPage() {
         const onA = isDeviceOnline(a, peerLookup.get(a))
         const onB = isDeviceOnline(b, peerLookup.get(b))
         if (onA !== onB) return onA ? -1 : 1
-        const crossA = Boolean(a.is_cross_tenant)
-        const crossB = Boolean(b.is_cross_tenant)
-        if (crossA !== crossB) return crossA ? 1 : -1
         return (a.display_name || a.name).localeCompare(b.display_name || b.name)
       })
   }, [devices, deferredSearch, statusFilter, peerLookup])
@@ -581,22 +526,6 @@ export function DevicesPage() {
     [counts.all, counts.offline, counts.online, tr],
   )
 
-  const scopeOptions = useMemo(
-    () => [
-      {
-        value: 'all' as const,
-        label: tr('全部设备', 'All Devices'),
-        testId: 'devices-scope-all',
-      },
-      {
-        value: 'own' as const,
-        label: tr('本账号设备', 'My Account'),
-        testId: 'devices-scope-own',
-      },
-    ],
-    [tr],
-  )
-
   const viewOptions = useMemo(
     () => [
       {
@@ -683,17 +612,10 @@ export function DevicesPage() {
         <SearchInput
           value={searchQuery}
           onChange={setSearchQuery}
-          placeholder={
-            isSuperadminDevice
-              ? tr(
-                  '搜索设备名、账号、IP、标签或地区…',
-                  'Search name, account, IP, tag, or region…',
-                )
-              : tr(
-                  '搜索设备名、IP、标签、系统或地区…',
-                  'Search name, IP, tag, OS, or region…',
-                )
-          }
+          placeholder={tr(
+            '搜索设备名、IP、标签、系统或地区…',
+            'Search name, IP, tag, OS, or region…',
+          )}
           clearLabel={tr('清除搜索', 'Clear search')}
           size="sm"
           className="w-full sm:w-[270px] md:w-[310px]"
@@ -701,16 +623,6 @@ export function DevicesPage() {
         />
 
         <div className="flex flex-wrap items-center gap-2">
-          {isSuperadminDevice && (
-            <SegmentedControl
-              value={scopeFilter}
-              onChange={setScopeFilter}
-              options={scopeOptions}
-              size="sm"
-              ariaLabel={tr('按账号范围筛选', 'Filter by account scope')}
-              testId="devices-scope-filter"
-            />
-          )}
           <SegmentedControl
             value={statusFilter}
             onChange={setStatusFilter}
@@ -778,14 +690,13 @@ export function DevicesPage() {
                     )
               }
               action={
-                devices.length > 0 || scopeFilter !== 'all' ? (
+                devices.length > 0 ? (
                   <Button
                     variant="secondary"
                     size="sm"
                     onClick={() => {
                       setSearchQuery('')
                       setStatusFilter('all')
-                      setScopeFilter('all')
                     }}
                   >
                     {tr('重置筛选', 'Reset Filters')}
@@ -812,20 +723,15 @@ export function DevicesPage() {
                 const online = isDeviceOnline(dev, peer)
                 const presence = resolveDevicePresence(dev, peer, daemonConnected)
                 const isSelf = Boolean(dev.is_self)
-                const isCrossTenant = Boolean(dev.is_cross_tenant)
-                const ownerLabel = formatCrossTenantOwnerLabel(dev)
-                const ownerTooltip = formatCrossTenantOwnerTooltip(dev, tr)
-                const ping = isCrossTenant ? undefined : livePings[dev.id]
+                const tierInfo = resolveDeviceTierBadge(dev)
+                const ping = livePings[dev.id]
                 const effectiveRtt =
-                  !isCrossTenant && ping && !ping.failed && typeof ping.rttMs === 'number'
+                  ping && !ping.failed && typeof ping.rttMs === 'number'
                     ? ping.rttMs
-                    : !isCrossTenant
-                      ? (peer?.rtt_ms ?? null)
-                      : null
-                const carrier =
-                  isSelf || isCrossTenant
-                    ? null
-                    : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
+                    : (peer?.rtt_ms ?? null)
+                const carrier = isSelf
+                  ? null
+                  : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
                 const carrierLabel = formatCarrierLabel(carrier, tr)
                 const versionText = formatDisplayVersion(dev.agent_version || dev.version)
                 const locationText = formatDeviceLocation(dev, locale)
@@ -873,18 +779,18 @@ export function DevicesPage() {
                               {tr('本机', 'This device')}
                             </Badge>
                           )}
-                          {isCrossTenant && (
+                          {tierInfo && (
                             <Badge
-                              tone="warning"
+                              tone={tierInfo.kind === 'management' ? 'primary' : 'neutral'}
                               size="xs"
-                              className="max-w-[160px]"
-                              title={ownerTooltip}
-                              data-testid={`device-owner-badge-${dev.id}`}
+                              data-testid={`device-tier-badge-${dev.id}`}
                             >
-                              <User className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                              <span className="min-w-0 truncate">
-                                {ownerLabel ?? tr('其他账号', 'Other account')}
-                              </span>
+                              {tierInfo.kind === 'management' ? (
+                                <ShieldCheck className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <UserCheck className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              )}
+                              <span>{tr(tierInfo.labelZh, tierInfo.labelEn)}</span>
                             </Badge>
                           )}
                           {dev.is_relay && (
@@ -958,7 +864,7 @@ export function DevicesPage() {
 
                     {/* Col 3: Mesh IP + Copy */}
                     <div className="flex min-w-0 items-center gap-1">
-                      {!isCrossTenant && dev.overlay_ip ? (
+                      {dev.overlay_ip ? (
                         <>
                           <span
                             title={dev.overlay_ip}
@@ -996,23 +902,11 @@ export function DevicesPage() {
                     {/* Col 4: Click-to-Ping Latency */}
                     <div
                       className="flex items-center"
-                      onClick={!isSelf && !isCrossTenant && online ? (e) => e.stopPropagation() : undefined}
+                      onClick={!isSelf && online ? (e) => e.stopPropagation() : undefined}
                     >
                       {isSelf ? (
                         <Badge tone="neutral" size="xs">
                           {tr('本机', 'Local')}
-                        </Badge>
-                      ) : isCrossTenant ? (
-                        <Badge
-                          tone="neutral"
-                          size="xs"
-                          title={tr(
-                            '不同账号设备不支持本机组网测速',
-                            'Overlay ping is only available for same-account devices',
-                          )}
-                          data-testid={`device-cross-account-conn-${dev.id}`}
-                        >
-                          {tr('跨账号', 'Cross-account')}
                         </Badge>
                       ) : (
                         <LatencyPill

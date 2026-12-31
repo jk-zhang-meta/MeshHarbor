@@ -19,6 +19,7 @@ import {
   useAccountEpoch,
   useDocumentVisible,
   type CreateExecJobInput,
+  type DesktopDeviceItem,
   type ExecJobView,
   type ExecSnippet,
   type OpenSessionInput,
@@ -29,6 +30,7 @@ import {
   type TwoTierSearchResponse,
   type WriterConflictDetail,
 } from '@/platform'
+import { isOwnNonGuestDevice } from '@/features/devices/DeviceInspectorDrawer'
 import { readMockTerminalScenario } from '@/platform/mockTerminalData'
 import { Badge, Button, PageHeader, SegmentedControl, useToast } from '@/design-system'
 import { useI18n } from '@/lib/i18n'
@@ -209,6 +211,8 @@ export function TerminalPage() {
     hydratedJobFetchSeqRef.current = {}
     selectedExecJobIdRef.current = null
     execListSeqRef.current = 0
+    setNewSessionOpen(false)
+    setNewSessionDefaultAgent(undefined)
   }, [epoch])
 
   const statusQuery = useQuery({
@@ -218,9 +222,10 @@ export function TerminalPage() {
   })
   const tenantId = statusQuery.data?.tenant_id ?? undefined
 
+  // Default Terminal screen strictly queries own non-guest devices ONLY.
   const devicesQuery = useQuery({
-    queryKey: queryKeys.daemon.devices(epoch),
-    queryFn: () => desktopApi.daemon.getDevices(1, 100),
+    queryKey: queryKeys.daemon.devicesPage(epoch, 1, 100, 'own'),
+    queryFn: () => desktopApi.daemon.getDevicesPage(1, 100, 'own'),
     staleTime: 10_000,
   })
 
@@ -345,7 +350,35 @@ export function TerminalPage() {
   })
 
   const sessions = sessionsQuery.data ?? []
-  const devices = devicesQuery.data ?? []
+  const devices = useMemo(
+    () => (devicesQuery.data?.items ?? []).filter(isOwnNonGuestDevice),
+    [devicesQuery.data?.items],
+  )
+  // Scoped explicit target passed via SuperadminPage deep-link (`?openDevice=` or `?target=`).
+  // Never persisted into the default own-device list.
+  const deepLinkDevice = useMemo<DesktopDeviceItem | null>(() => {
+    const targetId = (params.openDevice || params.target || '').trim()
+    if (!targetId) return null
+    if (devices.some((d) => d.id === targetId)) return null
+    return {
+      id: targetId,
+      name: params.targetName?.trim() || targetId,
+      display_name: params.targetName?.trim() || null,
+      os: params.targetOs?.trim() || undefined,
+      tenant_id: params.targetTenant?.trim() || null,
+      is_online: true,
+      presence: 'online',
+      status: 'online',
+      is_cross_tenant: true,
+    }
+  }, [devices, params.openDevice, params.target, params.targetName, params.targetOs, params.targetTenant])
+  const execDevices = useMemo(
+    () =>
+      deepLinkDevice && params.target === deepLinkDevice.id
+        ? [deepLinkDevice, ...devices]
+        : devices,
+    [deepLinkDevice, devices, params.target],
+  )
   const nativeApps = nativeAppsQuery.data ?? []
   const rawJobs = execJobsQuery.data ?? []
   rawJobsRef.current = rawJobs
@@ -554,7 +587,13 @@ export function TerminalPage() {
   const handleCreateSession = async (input: OpenSessionInput) => {
     const startEpoch = epochRef.current
     try {
-      const created = await desktopApi.terminal.openSession(input)
+      const targetTenantId =
+        deepLinkDevice && input.agent_id === deepLinkDevice.id && deepLinkDevice.tenant_id
+          ? deepLinkDevice.tenant_id
+          : undefined
+      const created = await desktopApi.terminal.openSession(
+        targetTenantId ? { ...input, tenant_id: targetTenantId } : input,
+      )
       if (epochRef.current !== startEpoch) return
       await queryClient.invalidateQueries({ queryKey: queryKeys.terminal.sessions(epoch) })
       await handleOpenSession(created)
@@ -653,11 +692,20 @@ export function TerminalPage() {
   }
 
   const handleRunExecJob = async (input: CreateExecJobInput) => {
-    let created = await desktopApi.terminal.createExecJob(input, tenantId)
+    const effectiveTenantId =
+      deepLinkDevice?.tenant_id &&
+      input.target_agent_ids.length === 1 &&
+      input.target_agent_ids[0] === deepLinkDevice.id
+        ? deepLinkDevice.tenant_id
+        : tenantId
+    let created = await desktopApi.terminal.createExecJob(input, effectiveTenantId)
     selectedExecJobIdRef.current = created.job_id
     if (isTauriRuntime() && desktopApi.terminal.getExecJobOutput) {
       try {
-        const sseEvents = await desktopApi.terminal.getExecJobOutput(created.job_id, tenantId)
+        const sseEvents = await desktopApi.terminal.getExecJobOutput(
+          created.job_id,
+          effectiveTenantId,
+        )
         if (sseEvents.length > 0) {
           created = mergeExecSseEventsIntoJob(created, sseEvents)
         }
@@ -789,7 +837,7 @@ export function TerminalPage() {
 
       {activeTab === 'exec' && (
         <ExecStudioTab
-          devices={devices}
+          devices={execDevices}
           jobs={jobs}
           snippets={snippets}
           preselectedTargetId={params.target}
@@ -869,8 +917,18 @@ export function TerminalPage() {
       {/* Modals & Drawers */}
       <NewSessionDialog
         open={newSessionOpen}
-        onOpenChange={setNewSessionOpen}
+        onOpenChange={(nextOpen) => {
+          setNewSessionOpen(nextOpen)
+          if (!nextOpen) {
+            setNewSessionDefaultAgent(undefined)
+          }
+        }}
         devices={devices}
+        extraTargetDevice={
+          deepLinkDevice && newSessionDefaultAgent === deepLinkDevice.id
+            ? deepLinkDevice
+            : undefined
+        }
         defaultAgentId={newSessionDefaultAgent}
         onSubmit={handleCreateSession}
       />

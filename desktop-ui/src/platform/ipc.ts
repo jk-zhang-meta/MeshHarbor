@@ -1056,7 +1056,15 @@ function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
     if (!id) continue
     const name = String(d.display_name || d.name || id)
     const presence = String(d.presence ?? d.status ?? '').toLowerCase()
+    const isSelf = Boolean(d.is_self)
+    const isGuest = Boolean(d.is_guest)
     const isCrossTenant = Boolean(d.is_cross_tenant)
+    const isExternalOverlay = isCrossTenant || (isGuest && !isSelf)
+    const rawTier = typeof d.device_tier === 'string' ? d.device_tier.trim().toLowerCase() : ''
+    const deviceTier =
+      rawTier === 'management' || rawTier === 'standard' || rawTier === 'invited'
+        ? rawTier
+        : undefined
     const rawGeoLevel = typeof d.geo_level === 'string' ? d.geo_level : null
     const geoLevel =
       rawGeoLevel === 'coords' ||
@@ -1081,19 +1089,19 @@ function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
       status: typeof d.status === 'string' ? d.status : presence || undefined,
       presence: presence || undefined,
       is_online: typeof d.is_online === 'boolean' ? d.is_online : presence === 'online',
-      reachable: isCrossTenant
+      reachable: isExternalOverlay
         ? false
         : typeof d.reachable === 'boolean'
           ? d.reachable
           : undefined,
-      is_self: Boolean(d.is_self),
+      is_self: isSelf,
       is_relay: Boolean(d.is_relay),
       is_outdated: Boolean(d.is_outdated),
       vpn_role: typeof d.vpn_role === 'string' ? d.vpn_role : null,
       last_seen_at: typeof d.last_seen_at === 'string' ? d.last_seen_at : null,
-      overlay_ip: isCrossTenant ? null : normalizeOptionalString(d.overlay_ip),
-      overlay_node_id: isCrossTenant ? null : normalizeOptionalString(d.overlay_node_id),
-      magic_dns_name: isCrossTenant ? null : normalizeOptionalString(d.magic_dns_name),
+      overlay_ip: isExternalOverlay ? null : normalizeOptionalString(d.overlay_ip),
+      overlay_node_id: isExternalOverlay ? null : normalizeOptionalString(d.overlay_node_id),
+      magic_dns_name: isExternalOverlay ? null : normalizeOptionalString(d.magic_dns_name),
       public_ip: typeof d.public_ip === 'string' ? d.public_ip : null,
       physical_public_ip: typeof d.physical_public_ip === 'string' ? d.physical_public_ip : null,
       country_code: typeof d.country_code === 'string' ? d.country_code : null,
@@ -1115,7 +1123,10 @@ function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
       gpu_server: Boolean(d.gpu_server),
       gpu_count: typeof d.gpu_count === 'number' ? d.gpu_count : undefined,
       role: typeof d.role === 'string' ? d.role : undefined,
-      is_guest: Boolean(d.is_guest),
+      is_management_device:
+        typeof d.is_management_device === 'boolean' ? d.is_management_device : undefined,
+      device_tier: deviceTier,
+      is_guest: isGuest,
       is_cross_tenant: isCrossTenant,
       tenant_id: normalizeOptionalString(d.tenant_id),
       tenant_name: normalizeOptionalString(d.tenant_name),
@@ -1608,6 +1619,7 @@ function createTauriDesktopApi(): DesktopApi {
         const startEpoch = getAccountEpoch()
         let result: DesktopDevicesPage | null = null
         let cmdDevicesSucceeded = false
+        let cmdDevicesError: unknown = null
         try {
           const args: Record<string, unknown> = { page, perPage }
           if (scope) {
@@ -1619,14 +1631,21 @@ function createTauriDesktopApi(): DesktopApi {
           }
           result = normalizeDevicesPage(res, page, perPage)
           cmdDevicesSucceeded = true
-        } catch {
+        } catch (err) {
+          cmdDevicesError = err
           if (getAccountEpoch() !== startEpoch) {
             return { items: [], total: 0, page, per_page: perPage, total_pages: 1 }
           }
         }
+        if (scope === 'all' && !cmdDevicesSucceeded) {
+          throw cmdDevicesError instanceof Error
+            ? cmdDevicesError
+            : new Error(String(cmdDevicesError ?? 'Failed to load superadmin devices'))
+        }
         const allowFallback =
-          !cmdDevicesSucceeded ||
-          (page === 1 && !scope && result !== null && result.items.length === 0 && result.overlay !== 'ok')
+          scope !== 'all' &&
+          (!cmdDevicesSucceeded ||
+            (page === 1 && result !== null && result.items.length === 0 && result.overlay !== 'ok'))
         if (allowFallback && (!result || result.items.length === 0)) {
           try {
             const owned = await invokeTauri<unknown>('cmd_owned_account_devices')
@@ -1650,14 +1669,16 @@ function createTauriDesktopApi(): DesktopApi {
         if (allowFallback && (!result || result.items.length === 0)) {
           // Preserve cached `os`, geo coordinates, display_name, tags, and GPU metadata
           // when falling back to local `deviceView.peers` during transient cloud outages!
-          // Exclude cross-tenant cached rows so local overlay peers never match foreign devices.
+          // Exclude cross-tenant and guest rows so local overlay peers never match external devices.
           try {
             const view = await invokeTauri<DesktopDeviceView>('cmd_device_view')
             if (getAccountEpoch() !== startEpoch) {
               return { items: [], total: 0, page, per_page: perPage, total_pages: 1 }
             }
             if (view?.peers?.length) {
-              const ownCached = cachedDevicesForFallback.filter((d) => !d.is_cross_tenant)
+              const ownCached = cachedDevicesForFallback.filter(
+                (d) => !d.is_cross_tenant && !d.is_guest,
+              )
               const prevById = new Map(ownCached.map((d) => [d.id, d]))
               const prevByNode = new Map(
                 ownCached
@@ -1715,7 +1736,10 @@ function createTauriDesktopApi(): DesktopApi {
           total_pages: 1,
         }
         if (getAccountEpoch() === startEpoch && finalPage.items.length > 0) {
-          cachedDevicesForFallback = finalPage.items
+          const ownForCache = finalPage.items.filter((d) => !d.is_cross_tenant && !d.is_guest)
+          if (ownForCache.length > 0) {
+            cachedDevicesForFallback = ownForCache
+          }
         }
         return finalPage
       },

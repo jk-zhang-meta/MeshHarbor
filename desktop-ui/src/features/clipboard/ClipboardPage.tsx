@@ -235,18 +235,20 @@ export function ClipboardPage() {
   })
 
   const devicesQuery = useQuery({
-    queryKey: queryKeys.daemon.devices(epoch),
-    queryFn: () => desktopApi.daemon.getDevices(),
+    queryKey: queryKeys.daemon.devicesPage(epoch, 1, 100, 'own'),
+    queryFn: () => desktopApi.daemon.getDevicesPage(1, 100, 'own'),
     staleTime: 30_000,
   })
 
   const deviceOsById = useMemo(() => {
     const map = new Map<string, string>()
-    for (const d of devicesQuery.data ?? []) {
+    for (const d of (devicesQuery.data?.items ?? []).filter(
+      (item) => !item.is_cross_tenant && !item.is_guest,
+    )) {
       if (d.os) map.set(d.id, d.os)
     }
     return map
-  }, [devicesQuery.data])
+  }, [devicesQuery.data?.items])
 
   const currentConfig: ClipboardConfig = useMemo(
     () => ({

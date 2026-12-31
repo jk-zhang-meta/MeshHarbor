@@ -215,14 +215,20 @@ export function ForwardsPage() {
   })
 
   const devicesQuery = useQuery({
-    queryKey: queryKeys.daemon.devices(epoch),
-    queryFn: () => desktopApi.daemon.getDevices(),
+    queryKey: queryKeys.daemon.devicesPage(epoch, 1, 100, 'own'),
+    queryFn: () => desktopApi.daemon.getDevicesPage(1, 100, 'own'),
     staleTime: 15_000,
     refetchInterval: visible ? 20_000 : false,
   })
 
   const forwards = forwardsQuery.data ?? []
-  const devices = devicesQuery.data ?? []
+  const devices = useMemo(
+    () =>
+      (devicesQuery.data?.items ?? []).filter(
+        (item) => !item.is_cross_tenant && !item.is_guest,
+      ),
+    [devicesQuery.data?.items],
+  )
 
   const deviceById = useMemo(() => {
     const map = new Map<string, DesktopDeviceItem>()

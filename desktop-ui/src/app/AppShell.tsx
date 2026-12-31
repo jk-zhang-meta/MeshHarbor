@@ -32,6 +32,7 @@ const ClipboardPage = lazy(() => import('@/features/clipboard/ClipboardPage'))
 const SharingPage = lazy(() => import('@/features/sharing/SharingPage'))
 const GpuPage = lazy(() => import('@/features/gpu/GpuPage'))
 const AlertsPage = lazy(() => import('@/features/alerts/AlertsPage'))
+const SuperadminPage = lazy(() => import('@/features/superadmin/SuperadminPage'))
 const AccountPage = lazy(() => import('@/features/account/AccountPage'))
 const SettingsPage = lazy(() => import('@/features/settings/SettingsPage'))
 
@@ -46,7 +47,11 @@ function preloadFrequentRoutes() {
   void import('@/features/settings/SettingsPage')
 }
 
-function renderActiveScreen(route: DesktopRouteId) {
+function renderActiveScreen(
+  route: DesktopRouteId,
+  superadminDevice: boolean,
+  tr: (zh: string, en: string) => string,
+) {
   switch (route) {
     case 'overview':
       return <OverviewPage />
@@ -72,6 +77,12 @@ function renderActiveScreen(route: DesktopRouteId) {
       return <GpuPage />
     case 'alerts':
       return <AlertsPage />
+    case 'superadmin':
+      return superadminDevice ? (
+        <SuperadminPage />
+      ) : (
+        <LoadingShell label={tr('正在校验设备权限…', 'Verifying device access…')} />
+      )
     case 'account':
       return <AccountPage />
     case 'settings':
@@ -84,7 +95,13 @@ function renderActiveScreen(route: DesktopRouteId) {
 export function AppShell() {
   useDesktopBridge()
 
-  const { committedRoute, gameBoostSupported, safeBrowserSupported, navigate } = useDesktopRouter()
+  const {
+    committedRoute,
+    gameBoostSupported,
+    safeBrowserSupported,
+    superadminDevice,
+    navigate,
+  } = useDesktopRouter()
   const { tr } = useI18n()
   const epoch = useAccountEpoch()
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -138,9 +155,11 @@ export function AppShell() {
         return
       }
       if (/^[1-9]$/.test(key)) {
-        const match = getVisibleDesktopRoutes(gameBoostSupported, safeBrowserSupported).find(
-          (r) => r.shortcutDigit === key,
-        )
+        const match = getVisibleDesktopRoutes(
+          gameBoostSupported,
+          safeBrowserSupported,
+          superadminDevice,
+        ).find((r) => r.shortcutDigit === key)
         if (match) {
           e.preventDefault()
           navigate(match.id)
@@ -149,7 +168,7 @@ export function AppShell() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [gameBoostSupported, safeBrowserSupported, navigate])
+  }, [gameBoostSupported, safeBrowserSupported, superadminDevice, navigate])
 
   return (
     <div
@@ -201,7 +220,7 @@ export function AppShell() {
                 }
               >
                 <div key={`${committedRoute}:${epoch}`} className="flex min-h-full min-w-0 flex-1 flex-col">
-                  {renderActiveScreen(committedRoute)}
+                  {renderActiveScreen(committedRoute, superadminDevice, tr)}
                 </div>
               </Suspense>
             </ErrorBoundary>

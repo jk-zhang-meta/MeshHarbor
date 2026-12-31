@@ -42,6 +42,7 @@ export function Sidebar({ onOpenPalette, onNavigateComplete }: SidebarProps) {
     isRoutePending,
     gameBoostSupported,
     safeBrowserSupported,
+    superadminDevice,
     navigate,
   } = useDesktopRouter()
   const epoch = useAccountEpoch()
@@ -70,8 +71,8 @@ export function Sidebar({ onOpenPalette, onNavigateComplete }: SidebarProps) {
   })
 
   const routes = useMemo(
-    () => getVisibleDesktopRoutes(gameBoostSupported, safeBrowserSupported),
-    [gameBoostSupported, safeBrowserSupported],
+    () => getVisibleDesktopRoutes(gameBoostSupported, safeBrowserSupported, superadminDevice),
+    [gameBoostSupported, safeBrowserSupported, superadminDevice],
   )
 
   const sections = useMemo(() => {
