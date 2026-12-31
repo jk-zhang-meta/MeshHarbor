@@ -34,17 +34,19 @@ use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, OtherError, SignatureScheme};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
+use crate::audio::{AudioPacketSeq, OpusAudioPacket};
 use crate::datachannels::{
     CLIPBOARD_CHUNK_BYTES, ClipboardWireFrame, ControlOutMsg, FLAG_KEYFRAME, FLAG_LOSSLESS_TILES,
-    HostInputCaps, InputMsg, MAX_CLIPBOARD_BYTES, MouseButton, encode_clipboard_write,
-    parse_control_in_msg, parse_cursor_msg, parse_video_bytes_frame, serialize_input_msg,
-    validate_clipboard_wire_frame,
+    HostInputCaps, InputMsg, MAX_CLIPBOARD_BYTES, MouseButton, PrivacyOutMsg,
+    encode_clipboard_write, parse_control_in_msg, parse_cursor_msg, parse_privacy_state_msg,
+    parse_video_bytes_frame, serialize_input_msg, validate_clipboard_wire_frame,
 };
 use crate::error::{Result, ViewerError};
+use crate::signaling::RedactedToken;
 use crate::transport::{
     MediaTransport, NonRtpVideoRecovery, TransportEvent, TransportEventTx, TransportKind,
     WebRtcMediaTransport, WebRtcTransportConfig, parse_inbound_clipboard_wire,
@@ -156,6 +158,7 @@ pub enum QuicChannelId {
     Clipboard = 3,
     Cursor = 4,
     Files = 5,
+    Privacy = 6,
 }
 
 impl QuicChannelId {
@@ -166,13 +169,14 @@ impl QuicChannelId {
             3 => Some(Self::Clipboard),
             4 => Some(Self::Cursor),
             5 => Some(Self::Files),
+            6 => Some(Self::Privacy),
             _ => None,
         }
     }
 
     pub const fn max_frame_bytes(self) -> usize {
         match self {
-            Self::Control | Self::Input | Self::Cursor => MAX_QUIC_CONTROL_MSG_BYTES,
+            Self::Control | Self::Input | Self::Cursor | Self::Privacy => MAX_QUIC_CONTROL_MSG_BYTES,
             // Enforce uniform <= 14 KiB SCTP/wire ceiling on inbound clipboard frames too.
             Self::Clipboard => CLIPBOARD_CHUNK_BYTES,
             Self::Files => MAX_QUIC_BULK_MSG_BYTES,
@@ -364,16 +368,28 @@ impl InFlightQuicFrame {
 }
 
 /// Bounded out-of-order reassembler for framed QUIC media datagrams with
-/// incomplete-frame eviction and TTL discontinuity signaling.
+/// `(kind, frame_seq)` isolation (so video and audio sequences NEVER collide),
+/// `stream_gen` video-slot reset, and incomplete-frame eviction / TTL discontinuity signaling.
 #[derive(Default)]
 pub struct QuicMediaDatagramReassembler {
     slots: VecDeque<InFlightQuicFrame>,
+    video_stream_gen: u64,
 }
 
 impl QuicMediaDatagramReassembler {
     pub fn new() -> Self {
         Self {
             slots: VecDeque::with_capacity(MAX_IN_FLIGHT_QUIC_FRAMES),
+            video_stream_gen: 0,
+        }
+    }
+
+    /// Discard stale in-flight video fragments when the host advances `stream_gen`
+    /// (e.g. transactional monitor switch or codec change), leaving in-flight audio intact.
+    pub fn reset_video_for_stream_gen(&mut self, stream_gen: u64) {
+        if stream_gen > self.video_stream_gen {
+            self.video_stream_gen = stream_gen;
+            self.slots.retain(|s| s.kind == QuicMediaKind::OpusAudio);
         }
     }
 
@@ -423,7 +439,13 @@ impl QuicMediaDatagramReassembler {
             });
         }
 
-        let pos = if let Some(p) = self.slots.iter().position(|s| s.frame_seq == hdr.frame_seq) {
+        // CRITICAL: Key reassembly slots by `(hdr.kind, hdr.frame_seq)` so independent
+        // video and Opus audio frame sequence spaces NEVER collide!
+        let pos = if let Some(p) = self
+            .slots
+            .iter()
+            .position(|s| s.kind == hdr.kind && s.frame_seq == hdr.frame_seq)
+        {
             p
         } else {
             while self.slots.len() >= MAX_IN_FLIGHT_QUIC_FRAMES {
@@ -689,6 +711,9 @@ pub struct QuicDirectConfig {
     pub effective_permissions: Permissions,
     pub audio_enabled: bool,
     pub connect_timeout: Duration,
+    /// Optional per-session QUIC authentication token sent as the FIRST frame on
+    /// `QuicChannelId::Control` (`{"t":"quic:auth",...}`) BEFORE `rc:keyframe`.
+    pub auth_token: Option<RedactedToken>,
 }
 
 impl QuicDirectConfig {
@@ -706,6 +731,7 @@ impl QuicDirectConfig {
             effective_permissions,
             audio_enabled: false,
             connect_timeout: DEFAULT_QUIC_CONNECT_TIMEOUT,
+            auth_token: None,
         }
     }
 }
@@ -909,6 +935,8 @@ pub struct QuicMediaTransport {
     input_reconcile: Arc<SyncMutex<QuicInputReconcileState>>,
     clipboard_tx: Option<Arc<AsyncMutex<Option<SendStream>>>>,
     files_tx: Option<Arc<AsyncMutex<Option<SendStream>>>>,
+    privacy_tx: Option<Arc<AsyncMutex<Option<SendStream>>>>,
+    stream_gen_tx: watch::Sender<u64>,
     cancel: CancellationToken,
 }
 
@@ -981,8 +1009,57 @@ impl QuicMediaTransport {
                 .await
                 .map_err(|e| ViewerError::Transport(format!("QUIC handshake failed: {e}")))?;
 
-            let (mut control_send, control_recv) =
+            let (mut control_send, mut control_recv) =
                 open_channel_stream(&conn, QuicChannelId::Control).await?;
+            // CRITICAL AUTH ORDER: When a per-session `auth_token` is configured, send
+            // `{"t":"quic:auth","session_id":"...","auth_token":"..."}` as the VERY FIRST
+            // Control frame and wait for `quic:auth-ok` BEFORE sending `rc:keyframe`!
+            if let Some(tok) = cfg.auth_token.as_ref().filter(|t| !t.is_empty()) {
+                let auth_json = serde_json::to_vec(&serde_json::json!({
+                    "t": "quic:auth",
+                    "session_id": cfg.session_id,
+                    "auth_token": tok.as_str(),
+                }))?;
+                write_stream_frame(
+                    &mut control_send,
+                    STREAM_FRAME_TEXT,
+                    &auth_json,
+                    MAX_QUIC_CONTROL_MSG_BYTES,
+                )
+                .await?;
+                let reply = read_stream_frame(&mut control_recv, MAX_QUIC_CONTROL_MSG_BYTES)
+                    .await?
+                    .ok_or_else(|| {
+                        ViewerError::Transport(
+                            "QUIC control stream closed before quic:auth-ok response".into(),
+                        )
+                    })?;
+                if reply.0 != STREAM_FRAME_TEXT {
+                    return Err(ViewerError::Transport(
+                        "unexpected non-text response to quic:auth".into(),
+                    ));
+                }
+                let val: serde_json::Value = serde_json::from_slice(&reply.1).map_err(|_| {
+                    ViewerError::Transport("malformed JSON response to quic:auth".into())
+                })?;
+                match val.get("t").and_then(|v| v.as_str()) {
+                    Some("quic:auth-ok") => {}
+                    Some("quic:auth-error") => {
+                        let reason = val
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unauthorized");
+                        return Err(ViewerError::Transport(format!(
+                            "QUIC session authentication rejected: {reason}"
+                        )));
+                    }
+                    other => {
+                        return Err(ViewerError::Transport(format!(
+                            "unexpected QUIC auth response tag: {other:?}"
+                        )));
+                    }
+                }
+            }
             write_stream_frame(
                 &mut control_send,
                 STREAM_FRAME_TEXT,
@@ -1012,6 +1089,12 @@ impl QuicMediaTransport {
                 None
             };
 
+            let privacy_pair = if cfg.effective_permissions.contains(Permissions::PRIVACY) {
+                Some(open_channel_stream(&conn, QuicChannelId::Privacy).await?)
+            } else {
+                None
+            };
+
             Ok::<_, ViewerError>((
                 conn,
                 control_send,
@@ -1020,10 +1103,20 @@ impl QuicMediaTransport {
                 input_pair,
                 clipboard_pair,
                 files_pair,
+                privacy_pair,
             ))
         };
 
-        let (conn, control_send, control_recv, cursor_recv, input_pair, clipboard_pair, files_pair) = tokio::select! {
+        let (
+            conn,
+            control_send,
+            control_recv,
+            cursor_recv,
+            input_pair,
+            clipboard_pair,
+            files_pair,
+            privacy_pair,
+        ) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 endpoint.close(0u32.into(), b"cancelled");
@@ -1090,8 +1183,19 @@ impl QuicMediaTransport {
             Arc::new(AsyncMutex::new(Some(send)))
         });
 
+        let privacy_tx = privacy_pair.map(|(send, recv)| {
+            spawn_stream_reader(
+                QuicChannelId::Privacy,
+                recv,
+                event_tx.clone(),
+                cancel.child_token(),
+            );
+            Arc::new(AsyncMutex::new(Some(send)))
+        });
+
         // Spawn single bounded keyframe recovery worker + unreliable media datagram reader
-        // with inter-frame continuity & IDR-gating recovery on drops/evictions.
+        // with inter-frame continuity, `(kind, frame_seq)` isolation, and `stream_gen` reset.
+        let (stream_gen_tx, stream_gen_rx) = watch::channel(0u64);
         let kf_recovery_tx = spawn_quic_keyframe_recovery_writer(
             conn.clone(),
             control_tx.clone(),
@@ -1103,6 +1207,7 @@ impl QuicMediaTransport {
             conn.clone(),
             kf_recovery_tx,
             event_tx.clone(),
+            stream_gen_rx,
             cancel.child_token(),
         );
         // Spawn peer-initiated bidirectional stream acceptor loop.
@@ -1157,6 +1262,8 @@ impl QuicMediaTransport {
             input_reconcile: Arc::new(SyncMutex::new(QuicInputReconcileState::default())),
             clipboard_tx,
             files_tx,
+            privacy_tx,
+            stream_gen_tx,
             cancel,
         }))
     }
@@ -1215,6 +1322,31 @@ impl MediaTransport for QuicMediaTransport {
             MAX_QUIC_CONTROL_MSG_BYTES,
         )
         .await
+    }
+
+    async fn send_privacy(&self, msg: &PrivacyOutMsg) -> Result<()> {
+        let json = msg.to_wire_json()?;
+        let Some(tx) = self.privacy_tx.as_ref() else {
+            return Err(ViewerError::DataChannel(
+                "QUIC privacy stream not permitted".into(),
+            ));
+        };
+        write_guarded_stream_frame(
+            &self.conn,
+            QuicChannelId::Privacy,
+            tx,
+            &self.event_tx,
+            &self.closed,
+            &self.cancel,
+            STREAM_FRAME_TEXT,
+            json.as_bytes(),
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+    }
+
+    fn on_stream_gen_change(&self, stream_gen: u64) {
+        let _ = self.stream_gen_tx.send(stream_gen);
     }
 
     async fn send_input(&self, msg: &InputMsg, caps: HostInputCaps) -> Result<()> {
@@ -1513,15 +1645,30 @@ fn spawn_datagram_reader(
     conn: Connection,
     kf_recovery_tx: mpsc::Sender<()>,
     event_tx: TransportEventTx,
+    mut stream_gen_rx: watch::Receiver<u64>,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
         let mut reasm = QuicMediaDatagramReassembler::new();
         let mut recovery = NonRtpVideoRecovery::new();
+        let mut gen_watch_open = true;
         loop {
             let dgram = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
+                changed = stream_gen_rx.changed(), if gen_watch_open => {
+                    match changed {
+                        Ok(()) => {
+                            let new_gen = *stream_gen_rx.borrow_and_update();
+                            reasm.reset_video_for_stream_gen(new_gen);
+                            recovery = NonRtpVideoRecovery::new();
+                        }
+                        Err(_) => {
+                            gen_watch_open = false;
+                        }
+                    }
+                    continue;
+                }
                 res = conn.read_datagram() => match res {
                     Ok(d) => d,
                     Err(e) => {
@@ -1597,11 +1744,12 @@ fn spawn_datagram_reader(
                                 }
                             }
                             QuicMediaKind::OpusAudio => {
-                                trace!(
-                                    seq = frame.frame_seq,
-                                    bytes = frame.payload.len(),
-                                    "received QUIC Opus audio datagram"
-                                );
+                                let audio_pkt = OpusAudioPacket {
+                                    seq: AudioPacketSeq::Quic(frame.frame_seq),
+                                    pts_us: frame.pts_us,
+                                    payload: frame.payload,
+                                };
+                                let _ = event_tx.try_send_audio(audio_pkt);
                             }
                         }
                     }
@@ -1690,6 +1838,7 @@ fn spawn_peer_stream_acceptor(
                     QuicChannelId::Input => perms.contains(Permissions::INPUT),
                     QuicChannelId::Clipboard => perms.contains(Permissions::CLIPBOARD),
                     QuicChannelId::Files => perms.contains(Permissions::FILES),
+                    QuicChannelId::Privacy => perms.contains(Permissions::PRIVACY),
                 };
                 if !allowed {
                     return;
@@ -1745,6 +1894,17 @@ async fn dispatch_channel_payload(
             event_tx
                 .send_reliable(TransportEvent::Files(body), cancel)
                 .await
+        }
+        QuicChannelId::Privacy => {
+            if frame_type == STREAM_FRAME_TEXT
+                && let Ok(txt) = std::str::from_utf8(&body)
+                && let Ok(parsed) = parse_privacy_state_msg(txt)
+            {
+                return event_tx
+                    .send_reliable(TransportEvent::Privacy(parsed), cancel)
+                    .await;
+            }
+            true
         }
         QuicChannelId::Input => true,
     }
@@ -2181,6 +2341,24 @@ impl MediaTransport for AutoMediaTransport {
             ActiveMediaTransport::Quic(q) => q.send_control(msg).await,
             ActiveMediaTransport::WebRtc(w) => w.send_control(msg).await,
             ActiveMediaTransport::Custom(c) => c.send_control(msg).await,
+        }
+    }
+
+    async fn send_privacy(&self, msg: &PrivacyOutMsg) -> Result<()> {
+        let active = self.active.lock().clone();
+        match active {
+            ActiveMediaTransport::Quic(q) => q.send_privacy(msg).await,
+            ActiveMediaTransport::WebRtc(w) => w.send_privacy(msg).await,
+            ActiveMediaTransport::Custom(c) => c.send_privacy(msg).await,
+        }
+    }
+
+    fn on_stream_gen_change(&self, stream_gen: u64) {
+        let active = self.active.lock().clone();
+        match active {
+            ActiveMediaTransport::Quic(q) => q.on_stream_gen_change(stream_gen),
+            ActiveMediaTransport::WebRtc(w) => w.on_stream_gen_change(stream_gen),
+            ActiveMediaTransport::Custom(c) => c.on_stream_gen_change(stream_gen),
         }
     }
 
@@ -3725,5 +3903,185 @@ mod tests {
         proxy_cancel.cancel();
         srv_cancel2.cancel();
         let _ = tokio::join!(t_c2s, t_s2c);
+    }
+
+    #[test]
+    fn reassembler_isolates_video_and_audio_sharing_identical_frame_seq_and_resets_video_on_stream_gen()
+    {
+        let video_payload = vec![0xAAu8; 2400];
+        let audio_payload = vec![0x55u8; 2400];
+        let v_chunks = fragment_media_datagrams(
+            QuicMediaKind::VideoBytes,
+            FLAG_KEYFRAME,
+            42,
+            10_000,
+            &video_payload,
+            1100,
+        )
+        .unwrap();
+        let a_chunks = fragment_media_datagrams(
+            QuicMediaKind::OpusAudio,
+            0,
+            42,
+            20_000,
+            &audio_payload,
+            1100,
+        )
+        .unwrap();
+        assert!(v_chunks.len() >= 3 && a_chunks.len() >= 3);
+
+        let mut reasm = QuicMediaDatagramReassembler::new();
+        // Interleave partial video and partial audio sharing the exact same frame_seq=42!
+        assert!(reasm.push_datagram(&v_chunks[0]).unwrap().is_none());
+        assert!(reasm.push_datagram(&a_chunks[0]).unwrap().is_none());
+        assert!(reasm.push_datagram(&v_chunks[1]).unwrap().is_none());
+        assert!(reasm.push_datagram(&a_chunks[1]).unwrap().is_none());
+
+        // Complete both without collision!
+        let mut completed_v = None;
+        for c in &v_chunks[2..] {
+            if let Some(f) = reasm.push_datagram(c).unwrap() {
+                completed_v = Some(f);
+            }
+        }
+        let mut completed_a = None;
+        for c in &a_chunks[2..] {
+            if let Some(f) = reasm.push_datagram(c).unwrap() {
+                completed_a = Some(f);
+            }
+        }
+        let vf = completed_v.expect("video frame assembled cleanly");
+        let af = completed_a.expect("audio frame assembled cleanly");
+        assert_eq!(vf.kind, QuicMediaKind::VideoBytes);
+        assert_eq!(vf.payload, video_payload);
+        assert_eq!(af.kind, QuicMediaKind::OpusAudio);
+        assert_eq!(af.payload, audio_payload);
+
+        // Verify `reset_video_for_stream_gen` drops stale video fragments while keeping audio!
+        assert!(reasm.push_datagram(&v_chunks[0]).unwrap().is_none());
+        assert!(reasm.push_datagram(&a_chunks[0]).unwrap().is_none());
+        reasm.reset_video_for_stream_gen(1);
+        // Audio still completes cleanly across video stream_gen change!
+        let mut af2 = None;
+        for c in &a_chunks[1..] {
+            if let Some(f) = reasm.push_datagram(c).unwrap() {
+                af2 = Some(f);
+            }
+        }
+        assert!(af2.is_some(), "audio must survive video stream_gen reset");
+    }
+
+    #[tokio::test]
+    async fn quic_connect_sends_auth_before_keyframe_and_fails_closed_on_rejection() {
+        let cert = rcgen::generate_simple_self_signed(vec![DEFAULT_QUIC_SERVER_NAME.to_string()])
+            .unwrap();
+        let cert_der = cert.cert.der().to_vec();
+        let cert_sha256 = cert_der_sha256_hex(&cert_der);
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            cert.key_pair.serialize_der(),
+        ));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert_der)], key_der)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![HARBOR_MEDIA_ALPN.to_vec()];
+        let mut srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(srv_tls).unwrap(),
+        ));
+        srv_cfg.transport_config(Arc::new(TransportConfig::default()));
+        let endpoint = Endpoint::server(srv_cfg, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+
+        let (obs_tx, mut obs_rx) = mpsc::channel::<Vec<String>>(8);
+        let srv_cancel = CancellationToken::new();
+        let srv_c = srv_cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let inc = tokio::select! {
+                    biased;
+                    _ = srv_c.cancelled() => break,
+                    i = endpoint.accept() => match i { Some(i) => i, None => break }
+                };
+                let obs = obs_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else { return };
+                    let Ok((mut send, mut recv)) = conn.accept_bi().await else { return };
+                    let mut tag = [0u8; 1];
+                    if recv.read_exact(&mut tag).await.is_err() || tag[0] != QuicChannelId::Control as u8 {
+                        return;
+                    }
+                    let mut seen = Vec::new();
+                    if let Ok(Some((STREAM_FRAME_TEXT, b1))) =
+                        read_stream_frame(&mut recv, MAX_QUIC_CONTROL_MSG_BYTES).await
+                    {
+                        let s1 = String::from_utf8_lossy(&b1).to_string();
+                        let v1: serde_json::Value = serde_json::from_str(&s1).unwrap_or_default();
+                        seen.push(v1["t"].as_str().unwrap_or("").to_string());
+                        if v1["t"] == "quic:auth" && v1["auth_token"] == "valid-secret-token" {
+                            let _ = write_stream_frame(
+                                &mut send,
+                                STREAM_FRAME_TEXT,
+                                br#"{"t":"quic:auth-ok","session_id":"s-auth"}"#,
+                                MAX_QUIC_CONTROL_MSG_BYTES,
+                            )
+                            .await;
+                            if let Ok(Some((STREAM_FRAME_TEXT, b2))) =
+                                read_stream_frame(&mut recv, MAX_QUIC_CONTROL_MSG_BYTES).await
+                            {
+                                let v2: serde_json::Value =
+                                    serde_json::from_slice(&b2).unwrap_or_default();
+                                seen.push(v2["t"].as_str().unwrap_or("").to_string());
+                            }
+                        } else {
+                            let _ = write_stream_frame(
+                                &mut send,
+                                STREAM_FRAME_TEXT,
+                                br#"{"t":"quic:auth-error","error":"unauthorized"}"#,
+                                MAX_QUIC_CONTROL_MSG_BYTES,
+                            )
+                            .await;
+                            let _ = send.finish();
+                            let _ = send.stopped().await;
+                        }
+                    }
+                    let _ = obs.send(seen).await;
+                });
+            }
+            endpoint.close(0u32.into(), b"stop");
+        });
+
+        // 1. Valid token -> quic:auth MUST arrive BEFORE rc:keyframe!
+        let mut ok_cfg = QuicDirectConfig::new(addr, cert_sha256.clone(), "s-auth", Permissions::VIEW);
+        ok_cfg.auth_token = Some(RedactedToken::new("valid-secret-token"));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let q_ok = QuicMediaTransport::connect(ok_cfg, ev_tx, CancellationToken::new())
+            .await
+            .expect("valid quic:auth connects cleanly");
+        let order = tokio::time::timeout(Duration::from_secs(2), obs_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(order, vec!["quic:auth".to_string(), "rc:keyframe".to_string()]);
+        q_ok.close().await.unwrap();
+
+        // 2. Wrong token -> MUST fail closed and NEVER send rc:keyframe!
+        let mut bad_cfg = QuicDirectConfig::new(addr, cert_sha256, "s-auth", Permissions::VIEW);
+        bad_cfg.auth_token = Some(RedactedToken::new("wrong-token"));
+        let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+        let err = QuicMediaTransport::connect(bad_cfg, ev_tx2, CancellationToken::new())
+            .await
+            .err()
+            .expect("wrong quic:auth token must fail closed");
+        assert!(err.to_string().contains("rejected"));
+        let order2 = tokio::time::timeout(Duration::from_secs(2), obs_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(order2, vec!["quic:auth".to_string()]);
+
+        srv_cancel.cancel();
     }
 }

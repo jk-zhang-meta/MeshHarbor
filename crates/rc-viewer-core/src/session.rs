@@ -19,23 +19,28 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::audio::{
+    AUDIO_PACKET_CHANNEL_CAPACITY, AudioPlaybackController, AudioPlaybackEngine, OpusAudioPacket,
+};
 use crate::clipboard::{
     ClipboardOutboundEvent, ClipboardSessionRegistry, DEFAULT_HALF_OPEN_SILENCE_TIMEOUT,
     InboundSilenceWatchdog, SessionClipboardSender, SharedClipboardRegistry, clipboard_sha256,
 };
 use crate::datachannels::{
-    ClipboardWireFrame, ControlInMsg, ControlOutMsg, CursorMsg, HostInputCaps, InputMsg,
-    LosslessTileBatch, QualityPreset, encode_clipboard_write, normalize_clipboard_lf,
+    ClipboardWireFrame, ControlInMsg, ControlOutMsg, CursorMsg, DisplayDescriptor, HostInputCaps,
+    InputMsg, LosslessTileBatch, PrivacyOutMsg, PrivacyStateMsg, QualityPreset,
+    encode_clipboard_write, normalize_clipboard_lf,
 };
 use crate::decode::{
-    DecodedVideoFrame, DecoderBackendId, DefaultDecoderFactory, DisplayDecoderPipeline,
-    PacketDecodeMeta, VideoCodec,
+    DecodedVideoFrame, DecoderBackendId, DisplayDecoderPipeline, GpuDecodeContext, PacketDecodeMeta,
+    VideoCodec, probe_supported_codecs,
 };
 use crate::error::{Result, ViewerError};
 use crate::input_state::{EscapeHotkey, INPUT_HEARTBEAT_INTERVAL, InputStateMachine};
 use crate::quic_transport::{AutoMediaTransport, PreferredMediaTransport, QuicDirectConfig};
 use crate::signaling::{
-    ServerSignalingEvent, SignalingConnection, ViewerSessionConfig, narrow_permissions,
+    ServerSignalingEvent, SignalingConnection, ViewerSessionConfig, ViewerSessionOptions,
+    narrow_permissions,
 };
 use crate::transport::{
     ApplyAnswerOutcome, MediaTransport, TransportEvent, TransportEventTx, TransportKind,
@@ -145,6 +150,17 @@ pub enum ViewerEvent {
         failed_digest: String,
     },
     PermissionsChanged(Permissions),
+    PrivacyState(PrivacyStateMsg),
+    MonitorState {
+        ok: bool,
+        monitor: u8,
+        stream_gen: u64,
+        error: Option<String>,
+    },
+    Displays {
+        active: u8,
+        displays: Vec<DisplayDescriptor>,
+    },
     Stats(ViewerStatsSnapshot),
     Error {
         code: String,
@@ -1178,9 +1194,17 @@ enum ControlWriterCmd {
         msg: ControlOutMsg,
         ack: Option<oneshot::Sender<Result<()>>>,
     },
+    SendPrivacy {
+        msg: PrivacyOutMsg,
+        ack: Option<oneshot::Sender<Result<()>>>,
+    },
     RequestKeyframe {
         result_tx: mpsc::UnboundedSender<Result<()>>,
     },
+}
+
+enum SessionActionCmd {
+    RebindGpuContext(GpuDecodeContext),
 }
 
 type GenTransportSlot = Arc<SyncMutex<Option<(u64, Arc<AutoMediaTransport>)>>>;
@@ -1215,6 +1239,24 @@ fn spawn_control_writer(
                                 match r {
                                     Ok(inner) => inner,
                                     Err(_) => Err(ViewerError::Timeout("control write timed out".into())),
+                                }
+                            }
+                        },
+                        None => Err(ViewerError::Transport("session transport not ready".into())),
+                    };
+                    if let Some(a) = ack {
+                        let _ = a.send(res);
+                    }
+                }
+                ControlWriterCmd::SendPrivacy { msg, ack } => {
+                    let res = match transport {
+                        Some(t) => tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(ViewerError::Cancelled),
+                            r = tokio::time::timeout(OUTBOUND_WRITE_TIMEOUT, t.send_privacy(&msg)) => {
+                                match r {
+                                    Ok(inner) => inner,
+                                    Err(_) => Err(ViewerError::Timeout("privacy write timed out".into())),
                                 }
                             }
                         },
@@ -1452,6 +1494,8 @@ pub struct ViewerSessionHandle {
     pointer_notify: Arc<Notify>,
     accepting_input: Arc<AtomicBool>,
     control_tx: mpsc::UnboundedSender<ControlWriterCmd>,
+    action_tx: mpsc::UnboundedSender<SessionActionCmd>,
+    audio_controller: AudioPlaybackController,
     cancel: CancellationToken,
     cancel_started_at: Arc<SyncMutex<Option<tokio::time::Instant>>>,
     shutdown_done: watch::Receiver<ShutdownOutcome>,
@@ -1488,6 +1532,59 @@ impl ViewerSessionHandle {
         let _ = self
             .control_tx
             .send(ControlWriterCmd::SendControl { msg, ack: None });
+    }
+
+    /// Rebind the decoder pipeline to a newly created [`GpuDecodeContext`] (for example,
+    /// after Windows `DXGI_ERROR_DEVICE_REMOVED` triggers presenter device recreation).
+    pub fn rebind_gpu_context(&self, new_ctx: GpuDecodeContext) {
+        let _ = self
+            .action_tx
+            .send(SessionActionCmd::RebindGpuContext(new_ctx));
+    }
+
+    /// Toggle host privacy curtain (`rc:privacy.set` on `"privacy"` DC / QUIC Privacy stream).
+    pub fn set_privacy(&self, id: impl Into<String>, on: bool) {
+        let _ = self.control_tx.send(ControlWriterCmd::SendPrivacy {
+            msg: PrivacyOutMsg::Set { id: id.into(), on },
+            ack: None,
+        });
+    }
+
+    /// Query host privacy curtain status (`rc:privacy.status`).
+    pub fn request_privacy_status(&self, id: impl Into<String>) {
+        let _ = self.control_tx.send(ControlWriterCmd::SendPrivacy {
+            msg: PrivacyOutMsg::Status { id: id.into() },
+            ack: None,
+        });
+    }
+
+    /// Request a transactional multi-monitor switch (`rc:monitor`).
+    pub fn set_monitor(&self, monitor: u8) {
+        self.enqueue_control(ControlOutMsg::Monitor { monitor });
+    }
+
+    /// Request the host's live display list (`rc:displays.list`).
+    pub fn list_displays(&self) {
+        self.enqueue_control(ControlOutMsg::ListDisplays);
+    }
+
+    /// Request a codec / chroma preference switch (`rc:codec`).
+    pub fn set_codec_pref(&self, codec: impl Into<String>, chroma: Option<String>) {
+        self.enqueue_control(ControlOutMsg::CodecPref {
+            codec: codec.into(),
+            chroma,
+        });
+    }
+
+    /// Toggle remote audio capture (`rc:audio.set`) and local playback mute atomically.
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        self.audio_controller.set_muted(!enabled);
+        self.enqueue_control(ControlOutMsg::AudioSet { enabled });
+    }
+
+    /// Cloneable lock-free audio playback controller (atomic mute, volume, jitter/PLC stats).
+    pub fn audio_controller(&self) -> AudioPlaybackController {
+        self.audio_controller.clone()
     }
 
     /// Send a control message through the bounded outbound control writer and await its result.
@@ -1683,11 +1780,13 @@ impl ViewerSessionHandle {
 }
 
 /// Build a generation-tagged [`TransportEventTx`] forwarding reliable lifecycle/control/clipboard
-/// events onto `reliable_out` (unbounded, NEVER dropped!) and media frames onto `media_out` (bounded).
+/// events onto `reliable_out` (unbounded, NEVER dropped!), video/cursor onto `media_out` (bounded),
+/// and optional Opus audio packets onto `audio_out` (dedicated bounded channel capacity 32).
 fn spawn_tagged_transport_forwarder(
     gen_id: u64,
     reliable_out: mpsc::UnboundedSender<(u64, TransportEvent)>,
     media_out: mpsc::Sender<(u64, TransportEvent)>,
+    audio_out: Option<mpsc::Sender<OpusAudioPacket>>,
 ) -> TransportEventTx {
     let (rel_tx, mut rel_rx) = mpsc::unbounded_channel::<TransportEvent>();
     tokio::spawn(async move {
@@ -1707,7 +1806,10 @@ fn spawn_tagged_transport_forwarder(
         }
     });
 
-    TransportEventTx::split(rel_tx, med_tx)
+    match audio_out {
+        Some(atx) => TransportEventTx::split_with_audio(rel_tx, med_tx, atx),
+        None => TransportEventTx::split(rel_tx, med_tx),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1715,19 +1817,32 @@ struct RuntimePermissionTracker {
     base_permissions: Permissions,
     host_locked_blocks_input: bool,
     floor_blocks_input: bool,
+    is_cross_account: bool,
 }
 
 impl RuntimePermissionTracker {
+    #[cfg(test)]
     fn new(base_permissions: Permissions) -> Self {
+        Self::new_with_cross_account(base_permissions, false)
+    }
+
+    fn new_with_cross_account(mut base_permissions: Permissions, is_cross_account: bool) -> Self {
+        if is_cross_account {
+            base_permissions.remove(Permissions::CLIPBOARD);
+        }
         Self {
             base_permissions,
             host_locked_blocks_input: false,
             floor_blocks_input: false,
+            is_cross_account,
         }
     }
 
     fn effective(&self) -> Permissions {
         let mut eff = self.base_permissions;
+        if self.is_cross_account {
+            eff.remove(Permissions::CLIPBOARD);
+        }
         if self.host_locked_blocks_input || self.floor_blocks_input {
             eff.remove(Permissions::INPUT);
         }
@@ -1736,6 +1851,9 @@ impl RuntimePermissionTracker {
 
     fn narrow_base(&mut self, server_effective: Permissions) -> Permissions {
         self.base_permissions &= server_effective;
+        if self.is_cross_account {
+            self.base_permissions.remove(Permissions::CLIPBOARD);
+        }
         self.effective()
     }
 
@@ -2386,8 +2504,16 @@ enum DecodeStepResult {
     TerminalError { code: String, message: String },
 }
 
+#[cfg(test)]
 fn filter_supported_browser_caps(requested: &[String]) -> Vec<String> {
-    let supported = DefaultDecoderFactory::supported_codecs();
+    filter_supported_browser_caps_for_context(requested, &GpuDecodeContext::None)
+}
+
+fn filter_supported_browser_caps_for_context(
+    requested: &[String],
+    gpu_ctx: &GpuDecodeContext,
+) -> Vec<String> {
+    let supported = probe_supported_codecs(gpu_ctx);
     let mut out = Vec::new();
     for cap in requested {
         let trimmed = cap.trim();
@@ -2414,12 +2540,39 @@ fn filter_supported_browser_caps(requested: &[String]) -> Vec<String> {
     out
 }
 
+/// WebRTC RTP remains H.264-only; HEVC (`h265`/`hevc`) and VP9 4:4:4 (`vp9` / `chroma=444`)
+/// ride the `"video-bytes"` DataChannel (with `chunk_framing = true`) or QUIC `VideoBytes`.
+fn should_open_video_bytes_dc(cfg: &ViewerSessionConfig) -> bool {
+    if cfg
+        .preferred_transport
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("data-channel"))
+    {
+        return true;
+    }
+    if cfg
+        .chroma_pref
+        .as_deref()
+        .is_some_and(|c| c.trim() == "444")
+    {
+        return true;
+    }
+    cfg.browser_caps.iter().any(|cap| {
+        matches!(
+            VideoCodec::from_wire_name(cap),
+            Some(VideoCodec::H265 | VideoCodec::Vp9)
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_and_dispatch<F: crate::decode::DecoderFactory>(
     decoder: &mut DisplayDecoderPipeline<F>,
     payload: &[u8],
     meta: PacketDecodeMeta,
     frame_seq: Option<u32>,
+    stream_gen: u64,
+    device_gen: u64,
     control_tx: &mpsc::UnboundedSender<ControlWriterCmd>,
     kf_result_tx: &mpsc::UnboundedSender<Result<()>>,
     ev_tx: &ViewerEventSender,
@@ -2440,6 +2593,10 @@ fn decode_and_dispatch<F: crate::decode::DecoderFactory>(
             {
                 video_stats.record_decode_elapsed(decode_started.elapsed());
                 frame.frame_seq = frame_seq;
+                frame.stream_gen = stream_gen;
+                if frame.device_gen == 0 {
+                    frame.device_gen = device_gen;
+                }
                 let dims = (frame.width, frame.height);
                 video_stats.frames_in_window += 1;
                 video_stats.last_w = frame.width;
@@ -2687,7 +2844,27 @@ async fn run_bounded_shutdown(
 
 /// Spawn a complete `role=user` native viewer session driven by `cancel`.
 pub async fn start_viewer_session(
+    cfg: ViewerSessionConfig,
+    escape_hotkey: EscapeHotkey,
+    clipboard_registry: Option<SharedClipboardRegistry>,
+    cancel: CancellationToken,
+) -> Result<(ViewerSessionHandle, ViewerEventReceiver)> {
+    start_viewer_session_with_options(
+        cfg,
+        ViewerSessionOptions::default(),
+        escape_hotkey,
+        clipboard_registry,
+        cancel,
+    )
+    .await
+}
+
+/// Spawn a complete `role=user` native viewer session with additive [`ViewerSessionOptions`]
+/// (zero-copy [`GpuDecodeContext`], cross-account superadmin cookie/clipboard hardening, and
+/// explicit QUIC session auth token).
+pub async fn start_viewer_session_with_options(
     mut cfg: ViewerSessionConfig,
+    opts: ViewerSessionOptions,
     escape_hotkey: EscapeHotkey,
     clipboard_registry: Option<SharedClipboardRegistry>,
     cancel: CancellationToken,
@@ -2696,11 +2873,17 @@ pub async fn start_viewer_session(
         return Err(ViewerError::Cancelled);
     }
 
-    // Only advertise video codecs this build's decoder factory can actually decode.
-    cfg.browser_caps = filter_supported_browser_caps(&cfg.browser_caps);
+    // Only advertise video codecs this build + GPU context can actually decode.
+    cfg.browser_caps = filter_supported_browser_caps_for_context(&cfg.browser_caps, &opts.gpu_context);
+    let open_video_bytes_dc = should_open_video_bytes_dc(&cfg);
+    if open_video_bytes_dc && cfg.chunk_framing.is_none() {
+        cfg.chunk_framing = Some(true);
+    }
 
     // Fail loudly during startup if no viable decoder can be initialized (never silent None).
-    let mut decoder = DisplayDecoderPipeline::new_default(VideoCodec::H264)?;
+    let mut decoder =
+        DisplayDecoderPipeline::new_with_gpu_context(VideoCodec::H264, opts.gpu_context.clone())?;
+    let initial_device_gen = opts.gpu_context.device_gen();
 
     let (ev_tx, ev_rx) = ViewerEventSender::channel();
     ev_tx.send_lifecycle(ViewerEvent::State {
@@ -2708,9 +2891,13 @@ pub async fn start_viewer_session(
         detail: "connecting_signaling".into(),
     });
 
-    let mut sig = SignalingConnection::connect(&cfg, cancel.clone()).await?;
+    let mut sig = SignalingConnection::connect_with_options(&cfg, &opts, cancel.clone()).await?;
     let session_id = sig.created.session_id.clone();
-    let initial_permissions = sig.created.effective_permissions;
+    let is_cross_account = opts.is_cross_account;
+    let mut initial_permissions = sig.created.effective_permissions;
+    if is_cross_account {
+        initial_permissions.remove(Permissions::CLIPBOARD);
+    }
 
     let registry = clipboard_registry.unwrap_or_else(|| Arc::new(ClipboardSessionRegistry::new()));
     let (clip_tx, mut clip_handle) = registry.register(cfg.agent_id.clone());
@@ -2735,6 +2922,18 @@ pub async fn start_viewer_session(
         CLIPBOARD_UPDATE_TOTAL_DEADLINE,
         cancel.child_token(),
     );
+    let (action_tx, mut action_rx) = mpsc::unbounded_channel::<SessionActionCmd>();
+    let audio_controller = AudioPlaybackController::new();
+    let (audio_pkt_tx, audio_task): (
+        Option<mpsc::Sender<OpusAudioPacket>>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) = if cfg.audio_enabled && initial_permissions.contains(Permissions::AUDIO) {
+        let (tx, rx) = mpsc::channel::<OpusAudioPacket>(AUDIO_PACKET_CHANNEL_CAPACITY);
+        let task = AudioPlaybackEngine::spawn(rx, audio_controller.clone(), cancel.child_token());
+        (Some(tx), Some(task))
+    } else {
+        (None, None)
+    };
 
     let (shutdown_done_tx, shutdown_done_rx) = watch::channel(ShutdownOutcome::Pending);
     let cancel_started_at: Arc<SyncMutex<Option<tokio::time::Instant>>> =
@@ -2751,6 +2950,8 @@ pub async fn start_viewer_session(
         pointer_notify: input_handles.pointer_notify.clone(),
         accepting_input: input_handles.accepting_input.clone(),
         control_tx: control_tx.clone(),
+        action_tx,
+        audio_controller,
         cancel: cancel.clone(),
         cancel_started_at: cancel_started_at.clone(),
         shutdown_done: shutdown_done_rx,
@@ -2775,15 +2976,16 @@ pub async fn start_viewer_session(
         PreferredMediaTransport::from_opt_lenient(cfg.preferred_transport.as_deref());
     let grant_quic_endpoint = cfg.quic_endpoint.clone();
     let grant_quic_cert_sha256 = cfg.quic_cert_sha256.clone();
-    let open_video_bytes_dc = cfg
-        .preferred_transport
-        .as_deref()
-        .is_some_and(|s| s.to_ascii_lowercase().starts_with("data-channel"));
+    let grant_quic_auth_token = opts.quic_auth_token;
 
     tokio::spawn(async move {
-        let mut perm_tracker = RuntimePermissionTracker::new(initial_permissions);
+        let mut perm_tracker =
+            RuntimePermissionTracker::new_with_cross_account(initial_permissions, is_cross_account);
         let mut active_transport_gen: u64 = 0;
         let mut active_offer_gen: u64 = 0;
+        let mut active_stream_gen: u64 = 0;
+        let mut current_device_gen: u64 = initial_device_gen;
+        let mut audio_task = audio_task;
         let mut webrtc_offers_sent: u64 = 0;
         let mut active_webrtc_gen: Option<u64> = None;
         let mut awaiting_answer_gen: Option<u64> = None;
@@ -2860,6 +3062,7 @@ pub async fn start_viewer_session(
                     active_transport_gen,
                     reliable_ev_tx.clone(),
                     media_ev_tx.clone(),
+                    audio_pkt_tx.clone(),
                 );
                 let peer_cfg = WebRtcTransportConfig {
                     session_id: session_id.clone(),
@@ -3008,6 +3211,37 @@ pub async fn start_viewer_session(
                     info!(session_id = %session_id, "viewer session cancelled");
                     close_detail = "cancelled".into();
                     break;
+                }
+                Some(action) = action_rx.recv() => {
+                    match action {
+                        SessionActionCmd::RebindGpuContext(new_ctx) => {
+                            current_device_gen = new_ctx.device_gen();
+                            match decoder.rebind_gpu_context(new_ctx) {
+                                Ok(spec) => {
+                                    info!(
+                                        session_id = %session_id,
+                                        device_gen = current_device_gen,
+                                        codec = ?spec.0,
+                                        tier = ?spec.1,
+                                        "rebound decoder pipeline to new GPU decode context"
+                                    );
+                                    video_liveness.on_transport_or_decoder_reset();
+                                    let _ = control_tx.send(ControlWriterCmd::RequestKeyframe {
+                                        result_tx: kf_result_tx.clone(),
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!(%e, "decoder GPU context rebind failed");
+                                    ev_tx.send_lifecycle(ViewerEvent::Error {
+                                        code: "decoder_rebind_failed".into(),
+                                        message: e.to_string(),
+                                    });
+                                    close_detail = "decoder_rebind_failed".into();
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 _ = silence_sleep => {
                     warn!(session_id = %session_id, "half-open media-plane inbound silence timeout (30s) triggered");
@@ -3257,6 +3491,7 @@ pub async fn start_viewer_session(
                             ice_servers,
                             quic_endpoint: srv_quic_ep,
                             quic_cert_sha256: srv_quic_cert,
+                            quic_auth_token: srv_quic_auth_token,
                             ..
                         } => {
                             record_retired_ufrag(&transport_slot, &mut retired_remote_ufrags);
@@ -3340,6 +3575,9 @@ pub async fn start_viewer_session(
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string);
+                            let resolved_auth_token = grant_quic_auth_token
+                                .clone()
+                                .or(srv_quic_auth_token);
                             let quic_cfg = match (resolved_ep, resolved_sha) {
                                 (Some(ep), Some(sha)) => {
                                     let mut q = QuicDirectConfig::new(
@@ -3349,6 +3587,7 @@ pub async fn start_viewer_session(
                                         eff_perms,
                                     );
                                     q.audio_enabled = audio_enabled;
+                                    q.auth_token = resolved_auth_token;
                                     Some(q)
                                 }
                                 _ => None,
@@ -3359,6 +3598,7 @@ pub async fn start_viewer_session(
                                 active_transport_gen,
                                 reliable_ev_tx.clone(),
                                 media_ev_tx.clone(),
+                                audio_pkt_tx.clone(),
                             );
                             match AutoMediaTransport::connect_auto(
                                 preferred_transport,
@@ -3746,7 +3986,32 @@ pub async fn start_viewer_session(
                                     let new_eff = perm_tracker.narrow_base(narrowed);
                                     apply_runtime_perms(new_eff, &input_tx, &ev_tx);
                                 }
-                                ControlInMsg::VideoInfo { codec, .. } => {
+                                ControlInMsg::VideoInfo {
+                                    codec,
+                                    stream_gen,
+                                    ..
+                                } => {
+                                    // Fence against stale pre-switch `rc:video-info` messages!
+                                    if stream_gen > 0 && stream_gen < active_stream_gen {
+                                        debug!(
+                                            stream_gen,
+                                            active_stream_gen,
+                                            "ignoring stale rc:video-info behind active stream_gen"
+                                        );
+                                        continue;
+                                    }
+                                    let stream_gen_bumped = stream_gen > active_stream_gen;
+                                    if stream_gen_bumped {
+                                        active_stream_gen = stream_gen;
+                                        decoder.reset_decoder();
+                                        video_liveness.on_transport_or_decoder_reset();
+                                        if let Some((_, t)) = transport_slot.lock().as_ref() {
+                                            t.on_stream_gen_change(active_stream_gen);
+                                        }
+                                        let _ = control_tx.send(ControlWriterCmd::RequestKeyframe {
+                                            result_tx: kf_result_tx.clone(),
+                                        });
+                                    }
                                     let Some(wire_codec) = codec else {
                                         ev_tx.send_lifecycle(ViewerEvent::Error {
                                             code: "unsupported_codec".into(),
@@ -3788,6 +4053,11 @@ pub async fn start_viewer_session(
                                         match decoder.switch_codec(wire_codec) {
                                             Ok((active_codec, _, _)) if active_codec == wire_codec => {
                                                 video_liveness.on_transport_or_decoder_reset();
+                                                if !stream_gen_bumped {
+                                                    let _ = control_tx.send(ControlWriterCmd::RequestKeyframe {
+                                                        result_tx: kf_result_tx.clone(),
+                                                    });
+                                                }
                                             }
                                             Ok(_) | Err(_) => {
                                                 ev_tx.send_lifecycle(ViewerEvent::Error {
@@ -3803,8 +4073,39 @@ pub async fn start_viewer_session(
                                         }
                                     }
                                 }
+                                ControlInMsg::MonitorState {
+                                    ok,
+                                    monitor,
+                                    stream_gen,
+                                    error,
+                                } => {
+                                    if ok && stream_gen > active_stream_gen {
+                                        active_stream_gen = stream_gen;
+                                        decoder.reset_decoder();
+                                        video_liveness.on_transport_or_decoder_reset();
+                                        if let Some((_, t)) = transport_slot.lock().as_ref() {
+                                            t.on_stream_gen_change(active_stream_gen);
+                                        }
+                                        let _ = control_tx.send(ControlWriterCmd::RequestKeyframe {
+                                            result_tx: kf_result_tx.clone(),
+                                        });
+                                    }
+                                    ev_tx.send_lifecycle(ViewerEvent::MonitorState {
+                                        ok,
+                                        monitor,
+                                        stream_gen,
+                                        error,
+                                    });
+                                }
+                                ControlInMsg::Displays { active, displays } => {
+                                    ev_tx.send_lifecycle(ViewerEvent::Displays { active, displays });
+                                }
                                 _ => {}
                             }
+                        }
+                        TransportEvent::Privacy(state) => {
+                            control_silence_watchdog.mark_inbound();
+                            ev_tx.send_lifecycle(ViewerEvent::PrivacyState(state));
                         }
                         TransportEvent::Clipboard(msg) => {
                             control_silence_watchdog.mark_inbound();
@@ -4018,6 +4319,8 @@ pub async fn start_viewer_session(
                                     ..Default::default()
                                 },
                                 frame_seq,
+                                active_stream_gen,
+                                current_device_gen,
                                 &control_tx,
                                 &kf_result_tx,
                                 &ev_tx,
@@ -4152,6 +4455,8 @@ pub async fn start_viewer_session(
                                         ..Default::default()
                                     },
                                     vb.frame_seq,
+                                    active_stream_gen,
+                                    current_device_gen,
                                     &control_tx,
                                     &kf_result_tx,
                                     &ev_tx,
@@ -4301,6 +4606,11 @@ pub async fn start_viewer_session(
             (_, res) => res,
         };
 
+        // Shut down local audio engine cleanly before closing transport & signaling.
+        if let Some(task) = audio_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         registry.unregister(clip_conn_id);
         let emitted_close_detail = match &final_shutdown_res {
             Ok(()) => close_detail,
@@ -5116,6 +5426,7 @@ mod tests {
             let _ = done_tx.send(ShutdownOutcome::Ok);
         });
 
+        let (action_tx_dummy, _action_rx_dummy) = mpsc::unbounded_channel();
         let handle = ViewerSessionHandle {
             session_id: "sess-no-abort".into(),
             clipboard_sender: clip_tx,
@@ -5127,6 +5438,8 @@ mod tests {
             pointer_notify: Arc::new(Notify::new()),
             accepting_input: Arc::new(AtomicBool::new(true)),
             control_tx,
+            action_tx: action_tx_dummy,
+            audio_controller: AudioPlaybackController::new(),
             cancel,
             cancel_started_at: Arc::new(SyncMutex::new(None)),
             shutdown_done: done_rx,
@@ -5559,6 +5872,7 @@ mod tests {
         let (clip_tx, _clip_h) = registry.register("agent-prop");
         let (in_tx, _in_rx) = mpsc::unbounded_channel();
         let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let (action_tx_prop, _action_rx_prop) = mpsc::unbounded_channel();
         let handle = ViewerSessionHandle {
             session_id: "sess-prop".into(),
             clipboard_sender: clip_tx,
@@ -5570,6 +5884,8 @@ mod tests {
             pointer_notify: Arc::new(Notify::new()),
             accepting_input: Arc::new(AtomicBool::new(true)),
             control_tx: ctrl_tx,
+            action_tx: action_tx_prop,
+            audio_controller: AudioPlaybackController::new(),
             cancel: CancellationToken::new(),
             cancel_started_at: Arc::new(SyncMutex::new(None)),
             shutdown_done: done_rx,
@@ -6217,6 +6533,8 @@ mod tests {
                     ..Default::default()
                 },
                 Some(i as u32),
+                0,
+                0,
                 &control_tx,
                 &kf_tx,
                 &ev_tx,
@@ -6265,6 +6583,8 @@ mod tests {
                 ..Default::default()
             },
             Some(10),
+            0,
+            0,
             &control_tx,
             &kf_tx,
             &ev_tx,
@@ -6308,6 +6628,8 @@ mod tests {
                 ..Default::default()
             },
             Some(1),
+            0,
+            0,
             &control_tx,
             &kf_tx,
             &ev_tx,
@@ -6980,6 +7302,8 @@ mod tests {
                 ..Default::default()
             },
             Some(42),
+            0,
+            0,
             &control_tx,
             &kf_tx,
             &ev_tx,
@@ -7020,6 +7344,8 @@ mod tests {
                 ..Default::default()
             },
             Some(43),
+            0,
+            0,
             &control_tx,
             &kf_tx,
             &ev_tx,
@@ -7139,5 +7465,53 @@ mod tests {
         tx.mark_remote_applied_up_to(1);
         assert!(!tx.remote_apply_pending());
         assert!(!clip_handle.remote_apply_pending());
+    }
+
+    #[test]
+    fn cross_account_permission_tracker_unconditionally_strips_clipboard() {
+        let mut tracker = RuntimePermissionTracker::new_with_cross_account(
+            Permissions::VIEW | Permissions::INPUT | Permissions::CLIPBOARD | Permissions::PRIVACY,
+            true,
+        );
+        assert!(!tracker.effective().contains(Permissions::CLIPBOARD));
+        assert!(tracker.effective().contains(Permissions::INPUT));
+        assert!(tracker.effective().contains(Permissions::PRIVACY));
+        // Even if server sends a PermissionsUpdated containing CLIPBOARD, it stays stripped!
+        let eff = tracker.narrow_base(Permissions::VIEW | Permissions::INPUT | Permissions::CLIPBOARD);
+        assert!(!eff.contains(Permissions::CLIPBOARD));
+        assert!(eff.contains(Permissions::INPUT));
+    }
+
+    #[test]
+    fn should_open_video_bytes_dc_enables_hevc_and_vp9_444_while_keeping_h264_rtp_clean() {
+        let base_cfg = ViewerSessionConfig {
+            server_url: "https://mesh.example.com".into(),
+            ws_token: crate::signaling::RedactedToken::new("tok"),
+            tenant_id: "t1".into(),
+            agent_id: "a1".into(),
+            share_grant_id: None,
+            permissions: Permissions::VIEW,
+            audio_enabled: false,
+            browser_caps: vec!["h264".into()],
+            preferred_transport: None,
+            quic_endpoint: None,
+            quic_cert_sha256: None,
+            chroma_pref: None,
+            chunk_framing: None,
+            initial_resolution: None,
+        };
+        assert!(!should_open_video_bytes_dc(&base_cfg));
+
+        let mut hevc_cfg = base_cfg.clone();
+        hevc_cfg.browser_caps = vec!["h264".into(), "h265".into()];
+        assert!(should_open_video_bytes_dc(&hevc_cfg));
+
+        let mut vp9_cfg = base_cfg.clone();
+        vp9_cfg.browser_caps = vec!["h264".into(), "vp9".into()];
+        assert!(should_open_video_bytes_dc(&vp9_cfg));
+
+        let mut chroma_cfg = base_cfg;
+        chroma_cfg.chroma_pref = Some("444".into());
+        assert!(should_open_video_bytes_dc(&chroma_cfg));
     }
 }

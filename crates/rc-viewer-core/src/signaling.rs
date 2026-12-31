@@ -28,13 +28,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{COOKIE, HeaderValue};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+use url::Host;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::datachannels::normalize_resolution_dims;
+use crate::decode::GpuDecodeContext;
 use crate::error::{Result, ViewerError};
 
 pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -212,8 +216,83 @@ pub fn build_ws_url(
     ))
 }
 
+/// Additive MeshHarbor 9.6.0 viewer session options (cross-account superadmin handoff,
+/// QUIC auth token, and presenter GPU decode context) kept separate from [`ViewerSessionConfig`]
+/// so existing 14-field [`ViewerSessionConfig`] struct literals compile without breakage.
+#[derive(Debug, Clone, Default)]
+pub struct ViewerSessionOptions {
+    /// Optional `Cookie:` header attached ONLY on `wss://` or loopback `ws://` WS upgrades
+    /// (zeroized on drop, never logged, fails closed on non-loopback `ws://`).
+    pub ws_cookie_header: Option<RedactedToken>,
+    /// Optional HarborFabric QUIC authentication token sent as the FIRST frame on
+    /// `QuicChannelId::Control` (`{"t":"quic:auth",...}`) BEFORE `rc:keyframe`.
+    pub quic_auth_token: Option<RedactedToken>,
+    /// Defense-in-depth cross-account superadmin flag: unconditionally strips
+    /// `Permissions::CLIPBOARD` inside `rc-viewer-core` across request, created, and updates.
+    pub is_cross_account: bool,
+    /// Presenter-owned GPU device context enabling zero-copy `DecoderTier::VramHw`.
+    pub gpu_context: GpuDecodeContext,
+}
+
+/// Returns `true` ONLY for TLS-encrypted `wss://` URLs or strict loopback `ws://` URLs
+/// (`localhost`, `127.0.0.0/8`, `::1`) where attaching a `Cookie:` header is safe.
+pub fn is_cookie_eligible_ws_url(ws_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(ws_url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "wss" => true,
+        "ws" => match parsed.host() {
+            Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(Host::Ipv4(v4)) => v4.is_loopback(),
+            Some(Host::Ipv6(v6)) => v6.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Build the WebSocket upgrade HTTP request, attaching `Cookie:` ONLY when `ws_cookie_header`
+/// is provided AND `ws_url` passes [`is_cookie_eligible_ws_url`] (zero CR/LF injection).
+pub fn build_ws_connect_request(
+    ws_url: &str,
+    ws_cookie_header: Option<&RedactedToken>,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| ViewerError::InvalidConfig(format!("invalid signaling WS URL: {e}")))?;
+
+    if let Some(cookie) = ws_cookie_header.filter(|c| !c.is_empty()) {
+        if !is_cookie_eligible_ws_url(ws_url) {
+            return Err(ViewerError::InvalidConfig(
+                "refusing to attach ws_cookie_header over non-TLS non-loopback ws:// URL".into(),
+            ));
+        }
+        let raw = cookie.as_str().trim();
+        if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+            return Err(ViewerError::InvalidConfig(
+                "ws_cookie_header contains forbidden control characters".into(),
+            ));
+        }
+        let val = HeaderValue::from_str(raw).map_err(|_| {
+            ViewerError::InvalidConfig("ws_cookie_header is not a valid HTTP header value".into())
+        })?;
+        req.headers_mut().insert(COOKIE, val);
+    }
+    Ok(req)
+}
+
 /// Build the canonical `rc:session.request` JSON envelope.
 pub fn build_session_request(cfg: &ViewerSessionConfig) -> Result<serde_json::Value> {
+    build_session_request_with_options(cfg, &ViewerSessionOptions::default())
+}
+
+/// Build `rc:session.request` enforcing defense-in-depth `Permissions::CLIPBOARD` stripping
+/// whenever `opts.is_cross_account` is true.
+pub fn build_session_request_with_options(
+    cfg: &ViewerSessionConfig,
+    opts: &ViewerSessionOptions,
+) -> Result<serde_json::Value> {
     let agent_oid = ObjectId::parse_str(cfg.agent_id.trim()).map_err(|e| {
         ViewerError::InvalidConfig(format!("invalid agent_id {:?}: {e}", cfg.agent_id))
     })?;
@@ -233,7 +312,10 @@ pub fn build_session_request(cfg: &ViewerSessionConfig) -> Result<serde_json::Va
         None => None,
     };
 
-    let perms = cfg.normalized_requested_permissions();
+    let mut perms = cfg.normalized_requested_permissions();
+    if opts.is_cross_account {
+        perms.remove(Permissions::CLIPBOARD);
+    }
     let caps = if cfg.browser_caps.is_empty() {
         vec!["h264".to_string()]
     } else {
@@ -661,6 +743,8 @@ pub enum ServerSignalingEvent {
         zone_route: Option<String>,
         quic_endpoint: Option<String>,
         quic_cert_sha256: Option<String>,
+        /// Optional redacted HarborFabric QUIC direct auth token minted by server/host.
+        quic_auth_token: Option<RedactedToken>,
     },
     SdpAnswer {
         session_id: String,
@@ -798,12 +882,19 @@ pub fn parse_server_signaling_msg(
                 .get("quic_cert_sha256")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let quic_auth_token = val
+                .get("quic_auth_token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(RedactedToken::new);
             Some(ServerSignalingEvent::Ready {
                 session_id,
                 ice_servers,
                 zone_route,
                 quic_endpoint,
                 quic_cert_sha256,
+                quic_auth_token,
             })
         }
         "rc:sdp.answer" => {
@@ -938,15 +1029,31 @@ impl SignalingConnection {
     /// `rc:session.created`, and spawn the bidirectional signaling pump bounded by
     /// `cancel`.
     pub async fn connect(cfg: &ViewerSessionConfig, cancel: CancellationToken) -> Result<Self> {
-        let req_json = build_session_request(cfg)?;
+        Self::connect_with_options(cfg, &ViewerSessionOptions::default(), cancel).await
+    }
+
+    /// Open an independent `role=user` WS with additive [`ViewerSessionOptions`] (secure
+    /// `Cookie:` header on `wss://` or loopback WS upgrade, cross-account `CLIPBOARD` strip).
+    pub async fn connect_with_options(
+        cfg: &ViewerSessionConfig,
+        opts: &ViewerSessionOptions,
+        cancel: CancellationToken,
+    ) -> Result<Self> {
+        let req_json = build_session_request_with_options(cfg, opts)?;
         let req_text = serde_json::to_string(&req_json)?;
-        let requested_perms = cfg.normalized_requested_permissions();
+        let mut requested_perms = cfg.normalized_requested_permissions();
+        if opts.is_cross_account {
+            requested_perms.remove(Permissions::CLIPBOARD);
+        }
 
         let ws_url = build_ws_url(&cfg.server_url, cfg.ws_token.as_str(), "user", &cfg.tenant_id)?;
+        let ws_req = build_ws_connect_request(&ws_url, opts.ws_cookie_header.as_ref())?;
         info!(
             agent_id = %cfg.agent_id,
             audio_enabled = cfg.audio_enabled,
             share_grant = cfg.share_grant_id.is_some(),
+            has_cookie = opts.ws_cookie_header.as_ref().is_some_and(|c| !c.is_empty()),
+            cross_account = opts.is_cross_account,
             "rc-viewer-core: connecting independent signaling WS (role=user)"
         );
 
@@ -957,7 +1064,7 @@ impl SignalingConnection {
         let (ws_stream, _resp) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ViewerError::Cancelled),
-            res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(&ws_url)) => {
+            res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(ws_req)) => {
                 res.map_err(|_| ViewerError::Timeout("signaling WS connect timed out".to_string()))?
                     .map_err(|e| ViewerError::Signaling(format!("WS connect failed: {e}")))?
             }
@@ -1584,5 +1691,78 @@ mod tests {
         // Calling rejoin() after cancel returns Cancelled immediately instead of hanging!
         assert!(matches!(sig.rejoin().await, Err(ViewerError::Cancelled)));
         srv.abort();
+    }
+
+    #[test]
+    fn ws_cookie_guard_allows_only_wss_or_loopback_and_rejects_crlf_injection() {
+        assert!(is_cookie_eligible_ws_url("wss://mesh.example.com/ws?token=a"));
+        assert!(is_cookie_eligible_ws_url("ws://127.0.0.1:41003/ws?token=a"));
+        assert!(is_cookie_eligible_ws_url("ws://localhost:41003/ws?token=a"));
+        assert!(is_cookie_eligible_ws_url("ws://[::1]:41003/ws?token=a"));
+        assert!(!is_cookie_eligible_ws_url("ws://mesh.example.com/ws?token=a"));
+        assert!(!is_cookie_eligible_ws_url("ws://192.168.1.50:41003/ws?token=a"));
+
+        let cookie = RedactedToken::new("mh_session=secret-cookie-123");
+        let ok_req =
+            build_ws_connect_request("wss://mesh.example.com/ws?token=a", Some(&cookie)).unwrap();
+        assert_eq!(
+            ok_req.headers().get(COOKIE).unwrap().to_str().unwrap(),
+            "mh_session=secret-cookie-123"
+        );
+        // Non-loopback plaintext ws:// MUST fail closed!
+        assert!(
+            build_ws_connect_request("ws://mesh.example.com/ws?token=a", Some(&cookie)).is_err()
+        );
+        // Header injection CR/LF MUST fail closed without echoing the secret!
+        let bad = RedactedToken::new("mh_session=abc\r\nX-Evil: 1");
+        let err = build_ws_connect_request("wss://mesh.example.com/ws?token=a", Some(&bad))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("abc"));
+    }
+
+    #[test]
+    fn cross_account_option_strips_clipboard_and_ready_parses_quic_auth_token() {
+        let cfg = ViewerSessionConfig {
+            server_url: "https://mesh.example.com".into(),
+            ws_token: RedactedToken::new("tok"),
+            tenant_id: ObjectId::new().to_hex(),
+            agent_id: ObjectId::new().to_hex(),
+            share_grant_id: None,
+            permissions: Permissions::VIEW | Permissions::INPUT | Permissions::CLIPBOARD,
+            audio_enabled: false,
+            browser_caps: vec!["h264".into()],
+            preferred_transport: None,
+            quic_endpoint: None,
+            quic_cert_sha256: None,
+            chroma_pref: None,
+            chunk_framing: Some(true),
+            initial_resolution: None,
+        };
+        let opts = ViewerSessionOptions {
+            is_cross_account: true,
+            ..Default::default()
+        };
+        let req = build_session_request_with_options(&cfg, &opts).unwrap();
+        let perms_str = req["permissions"].as_str().unwrap();
+        assert!(!perms_str.contains("CLIPBOARD"));
+        assert!(perms_str.contains("VIEW"));
+        assert!(perms_str.contains("INPUT"));
+
+        let ev = parse_server_signaling_msg(
+            r#"{"t":"rc:ready","session_id":"s-1","quic_endpoint":"127.0.0.1:4443","quic_cert_sha256":"aa","quic_auth_token":"super-secret-quic-tok"}"#,
+            Permissions::VIEW,
+        )
+        .unwrap();
+        match ev {
+            ServerSignalingEvent::Ready {
+                quic_auth_token, ..
+            } => {
+                let tok = quic_auth_token.expect("quic_auth_token parsed");
+                assert_eq!(tok.as_str(), "super-secret-quic-tok");
+                assert!(!format!("{tok:?}").contains("super-secret"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

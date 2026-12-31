@@ -44,12 +44,14 @@ use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::track::track_remote::TrackRemote;
 
+use crate::audio::{AudioPacketSeq, OpusAudioPacket};
 use crate::datachannels::{
     CLIPBOARD_CHUNK_BYTES, ClipboardInMsg, ClipboardWireFrame, ControlInMsg, ControlOutMsg,
     CursorMsg, DC_CLIPBOARD, DC_CONTROL, DC_CURSOR, DC_FILES, DC_INPUT, DC_INPUT_RELIABLE,
-    DC_VIDEO_BYTES, Fr17ChunkReassembler, HostInputCaps, InputMsg, VideoBytesFrame,
-    encode_clipboard_write, parse_clipboard_in_msg, parse_control_in_msg, parse_cursor_msg,
-    parse_video_bytes_frame, serialize_input_msg, validate_clipboard_wire_frame,
+    DC_PRIVACY, DC_VIDEO_BYTES, Fr17ChunkReassembler, HostInputCaps, InputMsg, PrivacyOutMsg,
+    PrivacyStateMsg, VideoBytesFrame, encode_clipboard_write, parse_clipboard_in_msg,
+    parse_control_in_msg, parse_cursor_msg, parse_privacy_state_msg, parse_video_bytes_frame,
+    serialize_input_msg, validate_clipboard_wire_frame,
 };
 use crate::decode::VideoCodec;
 use crate::error::{Result, ViewerError};
@@ -104,7 +106,9 @@ pub enum TransportEvent {
         frame_seq: Option<u32>,
     },
     VideoBytesFrame(VideoBytesFrame),
+    OpusAudioPacket(OpusAudioPacket),
     Control(ControlInMsg),
+    Privacy(PrivacyStateMsg),
     Clipboard(ClipboardInMsg),
     ClipboardBinary(Vec<u8>),
     Cursor(CursorMsg),
@@ -112,14 +116,15 @@ pub enum TransportEvent {
 }
 
 /// Transport event delivery sink separating reliable lifecycle/control/clipboard
-/// events from droppable bounded media traffic (preventing video bursts from ever
-/// dropping `PeerConnected`, `PeerDisconnected`, or `Control` permission updates).
+/// events, droppable bounded video/cursor media traffic, and dedicated bounded Opus
+/// audio packets so video bursts can NEVER drop lifecycle or audio packets.
 #[derive(Clone)]
 pub enum TransportEventTx {
-    /// Separate unbounded reliable channel + bounded media channel (production path).
+    /// Separate unbounded reliable channel + bounded media channel + optional dedicated bounded audio channel.
     Split {
         reliable: mpsc::UnboundedSender<TransportEvent>,
         media: mpsc::Sender<TransportEvent>,
+        audio: Option<mpsc::Sender<OpusAudioPacket>>,
     },
     /// Single bounded channel (test / legacy caller compatibility); reliable events
     /// still use cancellation-aware async delivery rather than unchecked `try_send`.
@@ -131,7 +136,23 @@ impl TransportEventTx {
         reliable: mpsc::UnboundedSender<TransportEvent>,
         media: mpsc::Sender<TransportEvent>,
     ) -> Self {
-        Self::Split { reliable, media }
+        Self::Split {
+            reliable,
+            media,
+            audio: None,
+        }
+    }
+
+    pub fn split_with_audio(
+        reliable: mpsc::UnboundedSender<TransportEvent>,
+        media: mpsc::Sender<TransportEvent>,
+        audio: mpsc::Sender<OpusAudioPacket>,
+    ) -> Self {
+        Self::Split {
+            reliable,
+            media,
+            audio: Some(audio),
+        }
     }
 
     /// Deliver a lifecycle, control, clipboard, or files event reliably (never silently
@@ -160,6 +181,18 @@ impl TransportEventTx {
             Self::Single(tx) => tx.try_send(ev),
         }
     }
+
+    /// Deliver an inbound Opus audio packet onto the dedicated bounded audio channel
+    /// (capacity 32) without competing against video frame backpressure.
+    pub fn try_send_audio(&self, pkt: OpusAudioPacket) -> bool {
+        match self {
+            Self::Split {
+                audio: Some(tx), ..
+            } => tx.try_send(pkt).is_ok(),
+            Self::Split { audio: None, .. } => false,
+            Self::Single(tx) => tx.try_send(TransportEvent::OpusAudioPacket(pkt)).is_ok(),
+        }
+    }
 }
 
 impl From<mpsc::Sender<TransportEvent>> for TransportEventTx {
@@ -177,6 +210,14 @@ pub trait MediaTransport: Send + Sync {
         None
     }
     async fn send_control(&self, msg: &ControlOutMsg) -> Result<()>;
+    async fn send_privacy(&self, _msg: &PrivacyOutMsg) -> Result<()> {
+        Err(ViewerError::DataChannel(
+            "privacy channel not supported by this transport".into(),
+        ))
+    }
+    /// Notify the transport that the host's video `stream_gen` advanced (monitor/codec switch)
+    /// so QUIC video datagram reassemblers can discard stale in-flight video frames cleanly.
+    fn on_stream_gen_change(&self, _stream_gen: u64) {}
     async fn send_input(&self, msg: &InputMsg, caps: HostInputCaps) -> Result<()>;
     async fn send_clipboard_text(&self, text: &str, id: &str) -> Result<()>;
     async fn send_clipboard_frame(&self, frame: ClipboardWireFrame) -> Result<()>;
@@ -203,6 +244,7 @@ struct WebRtcChannels {
     cursor: Option<Arc<RTCDataChannel>>,
     video_bytes: Option<Arc<RTCDataChannel>>,
     files: Option<Arc<RTCDataChannel>>,
+    privacy: Option<Arc<RTCDataChannel>>,
 }
 
 /// Configuration for establishing a [`WebRtcMediaTransport`] peer connection.
@@ -502,6 +544,21 @@ impl WebRtcMediaTransport {
             attach_files_dc(&files_dc, event_tx.clone(), cancel.clone());
         }
 
+        if cfg.effective_permissions.contains(Permissions::PRIVACY) {
+            let privacy_dc = pc
+                .create_data_channel(
+                    DC_PRIVACY,
+                    Some(RTCDataChannelInit {
+                        ordered: Some(true),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map_err(|e| ViewerError::DataChannel(format!("create privacy DC failed: {e}")))?;
+            channels.lock().privacy = Some(privacy_dc.clone());
+            attach_privacy_dc(&privacy_dc, event_tx.clone(), cancel.clone());
+        }
+
         // 3. Trickled ICE guarded by `LocalIceGate` so `rc:sdp.offer` ALWAYS lands first.
         let resolved_mid = Arc::new(SyncMutex::new("0".to_string()));
         let local_ice_gate: SharedLocalIceGate = Arc::new(SyncMutex::new(LocalIceGate::new()));
@@ -613,7 +670,7 @@ impl WebRtcMediaTransport {
                             ));
                         }
                         RTPCodecType::Audio => {
-                            tokio::spawn(drain_audio_rtp_track(track, cancel_child));
+                            tokio::spawn(run_audio_rtp_track(track, ev_tx, cancel_child));
                         }
                         _ => {}
                     }
@@ -948,6 +1005,26 @@ impl MediaTransport for WebRtcMediaTransport {
         Ok(())
     }
 
+    async fn send_privacy(&self, msg: &PrivacyOutMsg) -> Result<()> {
+        let json = msg.to_wire_json()?;
+        let dc = self.channels.lock().privacy.clone();
+        let Some(dc) = dc else {
+            return Err(ViewerError::DataChannel(
+                "privacy DC not permitted/initialized".into(),
+            ));
+        };
+        if is_dc_dead(&dc) || dc.ready_state() != RTCDataChannelState::Open {
+            return Err(ViewerError::DataChannel(format!(
+                "privacy DC not open ({:?})",
+                dc.ready_state()
+            )));
+        }
+        dc.send_text(json)
+            .await
+            .map_err(|e| ViewerError::DataChannel(format!("privacy DC send failed: {e}")))?;
+        Ok(())
+    }
+
     async fn send_input(&self, msg: &InputMsg, caps: HostInputCaps) -> Result<()> {
         let json = serialize_input_msg(msg, caps)?;
         let dc = {
@@ -1018,6 +1095,7 @@ impl MediaTransport for WebRtcMediaTransport {
             ch.cursor = None;
             ch.video_bytes = None;
             ch.files = None;
+            ch.privacy = None;
         }
         match tokio::time::timeout(WEBRTC_CLOSE_TIMEOUT, self.pc.close()).await {
             Ok(Ok(())) => Ok(()),
@@ -1374,6 +1452,32 @@ fn attach_files_dc(
     }));
 }
 
+fn attach_privacy_dc(
+    dc: &Arc<RTCDataChannel>,
+    event_tx: TransportEventTx,
+    cancel: CancellationToken,
+) {
+    let dc_weak = Arc::downgrade(dc);
+    dc.on_message(Box::new(move |msg: DataChannelMessage| {
+        let ev_tx = event_tx.clone();
+        let cancel = cancel.clone();
+        let dc_weak = dc_weak.clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() || dc_weak.upgrade().is_none_or(|d| is_dc_dead(&d)) {
+                return;
+            }
+            if msg.is_string
+                && let Ok(text) = std::str::from_utf8(&msg.data)
+                && let Ok(parsed) = parse_privacy_state_msg(text)
+            {
+                let _ = ev_tx
+                    .send_reliable(TransportEvent::Privacy(parsed), &cancel)
+                    .await;
+            }
+        })
+    }));
+}
+
 async fn send_control_keyframe_bounded(
     channels: &Arc<SyncMutex<WebRtcChannels>>,
     cancel: &CancellationToken,
@@ -1590,14 +1694,49 @@ async fn run_video_rtp_track(
     }
 }
 
-async fn drain_audio_rtp_track(track: Arc<TrackRemote>, cancel: CancellationToken) {
+async fn run_audio_rtp_track(
+    track: Arc<TrackRemote>,
+    event_tx: TransportEventTx,
+    cancel: CancellationToken,
+) {
+    let mut base_ts: Option<u32> = None;
+    let mut unwrapped_ticks: u64 = 0;
+    let mut last_ts: u32 = 0;
+
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             res = track.read_rtp() => {
-                if res.is_err() {
-                    break;
+                match res {
+                    Ok((pkt, _)) => {
+                        if pkt.payload.is_empty() {
+                            continue;
+                        }
+                        let ts = pkt.header.timestamp;
+                        if base_ts.is_none() {
+                            base_ts = Some(ts);
+                            last_ts = ts;
+                        } else {
+                            let delta = ts.wrapping_sub(last_ts);
+                            if delta < 0x8000_0000 {
+                                unwrapped_ticks = unwrapped_ticks.saturating_add(u64::from(delta));
+                                last_ts = ts;
+                            }
+                        }
+                        // Opus RTP clock rate is always 48 kHz (RFC 7587).
+                        let pts_us = unwrapped_ticks.saturating_mul(1_000_000) / 48_000;
+                        let audio_pkt = OpusAudioPacket {
+                            seq: AudioPacketSeq::Rtp(pkt.header.sequence_number),
+                            pts_us,
+                            payload: pkt.payload.to_vec(),
+                        };
+                        let _ = event_tx.try_send_audio(audio_pkt);
+                    }
+                    Err(e) => {
+                        trace!(%e, "audio RTP track ended");
+                        break;
+                    }
                 }
             }
         }

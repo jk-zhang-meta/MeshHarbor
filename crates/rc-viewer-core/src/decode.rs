@@ -18,9 +18,25 @@
 //!    (ignoring intra-refresh and bounded HEVC zero-refs recovery <= 3 rounds),
 //!    preserving `awaiting_keyframe` (`wait_for_key`) across decoder resets.
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+pub use crate::decode_hevc::{
+    HEVC_NAL_AUD, HEVC_NAL_BLA_W_LP, HEVC_NAL_CRA_NUT, HEVC_NAL_EOB, HEVC_NAL_EOS, HEVC_NAL_FD,
+    HEVC_NAL_IDR_N_LP, HEVC_NAL_IDR_W_RADL, HEVC_NAL_PPS, HEVC_NAL_SEI_PREFIX,
+    HEVC_NAL_SEI_SUFFIX, HEVC_NAL_SPS, HEVC_NAL_TRAIL_N, HEVC_NAL_TRAIL_R, HEVC_NAL_VPS,
+    HevcAnnexBParse, HevcParamSetTracker, HevcParamSetUpdate, HevcSpsMeta, hevc_is_irap,
+    hevc_nal_type, inspect_hevc_sps_meta, inspect_hevc_sps_vui_color, parse_hevc_annexb_to_hvcc,
+    parse_hevc_sps_meta,
+};
+pub use crate::decode_vp9::{
+    VPX_CR_FULL_RANGE, VPX_CR_STUDIO_RANGE, VPX_CS_BT_601, VPX_CS_BT_709, VPX_CS_BT_2020,
+    VPX_CS_SMPTE_170, VPX_CS_SMPTE_240, VPX_CS_SRGB, VPX_CS_UNKNOWN, VPX_IMG_FMT_I420,
+    VPX_IMG_FMT_I422, VPX_IMG_FMT_I444, Vp9DecoderBackend, map_vpx_image_metadata,
+};
 
 /// Request a coalesced IDR every N consecutive zero-frame packets.
 pub const NO_FRAME_KEYFRAME_REQUEST_INTERVAL: u32 = 8;
@@ -143,6 +159,8 @@ pub enum RawPixelFormat {
     Yuvj444p,
     /// `AV_PIX_FMT_NV12` (23)
     Nv12,
+    /// `AV_PIX_FMT_P010LE` (161) — 10-bit biplanar 4:2:0 (upper 10 bits of little-endian u16)
+    P010,
     /// `AV_PIX_FMT_RGBA` (26)
     Rgba,
     /// `AV_PIX_FMT_BGRA` (28)
@@ -164,6 +182,7 @@ impl RawPixelFormat {
             23 => Self::Nv12,
             26 => Self::Rgba,
             28 => Self::Bgra,
+            161 => Self::P010,
             other => Self::Unsupported(other),
         }
     }
@@ -176,6 +195,7 @@ pub enum PixelLayout {
     Yuv422p,
     Yuv444p,
     Nv12,
+    P010,
     Rgba,
     Bgra,
 }
@@ -289,6 +309,11 @@ pub fn normalize_pixel_format_and_range(
             color_range: declared_range,
             yuvj_normalized: false,
         }),
+        RawPixelFormat::P010 => Ok(NormalizedPixelSpec {
+            layout: PixelLayout::P010,
+            color_range: declared_range,
+            yuvj_normalized: false,
+        }),
         RawPixelFormat::Rgba => Ok(NormalizedPixelSpec {
             layout: PixelLayout::Rgba,
             color_range: ColorRange::Full,
@@ -329,6 +354,7 @@ pub fn expected_plane_geometry(
         PixelLayout::Yuv422p => vec![(w, h), (cw, h), (cw, h)],
         PixelLayout::Yuv444p => vec![(w, h), (w, h), (w, h)],
         PixelLayout::Nv12 => vec![(w, h), (cw * 2, ch)],
+        PixelLayout::P010 => vec![(w * 2, h), (cw * 4, ch)],
         PixelLayout::Rgba | PixelLayout::Bgra => vec![(w * 4, h)],
     })
 }
@@ -422,7 +448,701 @@ impl SwTransferBuffer {
     }
 }
 
-/// Canonical, bounds-checked decoded video frame ready for GPU or CPU presentation.
+// ────────────────────────────────────────────────────────────────────────────
+// Cross-Platform Zero-Copy GPU Surface Handles & Decode Contexts (MeshHarbor 9.6.0)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Wildcard DRM format modifier constant (`DRM_FORMAT_MOD_INVALID`).
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// Check whether a VA-API exported `(fourcc, modifier)` pair is explicitly supported by
+/// the presenter's EGL DMA-BUF import table. Fails closed when `supported` is empty so
+/// an unverified modifier is never passed into EGL.
+pub fn dmabuf_modifier_supported(supported: &[(u32, u64)], fourcc: u32, modifier: u64) -> bool {
+    if supported.is_empty() {
+        return false;
+    }
+    supported.iter().any(|&(f, m)| {
+        f == fourcc && (m == modifier || m == DRM_FORMAT_MOD_INVALID)
+    })
+}
+
+#[cfg(target_os = "windows")]
+mod win_gpu_handles {
+    use std::ffi::c_void;
+    use std::fmt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use parking_lot::Mutex;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct IUnknownVtbl {
+        query_interface: unsafe extern "system" fn(
+            *mut c_void,
+            *const [u8; 16],
+            *mut *mut c_void,
+        ) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    /// Reference-counted RAII wrapper over a COM `IUnknown*` pointer (`Release` on drop).
+    pub(crate) struct D3d11ComHandle(*mut c_void);
+
+    // SAFETY: D3D11 devices/textures/queries used across decode & presentation run with
+    // `ID3D11Multithread::SetMultithreadProtected(TRUE)` and external `copy_lock` sync.
+    unsafe impl Send for D3d11ComHandle {}
+    unsafe impl Sync for D3d11ComHandle {}
+
+    impl D3d11ComHandle {
+        /// Adopt an already-owned COM pointer (caller transfers 1 ref to this handle).
+        ///
+        /// # Safety
+        /// `ptr` must be a valid non-null COM interface pointer with an owned reference count.
+        pub(crate) unsafe fn from_owned_raw(ptr: *mut c_void) -> Option<Self> {
+            if ptr.is_null() { None } else { Some(Self(ptr)) }
+        }
+
+        /// Borrow an existing COM pointer and immediately call `IUnknown::AddRef`.
+        ///
+        /// # Safety
+        /// `ptr` must be a valid non-null COM interface pointer.
+        pub(crate) unsafe fn from_borrowed_addref(ptr: *mut c_void) -> Option<Self> {
+            if ptr.is_null() {
+                return None;
+            }
+            unsafe {
+                let vtbl = *(ptr as *const *const IUnknownVtbl);
+                ((*vtbl).add_ref)(ptr);
+            }
+            Some(Self(ptr))
+        }
+
+        #[inline]
+        pub(crate) fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for D3d11ComHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = *(self.0 as *const *const IUnknownVtbl);
+                    ((*vtbl).release)(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Shared COM reference to an `ID3D11Device` (`AddRef`'d on adoption, `Release`'d on final drop).
+    #[derive(Clone)]
+    pub struct D3d11DeviceRef(pub(crate) Arc<D3d11ComHandle>);
+
+    impl D3d11DeviceRef {
+        /// Borrow a raw `ID3D11Device*` and retain our own COM reference via `AddRef`.
+        ///
+        /// # Safety
+        /// `raw` must be a valid non-null `ID3D11Device*` COM pointer.
+        pub unsafe fn from_borrowed_raw(raw: *mut c_void) -> Option<Self> {
+            unsafe { D3d11ComHandle::from_borrowed_addref(raw) }.map(|h| Self(Arc::new(h)))
+        }
+
+        /// Adopt a raw `ID3D11Device*` whose COM refcount is already owned by caller.
+        ///
+        /// # Safety
+        /// `raw` must be a valid non-null `ID3D11Device*` COM pointer with an owned reference.
+        pub unsafe fn from_owned_raw(raw: *mut c_void) -> Option<Self> {
+            unsafe { D3d11ComHandle::from_owned_raw(raw) }.map(|h| Self(Arc::new(h)))
+        }
+
+        #[inline]
+        pub fn raw_ptr(&self) -> *mut c_void {
+            self.0.as_ptr()
+        }
+    }
+
+    impl fmt::Debug for D3d11DeviceRef {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("D3d11DeviceRef")
+                .field(&self.0.as_ptr())
+                .finish()
+        }
+    }
+
+    /// Shared COM reference to an `ID3D11Texture2D`.
+    #[derive(Clone)]
+    pub struct D3d11TextureRef(pub(crate) Arc<D3d11ComHandle>);
+
+    impl D3d11TextureRef {
+        /// # Safety
+        /// `raw` must be a valid non-null `ID3D11Texture2D*` COM pointer with an owned ref.
+        pub unsafe fn from_owned_raw(raw: *mut c_void) -> Option<Self> {
+            unsafe { D3d11ComHandle::from_owned_raw(raw) }.map(|h| Self(Arc::new(h)))
+        }
+
+        #[inline]
+        pub fn raw_ptr(&self) -> *mut c_void {
+            self.0.as_ptr()
+        }
+    }
+
+    impl fmt::Debug for D3d11TextureRef {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("D3d11TextureRef")
+                .field(&self.0.as_ptr())
+                .finish()
+        }
+    }
+
+    /// Shared COM reference to an `ID3D11Query` (`D3D11_QUERY_EVENT`).
+    #[derive(Clone)]
+    pub struct D3d11QueryRef(pub(crate) Arc<D3d11ComHandle>);
+
+    impl D3d11QueryRef {
+        /// Borrow an existing `ID3D11Query*` and retain our own COM reference via `AddRef`.
+        ///
+        /// # Safety
+        /// `raw` must be a valid non-null `ID3D11Query*` COM pointer.
+        pub unsafe fn from_borrowed_raw(raw: *mut c_void) -> Option<Self> {
+            unsafe { D3d11ComHandle::from_borrowed_addref(raw) }.map(|h| Self(Arc::new(h)))
+        }
+
+        /// # Safety
+        /// `raw` must be a valid non-null `ID3D11Query*` COM pointer with an owned ref.
+        pub unsafe fn from_owned_raw(raw: *mut c_void) -> Option<Self> {
+            unsafe { D3d11ComHandle::from_owned_raw(raw) }.map(|h| Self(Arc::new(h)))
+        }
+
+        #[inline]
+        pub fn raw_ptr(&self) -> *mut c_void {
+            self.0.as_ptr()
+        }
+    }
+
+    impl fmt::Debug for D3d11QueryRef {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("D3d11QueryRef")
+                .field(&self.0.as_ptr())
+                .finish()
+        }
+    }
+
+    /// Shared pool slot release state synchronized between decoder pool and presenter.
+    pub(crate) struct D3d11PoolSlotState {
+        pub(crate) in_use: AtomicBool,
+        pub(crate) render_done_query: Mutex<Option<D3d11QueryRef>>,
+    }
+
+    impl D3d11PoolSlotState {
+        pub(crate) fn new() -> Self {
+            Self {
+                in_use: AtomicBool::new(false),
+                render_done_query: Mutex::new(None),
+            }
+        }
+    }
+
+    struct D3d11SurfaceLeaseInner {
+        texture: D3d11TextureRef,
+        subresource_index: u32,
+        dxgi_format: u32,
+        coded_width: u32,
+        coded_height: u32,
+        crop_x: u32,
+        crop_y: u32,
+        display_width: u32,
+        display_height: u32,
+        device_gen: u64,
+        copy_done_query: Option<D3d11QueryRef>,
+        slot_state: Option<Arc<D3d11PoolSlotState>>,
+    }
+
+    impl Drop for D3d11SurfaceLeaseInner {
+        fn drop(&mut self) {
+            if let Some(slot) = self.slot_state.as_ref() {
+                slot.in_use.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Zero-copy Windows D3D11 VRAM texture lease (`NV12` or `P010`) allocated from the
+    /// decoder's 4-slot [`D3d11TexturePool`] on the presenter's shared `ID3D11Device`.
+    ///
+    /// Cloning bumps the inner `Arc` refcount; the pool slot is returned ONLY after ALL
+    /// clones drop AND any presenter-attached `render_done_query` has completed on the GPU.
+    #[derive(Clone)]
+    pub struct D3d11SurfaceLease(Arc<D3d11SurfaceLeaseInner>);
+
+    impl D3d11SurfaceLease {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn new(
+            texture: D3d11TextureRef,
+            subresource_index: u32,
+            dxgi_format: u32,
+            coded_width: u32,
+            coded_height: u32,
+            crop_x: u32,
+            crop_y: u32,
+            display_width: u32,
+            display_height: u32,
+            device_gen: u64,
+            copy_done_query: Option<D3d11QueryRef>,
+            slot_state: Option<Arc<D3d11PoolSlotState>>,
+        ) -> Self {
+            Self(Arc::new(D3d11SurfaceLeaseInner {
+                texture,
+                subresource_index,
+                dxgi_format,
+                coded_width,
+                coded_height,
+                crop_x,
+                crop_y,
+                display_width,
+                display_height,
+                device_gen,
+                copy_done_query,
+                slot_state,
+            }))
+        }
+
+        #[inline]
+        pub fn texture_ptr(&self) -> *mut c_void {
+            self.0.texture.raw_ptr()
+        }
+
+        #[inline]
+        pub fn subresource_index(&self) -> u32 {
+            self.0.subresource_index
+        }
+
+        /// DXGI format numeric code (`103` = `DXGI_FORMAT_NV12`, `104` = `DXGI_FORMAT_P010`).
+        #[inline]
+        pub fn dxgi_format(&self) -> u32 {
+            self.0.dxgi_format
+        }
+
+        #[inline]
+        pub fn coded_dims(&self) -> (u32, u32) {
+            (self.0.coded_width, self.0.coded_height)
+        }
+
+        #[inline]
+        pub fn crop_rect(&self) -> (u32, u32, u32, u32) {
+            (
+                self.0.crop_x,
+                self.0.crop_y,
+                self.0.display_width,
+                self.0.display_height,
+            )
+        }
+
+        #[inline]
+        pub fn device_gen(&self) -> u64 {
+            self.0.device_gen
+        }
+
+        /// `ID3D11Query*` (`D3D11_QUERY_EVENT`) signaled right after the decoder's
+        /// `CopySubresourceRegion` + `Flush()`.
+        #[inline]
+        pub fn copy_done_query_ptr(&self) -> Option<*mut c_void> {
+            self.0.copy_done_query.as_ref().map(D3d11QueryRef::raw_ptr)
+        }
+
+        /// Attach the presenter's post-render `D3D11_QUERY_EVENT` so the decoder pool waits
+        /// for GPU sampling to complete before overwriting this texture slot.
+        pub fn attach_render_done_query(&self, query: D3d11QueryRef) {
+            if let Some(slot) = self.0.slot_state.as_ref() {
+                *slot.render_done_query.lock() = Some(query);
+            }
+        }
+    }
+
+    impl fmt::Debug for D3d11SurfaceLease {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("D3d11SurfaceLease")
+                .field("texture", &self.0.texture)
+                .field("dxgi_format", &self.0.dxgi_format)
+                .field("coded", &(self.0.coded_width, self.0.coded_height))
+                .field("device_gen", &self.0.device_gen)
+                .finish()
+        }
+    }
+
+    impl PartialEq for D3d11SurfaceLease {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+    impl Eq for D3d11SurfaceLease {}
+}
+
+#[cfg(target_os = "windows")]
+pub use win_gpu_handles::{D3d11DeviceRef, D3d11QueryRef, D3d11SurfaceLease, D3d11TextureRef};
+
+#[cfg(target_os = "macos")]
+mod mac_gpu_handles {
+    use std::ffi::c_void;
+    use std::fmt;
+    use std::sync::Arc;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct CvPixelBufferInner {
+        ptr: *mut c_void,
+        pixel_format_type: u32,
+        coded_width: u32,
+        coded_height: u32,
+        crop_x: u32,
+        crop_y: u32,
+        display_width: u32,
+        display_height: u32,
+        is_10bit: bool,
+    }
+
+    // SAFETY: CoreVideo `CVPixelBufferRef` is a thread-safe reference-counted CFType backed
+    // by IOSurface; `CFRetain` is taken on construction and `CFRelease` on final `Drop`.
+    unsafe impl Send for CvPixelBufferInner {}
+    unsafe impl Sync for CvPixelBufferInner {}
+
+    impl Drop for CvPixelBufferInner {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { CFRelease(self.ptr as *const c_void) };
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Zero-copy retained macOS `CVPixelBufferRef` (IOSurface + Metal-compatible).
+    /// Safe to clone and retain inside `MTLCommandBuffer::addCompletedHandler`.
+    #[derive(Clone)]
+    pub struct CvPixelBufferSurface(Arc<CvPixelBufferInner>);
+
+    impl CvPixelBufferSurface {
+        /// Retain a borrowed `CVPixelBufferRef` via `CFRetain` and wrap in RAII ownership.
+        ///
+        /// # Safety
+        /// `pb` must be a valid non-null `CVPixelBufferRef`.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn from_borrowed_retain(
+            pb: *mut c_void,
+            pixel_format_type: u32,
+            coded_width: u32,
+            coded_height: u32,
+            crop_x: u32,
+            crop_y: u32,
+            display_width: u32,
+            display_height: u32,
+            is_10bit: bool,
+        ) -> Option<Self> {
+            if pb.is_null() {
+                return None;
+            }
+            unsafe {
+                let _ = CFRetain(pb as *const c_void);
+            }
+            Some(Self(Arc::new(CvPixelBufferInner {
+                ptr: pb,
+                pixel_format_type,
+                coded_width,
+                coded_height,
+                crop_x,
+                crop_y,
+                display_width,
+                display_height,
+                is_10bit,
+            })))
+        }
+
+        #[inline]
+        pub fn raw_ptr(&self) -> *mut c_void {
+            self.0.ptr
+        }
+
+        #[inline]
+        pub fn pixel_format_type(&self) -> u32 {
+            self.0.pixel_format_type
+        }
+
+        #[inline]
+        pub fn coded_dims(&self) -> (u32, u32) {
+            (self.0.coded_width, self.0.coded_height)
+        }
+
+        #[inline]
+        pub fn crop_rect(&self) -> (u32, u32, u32, u32) {
+            (
+                self.0.crop_x,
+                self.0.crop_y,
+                self.0.display_width,
+                self.0.display_height,
+            )
+        }
+
+        #[inline]
+        pub fn is_10bit(&self) -> bool {
+            self.0.is_10bit
+        }
+    }
+
+    impl fmt::Debug for CvPixelBufferSurface {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("CvPixelBufferSurface")
+                .field("ptr", &self.0.ptr)
+                .field("pixfmt", &format_args!("0x{:08x}", self.0.pixel_format_type))
+                .field("coded", &(self.0.coded_width, self.0.coded_height))
+                .field("is_10bit", &self.0.is_10bit)
+                .finish()
+        }
+    }
+
+    impl PartialEq for CvPixelBufferSurface {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+    impl Eq for CvPixelBufferSurface {}
+}
+
+#[cfg(target_os = "macos")]
+pub use mac_gpu_handles::CvPixelBufferSurface;
+
+#[cfg(target_os = "linux")]
+mod linux_gpu_handles {
+    use std::any::Any;
+    use std::fmt;
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::sync::Arc;
+
+    /// Single exported DRM PRIME DMA-BUF memory object with RAII [`OwnedFd`].
+    #[derive(Debug)]
+    pub struct DmaBufObject {
+        pub fd: OwnedFd,
+        pub size: u32,
+        pub drm_format_modifier: u64,
+    }
+
+    impl DmaBufObject {
+        #[inline]
+        pub fn raw_fd(&self) -> RawFd {
+            self.fd.as_raw_fd()
+        }
+    }
+
+    /// Plane layout descriptor inside an exported VA-API DRM PRIME DMA-BUF surface.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DmaBufPlane {
+        pub object_index: u32,
+        pub offset: u32,
+        pub pitch: u32,
+    }
+
+    struct DmaBufSurfaceInner {
+        drm_fourcc: u32,
+        modifier: u64,
+        coded_width: u32,
+        coded_height: u32,
+        crop_x: u32,
+        crop_y: u32,
+        display_width: u32,
+        display_height: u32,
+        objects: Vec<DmaBufObject>,
+        planes: Vec<DmaBufPlane>,
+        /// Holds the pinned FFmpeg VA-API `AVFrame` + `Arc<DlGuard>` alive until the
+        /// EGL/GLES2 presenter completes `glFenceSync` and drops this lease.
+        _va_keepalive: Option<Box<dyn Any + Send + Sync>>,
+    }
+
+    /// Zero-copy Linux VA-API DRM PRIME DMA-BUF surface lease (`vaSyncSurface`-synchronized,
+    /// modifier-validated, RAII `OwnedFd` + pinned VA surface lifetime).
+    #[derive(Clone)]
+    pub struct DmaBufSurfaceLease(Arc<DmaBufSurfaceInner>);
+
+    impl DmaBufSurfaceLease {
+        #[allow(clippy::too_many_arguments)]
+        pub fn new(
+            drm_fourcc: u32,
+            modifier: u64,
+            coded_width: u32,
+            coded_height: u32,
+            crop_x: u32,
+            crop_y: u32,
+            display_width: u32,
+            display_height: u32,
+            objects: Vec<DmaBufObject>,
+            planes: Vec<DmaBufPlane>,
+            va_keepalive: Option<Box<dyn Any + Send + Sync>>,
+        ) -> Self {
+            Self(Arc::new(DmaBufSurfaceInner {
+                drm_fourcc,
+                modifier,
+                coded_width,
+                coded_height,
+                crop_x,
+                crop_y,
+                display_width,
+                display_height,
+                objects,
+                planes,
+                _va_keepalive: va_keepalive,
+            }))
+        }
+
+        #[inline]
+        pub fn drm_fourcc(&self) -> u32 {
+            self.0.drm_fourcc
+        }
+
+        #[inline]
+        pub fn modifier(&self) -> u64 {
+            self.0.modifier
+        }
+
+        #[inline]
+        pub fn coded_dims(&self) -> (u32, u32) {
+            (self.0.coded_width, self.0.coded_height)
+        }
+
+        #[inline]
+        pub fn crop_rect(&self) -> (u32, u32, u32, u32) {
+            (
+                self.0.crop_x,
+                self.0.crop_y,
+                self.0.display_width,
+                self.0.display_height,
+            )
+        }
+
+        #[inline]
+        pub fn objects(&self) -> &[DmaBufObject] {
+            &self.0.objects
+        }
+
+        #[inline]
+        pub fn planes(&self) -> &[DmaBufPlane] {
+            &self.0.planes
+        }
+    }
+
+    impl fmt::Debug for DmaBufSurfaceLease {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("DmaBufSurfaceLease")
+                .field("fourcc", &format_args!("0x{:08x}", self.0.drm_fourcc))
+                .field("modifier", &format_args!("0x{:016x}", self.0.modifier))
+                .field("coded", &(self.0.coded_width, self.0.coded_height))
+                .field("objects", &self.0.objects.len())
+                .field("planes", &self.0.planes.len())
+                .finish()
+        }
+    }
+
+    impl PartialEq for DmaBufSurfaceLease {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+    impl Eq for DmaBufSurfaceLease {}
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_gpu_handles::{DmaBufObject, DmaBufPlane, DmaBufSurfaceLease};
+
+/// Zero-copy GPU or packed CPU pixel storage backing a [`DecodedVideoFrame`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedFrameBacking {
+    /// Tightly packed CPU planes (OpenH264 SW, VP9 SW, RAM-HW fallback, tests).
+    Cpu {
+        planes: Vec<Vec<u8>>,
+        strides: Vec<usize>,
+    },
+    /// Windows zero-copy VRAM texture lease (NV12 or P010) on shared `ID3D11Device`.
+    #[cfg(target_os = "windows")]
+    D3d11Surface(D3d11SurfaceLease),
+    /// macOS zero-copy retained `CVPixelBufferRef` (IOSurface + Metal-compatible).
+    #[cfg(target_os = "macos")]
+    CvPixelBuffer(CvPixelBufferSurface),
+    /// Linux zero-copy VA-API DRM PRIME DMA-BUF export lease (sync'd + modifier-tagged).
+    #[cfg(target_os = "linux")]
+    DmaBuf(DmaBufSurfaceLease),
+}
+
+/// Platform GPU device context injected by a [`crate::presenter_contract::VideoPresenter`]
+/// into [`DefaultDecoderFactory`] to enable zero-copy [`DecoderTier::VramHw`] decode.
+#[derive(Clone, Default)]
+pub enum GpuDecodeContext {
+    #[default]
+    None,
+    /// Shared COM `ID3D11Device` (`AddRef`'d) + shared immediate-context copy mutex + monotonic `device_gen`.
+    #[cfg(target_os = "windows")]
+    D3d11 {
+        device: D3d11DeviceRef,
+        copy_lock: Arc<parking_lot::Mutex<()>>,
+        device_gen: u64,
+    },
+    /// Signals macOS Metal-compatible zero-copy `CVPixelBuffer` output.
+    #[cfg(target_os = "macos")]
+    Metal,
+    /// Signals Linux VA-API DRM PRIME DMA-BUF export filtered against EGL-supported `(fourcc, modifier)` pairs.
+    #[cfg(target_os = "linux")]
+    EglDmaBuf {
+        supported_modifiers: Arc<Vec<(u32, u64)>>,
+    },
+}
+
+impl GpuDecodeContext {
+    #[inline]
+    pub fn is_gpu_enabled(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub fn device_gen(&self) -> u64 {
+        match self {
+            Self::None => 0,
+            #[cfg(target_os = "windows")]
+            Self::D3d11 { device_gen, .. } => *device_gen,
+            #[cfg(target_os = "macos")]
+            Self::Metal => 0,
+            #[cfg(target_os = "linux")]
+            Self::EglDmaBuf { .. } => 0,
+        }
+    }
+}
+
+impl fmt::Debug for GpuDecodeContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("GpuDecodeContext::None"),
+            #[cfg(target_os = "windows")]
+            Self::D3d11 {
+                device, device_gen, ..
+            } => f
+                .debug_struct("GpuDecodeContext::D3d11")
+                .field("device", device)
+                .field("device_gen", device_gen)
+                .finish(),
+            #[cfg(target_os = "macos")]
+            Self::Metal => f.write_str("GpuDecodeContext::Metal"),
+            #[cfg(target_os = "linux")]
+            Self::EglDmaBuf {
+                supported_modifiers,
+            } => f
+                .debug_struct("GpuDecodeContext::EglDmaBuf")
+                .field("supported_modifiers_len", &supported_modifiers.len())
+                .finish(),
+        }
+    }
+}
+
+/// Canonical, bounds-checked decoded video frame ready for zero-copy GPU or CPU presentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedVideoFrame {
     pub width: u32,
@@ -434,9 +1154,12 @@ pub struct DecodedVideoFrame {
     pub pts_us: u64,
     /// Optional wire frame sequence number (used to match lossless still-refinement tiles).
     pub frame_seq: Option<u32>,
-    /// Tightly packed planes (`stride == row_bytes` for each plane).
-    pub planes: Vec<Vec<u8>>,
-    pub strides: Vec<usize>,
+    /// Monotonic stream generation fenced against `rc:video-info` monitor/codec switches.
+    pub stream_gen: u64,
+    /// Monotonic GPU device generation (incremented on Windows `DXGI_ERROR_DEVICE_REMOVED`).
+    pub device_gen: u64,
+    /// Zero-copy GPU surface lease or tightly packed CPU planes.
+    pub backing: DecodedFrameBacking,
 }
 
 impl DecodedVideoFrame {
@@ -445,6 +1168,63 @@ impl DecodedVideoFrame {
     pub fn with_frame_seq(mut self, seq: u32) -> Self {
         self.frame_seq = Some(seq);
         self
+    }
+
+    /// Attach the active monotonic `stream_gen` to this decoded frame.
+    #[must_use]
+    pub fn with_stream_gen(mut self, stream_gen: u64) -> Self {
+        self.stream_gen = stream_gen;
+        self
+    }
+
+    /// Attach the active GPU `device_gen` to this decoded frame.
+    #[must_use]
+    pub fn with_device_gen(mut self, device_gen: u64) -> Self {
+        self.device_gen = device_gen;
+        self
+    }
+
+    /// True iff this frame is backed by a zero-copy GPU surface rather than CPU planes.
+    #[inline]
+    pub fn is_zero_copy(&self) -> bool {
+        !matches!(self.backing, DecodedFrameBacking::Cpu { .. })
+    }
+
+    /// Borrow CPU planes & strides if this frame is CPU-backed.
+    #[inline]
+    pub fn cpu_planes(&self) -> Option<(&[Vec<u8>], &[usize])> {
+        match &self.backing {
+            DecodedFrameBacking::Cpu { planes, strides } => Some((planes, strides)),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// Construct a zero-copy GPU-backed [`DecodedVideoFrame`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gpu_backing(
+        width: u32,
+        height: u32,
+        layout: PixelLayout,
+        color_space: ColorSpace,
+        color_range: ColorRange,
+        pts_us: u64,
+        device_gen: u64,
+        backing: DecodedFrameBacking,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            layout,
+            color_space,
+            color_range,
+            yuvj_normalized: false,
+            pts_us,
+            frame_seq: None,
+            stream_gen: 0,
+            device_gen,
+            backing,
+        }
     }
 
     /// Normalize raw pixel format (`YUVJ*` -> canonical + `ColorRange::Full`),
@@ -484,14 +1264,15 @@ impl DecodedVideoFrame {
             yuvj_normalized: spec.yuvj_normalized,
             pts_us,
             frame_seq: None,
-            planes,
-            strides,
+            stream_gen: 0,
+            device_gen: 0,
+            backing: DecodedFrameBacking::Cpu { planes, strides },
         })
     }
 
     /// Convert this decoded frame into tightly packed 32-bit RGBA (`[R, G, B, A]`),
     /// accurately honoring [`ColorRange::Full`] (including normalized `YUVJ*` frames)
-    /// vs [`ColorRange::Limited`] and BT.601 / BT.709 matrix coefficients.
+    /// vs [`ColorRange::Limited`] and BT.601 / BT.709 / BT.2020 matrix coefficients.
     pub fn to_rgba(&self) -> Vec<u8> {
         let w = self.width as usize;
         let h = self.height as usize;
@@ -513,12 +1294,23 @@ impl DecodedVideoFrame {
         let h = self.height as usize;
         assert!(dst.len() >= w * h * 4);
 
+        let Some((planes, strides)) = self.cpu_planes() else {
+            // Zero-copy GPU-backed frame: CPU callers receive opaque black instead of panicking.
+            for px in dst[..w * h * 4].chunks_exact_mut(4) {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 255;
+            }
+            return;
+        };
+
         match self.layout {
             PixelLayout::Rgba => {
-                dst[..w * h * 4].copy_from_slice(&self.planes[0][..w * h * 4]);
+                dst[..w * h * 4].copy_from_slice(&planes[0][..w * h * 4]);
             }
             PixelLayout::Bgra => {
-                for (src_px, dst_px) in self.planes[0][..w * h * 4]
+                for (src_px, dst_px) in planes[0][..w * h * 4]
                     .chunks_exact(4)
                     .zip(dst[..w * h * 4].chunks_exact_mut(4))
                 {
@@ -529,12 +1321,12 @@ impl DecodedVideoFrame {
                 }
             }
             PixelLayout::Yuv420p | PixelLayout::Yuv422p | PixelLayout::Yuv444p => {
-                let y_plane = &self.planes[0];
-                let u_plane = &self.planes[1];
-                let v_plane = &self.planes[2];
-                let y_stride = self.strides[0];
-                let u_stride = self.strides[1];
-                let v_stride = self.strides[2];
+                let y_plane = &planes[0];
+                let u_plane = &planes[1];
+                let v_plane = &planes[2];
+                let y_stride = strides[0];
+                let u_stride = strides[1];
+                let v_stride = strides[2];
                 let full_range = self.color_range == ColorRange::Full;
                 let color_space = self.color_space;
 
@@ -567,10 +1359,10 @@ impl DecodedVideoFrame {
                 }
             }
             PixelLayout::Nv12 => {
-                let y_plane = &self.planes[0];
-                let uv_plane = &self.planes[1];
-                let y_stride = self.strides[0];
-                let uv_stride = self.strides[1];
+                let y_plane = &planes[0];
+                let uv_plane = &planes[1];
+                let y_stride = strides[0];
+                let uv_stride = strides[1];
                 let full_range = self.color_range == ColorRange::Full;
                 let color_space = self.color_space;
 
@@ -584,6 +1376,40 @@ impl DecodedVideoFrame {
                         let uv = uv_plane[uv_row + cx];
                         let vv = uv_plane[uv_row + cx + 1];
                         let (r, g, b) = yuv_to_rgb(yv, uv, vv, full_range, color_space);
+                        let o = dst_row + x * 4;
+                        dst[o] = r;
+                        dst[o + 1] = g;
+                        dst[o + 2] = b;
+                        dst[o + 3] = 255;
+                    }
+                }
+            }
+            PixelLayout::P010 => {
+                let y_plane = &planes[0];
+                let uv_plane = &planes[1];
+                let y_stride = strides[0];
+                let uv_stride = strides[1];
+                let full_range = self.color_range == ColorRange::Full;
+                let color_space = self.color_space;
+
+                for y in 0..h {
+                    let y_row = y * y_stride;
+                    let uv_row = (y >> 1) * uv_stride;
+                    let dst_row = y * w * 4;
+                    for x in 0..w {
+                        let yi = y_row + x * 2;
+                        let y16 = u16::from_le_bytes([y_plane[yi], y_plane[yi + 1]]);
+                        let cxi = uv_row + (x >> 1) * 4;
+                        let u16v = u16::from_le_bytes([uv_plane[cxi], uv_plane[cxi + 1]]);
+                        let v16v = u16::from_le_bytes([uv_plane[cxi + 2], uv_plane[cxi + 3]]);
+                        // P010 places the 10-bit sample in the MSBs of each 16-bit word -> >> 8 yields 8-bit.
+                        let (r, g, b) = yuv_to_rgb(
+                            (y16 >> 8) as u8,
+                            (u16v >> 8) as u8,
+                            (v16v >> 8) as u8,
+                            full_range,
+                            color_space,
+                        );
                         let o = dst_row + x * 4;
                         dst[o] = r;
                         dst[o + 1] = g;
@@ -714,6 +1540,33 @@ impl DisplayDecoderExclusions {
             .into_iter()
             .find(|&tier| !self.is_excluded(codec, tier))
     }
+
+    /// Clear exclusions for one specific tier across all codecs (e.g. after Windows
+    /// `DXGI_ERROR_DEVICE_REMOVED` when a fresh `GpuDecodeContext` is rebound).
+    pub fn clear_tier(&mut self, tier: DecoderTier) {
+        match tier {
+            DecoderTier::VramHw => {
+                self.h264_vram = false;
+                self.h265_vram = false;
+                self.vp9_vram = false;
+                self.av1_vram = false;
+                self.i444_vram = false;
+            }
+            DecoderTier::RamHw => {
+                self.h264_ram_hw = false;
+                self.h265_ram_hw = false;
+                self.vp9_ram_hw = false;
+                self.av1_ram_hw = false;
+                self.i444_ram_hw = false;
+            }
+            DecoderTier::RamSw => {
+                self.h264_ram_sw = false;
+                self.h265_ram_sw = false;
+                self.vp9_ram_sw = false;
+                self.av1_ram_sw = false;
+            }
+        }
+    }
 }
 
 /// Abstract single-codec video decoder backend.
@@ -742,26 +1595,29 @@ pub trait DecoderFactory: Send + Sync {
         codec: VideoCodec,
         tier: DecoderTier,
     ) -> Result<Box<dyn VideoDecoderBackend>, DecodeError>;
+
+    /// Rebind the factory's underlying GPU device context (e.g., Windows `DEVICE_REMOVED`).
+    fn rebind_gpu_context(&mut self, _new_ctx: GpuDecodeContext) {}
 }
 
-/// Bitstream VUI color metadata parsed from an H.264 SPS NAL unit (ISO/IEC 14496-10 Annex E).
+/// Bitstream VUI color metadata parsed from an H.264/HEVC SPS NAL unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitstreamColorMeta {
     pub color_space: ColorSpace,
     pub color_range: ColorRange,
 }
 
-struct RbspBitReader<'a> {
+pub(crate) struct RbspBitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
 }
 
 impl<'a> RbspBitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
 
-    fn read_bit(&mut self) -> Option<u32> {
+    pub(crate) fn read_bit(&mut self) -> Option<u32> {
         let byte_idx = self.bit_pos / 8;
         if byte_idx >= self.data.len() {
             return None;
@@ -771,7 +1627,7 @@ impl<'a> RbspBitReader<'a> {
         Some(((self.data[byte_idx] >> bit_offset) & 1) as u32)
     }
 
-    fn read_bits(&mut self, n: usize) -> Option<u32> {
+    pub(crate) fn read_bits(&mut self, n: usize) -> Option<u32> {
         if n > 32 {
             return None;
         }
@@ -782,7 +1638,7 @@ impl<'a> RbspBitReader<'a> {
         Some(val)
     }
 
-    fn read_ue(&mut self) -> Option<u32> {
+    pub(crate) fn read_ue(&mut self) -> Option<u32> {
         let mut leading_zeros = 0usize;
         while self.read_bit()? == 0 {
             leading_zeros += 1;
@@ -797,7 +1653,7 @@ impl<'a> RbspBitReader<'a> {
         ((1u32 << leading_zeros) - 1).checked_add(suffix)
     }
 
-    fn read_se(&mut self) -> Option<i32> {
+    pub(crate) fn read_se(&mut self) -> Option<i32> {
         let code = self.read_ue()?;
         let mag = (code as i64 + 1) / 2;
         let signed = if (code & 1) == 1 { mag } else { -mag };
@@ -818,7 +1674,7 @@ impl<'a> RbspBitReader<'a> {
     }
 }
 
-fn nal_to_rbsp(nal_body: &[u8]) -> Vec<u8> {
+pub(crate) fn nal_to_rbsp(nal_body: &[u8]) -> Vec<u8> {
     let mut rbsp = Vec::with_capacity(nal_body.len());
     let mut zeros = 0u8;
     for &b in nal_body {
@@ -1376,13 +2232,13 @@ pub fn decoded_frame_from_nv12_planes_cropped(
 /// Raw-pointer plane descriptor for native OS GPU/CPU surface extraction without
 /// forming a single slice over uninitialized or inaccessible inter-row padding.
 #[derive(Debug, Clone, Copy)]
-struct RawPlanePtr {
-    base_ptr: *const u8,
-    stride: usize,
+pub(crate) struct RawPlanePtr {
+    pub(crate) base_ptr: *const u8,
+    pub(crate) stride: usize,
     /// Optional total addressable rows in this plane (when known from OS API).
-    plane_rows: Option<usize>,
+    pub(crate) plane_rows: Option<usize>,
     /// Optional total addressable bytes starting at `base_ptr` (when known from OS API).
-    byte_limit: Option<usize>,
+    pub(crate) byte_limit: Option<usize>,
 }
 
 /// Normalize `raw_format` (`YUVJ*` -> canonical + `ColorRange::Full`), validate every
@@ -1396,7 +2252,7 @@ struct RawPlanePtr {
 /// bytes (`row_bytes..stride`) and bytes outside the cropped window are NEVER read or
 /// materialized into a Rust slice.
 #[allow(clippy::too_many_arguments)]
-unsafe fn decoded_frame_from_raw_plane_ptrs_cropped(
+pub(crate) unsafe fn decoded_frame_from_raw_plane_ptrs_cropped(
     raw_format: RawPixelFormat,
     color_space: ColorSpace,
     declared_range: ColorRange,
@@ -1422,7 +2278,9 @@ unsafe fn decoded_frame_from_raw_plane_ptrs_cropped(
     }
 
     let (cx, cy) = match spec.layout {
-        PixelLayout::Yuv420p | PixelLayout::Nv12 => ((crop_x & !1) as usize, (crop_y & !1) as usize),
+        PixelLayout::Yuv420p | PixelLayout::Nv12 | PixelLayout::P010 => {
+            ((crop_x & !1) as usize, (crop_y & !1) as usize)
+        }
         PixelLayout::Yuv422p => ((crop_x & !1) as usize, crop_y as usize),
         PixelLayout::Yuv444p | PixelLayout::Rgba | PixelLayout::Bgra => {
             (crop_x as usize, crop_y as usize)
@@ -1448,6 +2306,8 @@ unsafe fn decoded_frame_from_raw_plane_ptrs_cropped(
             (PixelLayout::Yuv444p, _) => (cx, cy),
             (PixelLayout::Nv12, 0) => (cx, cy),
             (PixelLayout::Nv12, _) => (cx, cy / 2),
+            (PixelLayout::P010, 0) => (cx.checked_mul(2).ok_or_else(|| make_err(0))?, cy),
+            (PixelLayout::P010, _) => (cx.checked_mul(2).ok_or_else(|| make_err(0))?, cy / 2),
             (PixelLayout::Rgba | PixelLayout::Bgra, _) => {
                 (cx.checked_mul(4).ok_or_else(|| make_err(0))?, cy)
             }
@@ -1524,8 +2384,9 @@ unsafe fn decoded_frame_from_raw_plane_ptrs_cropped(
         yuvj_normalized: spec.yuvj_normalized,
         pts_us,
         frame_seq: None,
-        planes,
-        strides,
+        stream_gen: 0,
+        device_gen: 0,
+        backing: DecodedFrameBacking::Cpu { planes, strides },
     })
 }
 
@@ -1679,11 +2540,12 @@ mod macos_videotoolbox {
     use parking_lot::Mutex;
 
     use super::{
-        BitstreamColorMeta, ColorRange, ColorSpace, DecodeError, DecodedVideoFrame,
-        DecoderBackendId, DecoderTier, H264ParamSetTracker, RawPixelFormat, RawPlanePtr,
+        BitstreamColorMeta, ColorRange, ColorSpace, CvPixelBufferSurface, DecodeError,
+        DecodedFrameBacking, DecodedVideoFrame, DecoderBackendId, DecoderTier, GpuDecodeContext,
+        H264ParamSetTracker, HevcParamSetTracker, PixelLayout, RawPixelFormat, RawPlanePtr,
         SpsColorParseResult, VideoCodec, VideoDecoderBackend, compute_clean_aperture_crop,
         decoded_frame_from_raw_plane_ptrs_cropped, inspect_h264_sps_vui_color,
-        parse_h264_annexb_to_avcc,
+        inspect_hevc_sps_meta, parse_h264_annexb_to_avcc, parse_hevc_annexb_to_hvcc,
     };
 
     type CfTypeRef = *const c_void;
@@ -1704,8 +2566,11 @@ mod macos_videotoolbox {
     type OsType = u32;
 
     const K_CM_VIDEO_CODEC_TYPE_H264: OsType = 0x6176_6331; // 'avc1'
+    const K_CM_VIDEO_CODEC_TYPE_HEVC: OsType = 0x6876_6331; // 'hvc1'
     const K_CV_PIXEL_FORMAT_420V: OsType = 0x3432_3076; // '420v' (NV12 limited)
     const K_CV_PIXEL_FORMAT_420F: OsType = 0x3432_3066; // '420f' (NV12 full)
+    const K_CV_PIXEL_FORMAT_420_10V: OsType = 0x7834_3230; // 'x420' (P010 limited 10-bit biplanar)
+    const K_CV_PIXEL_FORMAT_420_10F: OsType = 0x7866_3230; // 'xf20' (P010 full 10-bit biplanar)
     const K_CV_PIXEL_FORMAT_32BGRA: OsType = 0x4247_5241; // 'BGRA'
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
     const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
@@ -1851,6 +2716,7 @@ mod macos_videotoolbox {
     unsafe extern "C" {
         static kCVPixelBufferPixelFormatTypeKey: CfStringRef;
         static kCVPixelBufferIOSurfacePropertiesKey: CfStringRef;
+        static kCVPixelBufferMetalCompatibilityKey: CfStringRef;
 
         fn CVPixelBufferLockBaseAddress(
             pixel_buffer: CvPixelBufferRef,
@@ -1890,6 +2756,15 @@ mod macos_videotoolbox {
             parameter_set_pointers: *const *const u8,
             parameter_set_sizes: *const usize,
             nal_unit_header_length: c_int,
+            format_description_out: *mut CmVideoFormatDescriptionRef,
+        ) -> OsStatus;
+        fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+            allocator: CfAllocatorRef,
+            parameter_set_count: usize,
+            parameter_set_pointers: *const *const u8,
+            parameter_set_sizes: *const usize,
+            nal_unit_header_length: c_int,
+            extensions: CfDictionaryRef,
             format_description_out: *mut CmVideoFormatDescriptionRef,
         ) -> OsStatus;
         fn CMBlockBufferCreateWithMemoryBlock(
@@ -2017,6 +2892,7 @@ mod macos_videotoolbox {
         color_space: ColorSpace,
         pts_us: u64,
         is_keyframe: bool,
+        emit_zero_copy: bool,
         result: Option<Result<DecodedVideoFrame, DecodeError>>,
     }
 
@@ -2099,11 +2975,67 @@ mod macos_videotoolbox {
                 return;
             }
             let out_pts_us = presentation_time_stamp.to_us().unwrap_or(slot.pts_us);
-            let frame_res = unsafe {
-                extract_cv_pixel_buffer(image_buffer, slot.color_space, out_pts_us)
+            let frame_res = if slot.emit_zero_copy {
+                unsafe { retain_cv_pixel_buffer_zero_copy(image_buffer, slot.color_space, out_pts_us) }
+            } else {
+                unsafe { extract_cv_pixel_buffer(image_buffer, slot.color_space, out_pts_us) }
             };
             slot.result = Some(frame_res);
         }));
+    }
+
+    unsafe fn retain_cv_pixel_buffer_zero_copy(
+        pb: CvPixelBufferRef,
+        color_space: ColorSpace,
+        pts_us: u64,
+    ) -> Result<DecodedVideoFrame, DecodeError> {
+        let pix_fmt = unsafe { CVPixelBufferGetPixelFormatType(pb) };
+        let width = u32::try_from(unsafe { CVPixelBufferGetWidth(pb) }).map_err(|_| {
+            DecodeError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            }
+        })?;
+        let height = u32::try_from(unsafe { CVPixelBufferGetHeight(pb) }).map_err(|_| {
+            DecodeError::InvalidDimensions { width, height: 0 }
+        })?;
+        if width == 0 || height == 0 {
+            return Err(DecodeError::InvalidDimensions { width, height });
+        }
+        let clean_rect = unsafe { CVImageBufferGetCleanRect(pb) };
+        let (layout, color_range, is_10bit, align_even) = match pix_fmt {
+            K_CV_PIXEL_FORMAT_420V => (PixelLayout::Nv12, ColorRange::Limited, false, true),
+            K_CV_PIXEL_FORMAT_420F => (PixelLayout::Nv12, ColorRange::Full, false, true),
+            K_CV_PIXEL_FORMAT_420_10V => (PixelLayout::P010, ColorRange::Limited, true, true),
+            K_CV_PIXEL_FORMAT_420_10F => (PixelLayout::P010, ColorRange::Full, true, true),
+            K_CV_PIXEL_FORMAT_32BGRA => (PixelLayout::Bgra, ColorRange::Full, false, false),
+            other => return Err(DecodeError::UnsupportedPixFmt(other as i32)),
+        };
+        let (crop_x, crop_y, crop_w, crop_h) = compute_clean_aperture_crop(
+            width,
+            height,
+            clean_rect.origin.x,
+            clean_rect.origin.y,
+            clean_rect.size.width,
+            clean_rect.size.height,
+            align_even,
+        );
+        let surf = unsafe {
+            CvPixelBufferSurface::from_borrowed_retain(
+                pb, pix_fmt, width, height, crop_x, crop_y, crop_w, crop_h, is_10bit,
+            )
+        }
+        .ok_or_else(|| DecodeError::HardwareFailure("null CVPixelBufferRef".into()))?;
+        Ok(DecodedVideoFrame::from_gpu_backing(
+            crop_w,
+            crop_h,
+            layout,
+            color_space,
+            color_range,
+            pts_us,
+            0,
+            DecodedFrameBacking::CvPixelBuffer(surf),
+        ))
     }
 
     unsafe fn extract_cv_pixel_buffer(
@@ -2129,12 +3061,15 @@ mod macos_videotoolbox {
         let clean_rect = unsafe { CVImageBufferGetCleanRect(pb) };
 
         match pix_fmt {
-            K_CV_PIXEL_FORMAT_420V | K_CV_PIXEL_FORMAT_420F => {
+            K_CV_PIXEL_FORMAT_420V
+            | K_CV_PIXEL_FORMAT_420F
+            | K_CV_PIXEL_FORMAT_420_10V
+            | K_CV_PIXEL_FORMAT_420_10F => {
                 let is_planar = unsafe { CVPixelBufferIsPlanar(pb) } != 0;
                 let plane_count = unsafe { CVPixelBufferGetPlaneCount(pb) };
                 if !is_planar || plane_count < 2 {
                     return Err(DecodeError::HardwareFailure(format!(
-                        "VideoToolbox NV12 pixel buffer is not biplanar (planar={is_planar}, planes={plane_count})"
+                        "VideoToolbox biplanar pixel buffer invalid (planar={is_planar}, planes={plane_count})"
                     )));
                 }
                 let y_base = unsafe { CVPixelBufferGetBaseAddressOfPlane(pb, 0) } as *const u8;
@@ -2146,7 +3081,7 @@ mod macos_videotoolbox {
 
                 if y_base.is_null() || uv_base.is_null() {
                     return Err(DecodeError::HardwareFailure(
-                        "VideoToolbox NV12 plane base address was null".into(),
+                        "VideoToolbox biplanar plane base address was null".into(),
                     ));
                 }
 
@@ -2159,10 +3094,12 @@ mod macos_videotoolbox {
                     clean_rect.size.height,
                     true,
                 );
-                let color_range = if pix_fmt == K_CV_PIXEL_FORMAT_420F {
-                    ColorRange::Full
-                } else {
-                    ColorRange::Limited
+                let (raw_fmt, color_range) = match pix_fmt {
+                    K_CV_PIXEL_FORMAT_420F => (RawPixelFormat::Nv12, ColorRange::Full),
+                    K_CV_PIXEL_FORMAT_420V => (RawPixelFormat::Nv12, ColorRange::Limited),
+                    K_CV_PIXEL_FORMAT_420_10F => (RawPixelFormat::P010, ColorRange::Full),
+                    K_CV_PIXEL_FORMAT_420_10V => (RawPixelFormat::P010, ColorRange::Limited),
+                    _ => unreachable!(),
                 };
                 let planes = [
                     RawPlanePtr {
@@ -2180,7 +3117,7 @@ mod macos_videotoolbox {
                 ];
                 unsafe {
                     decoded_frame_from_raw_plane_ptrs_cropped(
-                        RawPixelFormat::Nv12,
+                        raw_fmt,
                         color_space,
                         color_range,
                         crop_x,
@@ -2247,10 +3184,243 @@ mod macos_videotoolbox {
         })
     }
 
+    /// Shared VideoToolbox decompression session creator enforcing hardware acceleration,
+    /// `kCVPixelBufferMetalCompatibilityKey = kCFBooleanTrue`, and
+    /// `kCVPixelBufferIOSurfacePropertiesKey = {}`.
+    fn create_vt_session_for_format(
+        format_desc: CfGuard,
+        desired_pix_fmt: i32,
+        emit_zero_copy: bool,
+    ) -> Result<VtSession, DecodeError> {
+        let decoder_spec = create_mutable_cf_dict(2)?;
+        unsafe {
+            CFDictionarySetValue(
+                decoder_spec.as_mut_ptr(),
+                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+                kCFBooleanTrue,
+            );
+            CFDictionarySetValue(
+                decoder_spec.as_mut_ptr(),
+                kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+                kCFBooleanTrue,
+            );
+        }
+
+        let dst_attrs = create_mutable_cf_dict(3)?;
+        let pix_fmt_num_raw = unsafe {
+            CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                (&raw const desired_pix_fmt) as *const c_void,
+            )
+        };
+        let pix_fmt_num = unsafe { CfGuard::from_raw(pix_fmt_num_raw) }.ok_or_else(|| {
+            DecodeError::HardwareFailure("CFNumberCreate returned null".into())
+        })?;
+        let iosurface_props = create_mutable_cf_dict(0)?;
+        unsafe {
+            CFDictionarySetValue(
+                dst_attrs.as_mut_ptr(),
+                kCVPixelBufferPixelFormatTypeKey,
+                pix_fmt_num.as_ptr(),
+            );
+            CFDictionarySetValue(
+                dst_attrs.as_mut_ptr(),
+                kCVPixelBufferIOSurfacePropertiesKey,
+                iosurface_props.as_ptr(),
+            );
+            CFDictionarySetValue(
+                dst_attrs.as_mut_ptr(),
+                kCVPixelBufferMetalCompatibilityKey,
+                kCFBooleanTrue,
+            );
+        }
+
+        let callback_state = Box::into_raw(Box::new(VtCallbackState {
+            slot: Mutex::new(VtCallbackSlot {
+                color_space: ColorSpace::Bt601,
+                pts_us: 0,
+                is_keyframe: false,
+                emit_zero_copy,
+                result: None,
+            }),
+        }));
+        let cb_record = VtDecompressionOutputCallbackRecord {
+            decompression_output_callback: Some(vt_output_callback),
+            decompression_output_ref_con: callback_state as *mut c_void,
+        };
+
+        let mut session_raw: VtDecompressionSessionRef = ptr::null_mut();
+        let create_status = unsafe {
+            VTDecompressionSessionCreate(
+                ptr::null(),
+                format_desc.as_ptr(),
+                decoder_spec.as_ptr(),
+                dst_attrs.as_ptr(),
+                &cb_record,
+                &mut session_raw,
+            )
+        };
+        if create_status != 0 || session_raw.is_null() {
+            unsafe {
+                drop(Box::from_raw(callback_state));
+            }
+            return Err(DecodeError::HardwareFailure(format!(
+                "VTDecompressionSessionCreate failed: OSStatus {create_status}"
+            )));
+        }
+
+        unsafe {
+            let _ = VTSessionSetProperty(
+                session_raw as CfTypeRef,
+                kVTDecompressionPropertyKey_RealTime,
+                kCFBooleanTrue,
+            );
+        }
+
+        Ok(VtSession {
+            session: session_raw,
+            callback_state,
+            format_desc,
+        })
+    }
+
+    fn decode_length_prefixed_on_vt_session(
+        session: &VtSession,
+        sample_bytes: &[u8],
+        pts_us: u64,
+        is_keyframe: bool,
+        vui_color: Option<BitstreamColorMeta>,
+        emit_zero_copy: bool,
+    ) -> Result<Option<DecodedVideoFrame>, DecodeError> {
+        let mut block_raw: CmBlockBufferRef = ptr::null_mut();
+        let bb_status = unsafe {
+            CMBlockBufferCreateWithMemoryBlock(
+                ptr::null(),
+                ptr::null_mut(),
+                sample_bytes.len(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                sample_bytes.len(),
+                K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG,
+                &mut block_raw,
+            )
+        };
+        if bb_status != 0 || block_raw.is_null() {
+            return Err(DecodeError::HardwareFailure(format!(
+                "CMBlockBufferCreateWithMemoryBlock failed: OSStatus {bb_status}"
+            )));
+        }
+        let block_buf = unsafe { CfGuard::from_raw(block_raw as CfTypeRef) }
+            .ok_or_else(|| DecodeError::HardwareFailure("CMBlockBuffer was null".into()))?;
+
+        let rep_status = unsafe {
+            CMBlockBufferReplaceDataBytes(
+                sample_bytes.as_ptr() as *const c_void,
+                block_buf.as_mut_ptr(),
+                0,
+                sample_bytes.len(),
+            )
+        };
+        if rep_status != 0 {
+            return Err(DecodeError::HardwareFailure(format!(
+                "CMBlockBufferReplaceDataBytes failed: OSStatus {rep_status}"
+            )));
+        }
+
+        let timing = CmSampleTimingInfo {
+            duration: CmTime::INVALID,
+            presentation_time_stamp: CmTime::from_us(pts_us),
+            decode_time_stamp: CmTime::INVALID,
+        };
+        let sample_size = sample_bytes.len();
+        let mut sample_raw: CmSampleBufferRef = ptr::null_mut();
+        let sb_status = unsafe {
+            CMSampleBufferCreateReady(
+                ptr::null(),
+                block_buf.as_mut_ptr(),
+                session.format_desc.as_ptr(),
+                1,
+                1,
+                &timing,
+                1,
+                &sample_size,
+                &mut sample_raw,
+            )
+        };
+        if sb_status != 0 || sample_raw.is_null() {
+            return Err(DecodeError::HardwareFailure(format!(
+                "CMSampleBufferCreateReady failed: OSStatus {sb_status}"
+            )));
+        }
+        let sample_buf = unsafe { CfGuard::from_raw(sample_raw as CfTypeRef) }
+            .ok_or_else(|| DecodeError::HardwareFailure("CMSampleBuffer was null".into()))?;
+
+        let color_space = match vui_color {
+            Some(meta) if meta.color_space != ColorSpace::Unspecified => meta.color_space,
+            _ => ColorSpace::Bt601,
+        };
+        {
+            let mut slot = session.callback_state().slot.lock();
+            slot.color_space = color_space;
+            slot.pts_us = pts_us;
+            slot.is_keyframe = is_keyframe;
+            slot.emit_zero_copy = emit_zero_copy;
+            slot.result = None;
+        }
+
+        let mut info_flags: u32 = 0;
+        let dec_status = unsafe {
+            VTDecompressionSessionDecodeFrame(
+                session.session,
+                sample_buf.as_mut_ptr(),
+                0,
+                ptr::null_mut(),
+                &mut info_flags,
+            )
+        };
+        if dec_status == K_VT_INVALID_SESSION_ERR {
+            return Err(DecodeError::HardwareFailure(format!(
+                "VideoToolbox session invalidated (OSStatus {dec_status})"
+            )));
+        }
+        if dec_status != 0 {
+            if !is_keyframe
+                && (dec_status == K_VT_VIDEO_DECODER_BAD_DATA_ERR
+                    || dec_status == K_VT_VIDEO_DECODER_MALFUNCTION_ERR)
+            {
+                return Err(DecodeError::RecoverableStreamError(format!(
+                    "VideoToolbox decode error on non-keyframe: OSStatus {dec_status}"
+                )));
+            }
+            return Err(DecodeError::HardwareFailure(format!(
+                "VTDecompressionSessionDecodeFrame failed: OSStatus {dec_status}"
+            )));
+        }
+        if (info_flags & K_VT_DECODE_INFO_ASYNCHRONOUS) != 0 {
+            let wait_rc =
+                unsafe { VTDecompressionSessionWaitForAsynchronousFrames(session.session) };
+            if wait_rc != 0 {
+                return Err(DecodeError::HardwareFailure(format!(
+                    "VTDecompressionSessionWaitForAsynchronousFrames failed: OSStatus {wait_rc}"
+                )));
+            }
+        }
+
+        let out = session.callback_state().slot.lock().result.take();
+        match out {
+            Some(Ok(frame)) => Ok(Some(frame)),
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
+    }
+
     /// Native macOS GPU H.264 decoder backed directly by Apple's `VideoToolbox` framework.
     pub struct VideoToolboxH264Decoder {
         param_sets: H264ParamSetTracker,
         vui_color: Option<BitstreamColorMeta>,
+        emit_zero_copy: bool,
         session: Option<VtSession>,
     }
 
@@ -2265,6 +3435,10 @@ mod macos_videotoolbox {
         }
 
         pub fn new() -> Result<Self, DecodeError> {
+            Self::new_with_gpu_context(&GpuDecodeContext::None)
+        }
+
+        pub fn new_with_gpu_context(gpu_ctx: &GpuDecodeContext) -> Result<Self, DecodeError> {
             if !Self::is_hardware_supported() {
                 return Err(DecodeError::HardwareFailure(
                     "macOS VideoToolbox reports H.264 hardware decode unavailable on this host"
@@ -2274,6 +3448,7 @@ mod macos_videotoolbox {
             Ok(Self {
                 param_sets: H264ParamSetTracker::new(),
                 vui_color: None,
+                emit_zero_copy: matches!(gpu_ctx, GpuDecodeContext::Metal),
                 session: None,
             })
         }
@@ -2283,7 +3458,7 @@ mod macos_videotoolbox {
             let pps_list = self.param_sets.pps_list();
             if sps_list.is_empty() || pps_list.is_empty() {
                 return Err(DecodeError::HardwareFailure(
-                    "cannot create VideoToolbox session without SPS and PPS".into(),
+                    "cannot create VideoToolbox H.264 session without SPS and PPS".into(),
                 ));
             }
 
@@ -2318,99 +3493,11 @@ mod macos_videotoolbox {
                 DecodeError::HardwareFailure("CMVideoFormatDescription output was null".into())
             })?;
 
-            // Hardware decoder specification: enable AND require hardware acceleration so
-            // unsupported profiles cleanly escalate to OpenH264 instead of hidden SW decode.
-            let decoder_spec = create_mutable_cf_dict(2)?;
-            unsafe {
-                CFDictionarySetValue(
-                    decoder_spec.as_mut_ptr(),
-                    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-                    kCFBooleanTrue,
-                );
-                CFDictionarySetValue(
-                    decoder_spec.as_mut_ptr(),
-                    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
-                    kCFBooleanTrue,
-                );
-            }
-
-            // Destination CVPixelBuffer attributes: NV12 full or video range + IOSurface backing.
-            let dst_attrs = create_mutable_cf_dict(2)?;
             let desired_pix_fmt: i32 = match self.vui_color {
                 Some(meta) if meta.color_range == ColorRange::Full => K_CV_PIXEL_FORMAT_420F as i32,
                 _ => K_CV_PIXEL_FORMAT_420V as i32,
             };
-            let pix_fmt_num_raw = unsafe {
-                CFNumberCreate(
-                    ptr::null(),
-                    K_CF_NUMBER_SINT32_TYPE,
-                    (&raw const desired_pix_fmt) as *const c_void,
-                )
-            };
-            let pix_fmt_num = unsafe { CfGuard::from_raw(pix_fmt_num_raw) }.ok_or_else(|| {
-                DecodeError::HardwareFailure("CFNumberCreate returned null".into())
-            })?;
-            let iosurface_props = create_mutable_cf_dict(0)?;
-            unsafe {
-                CFDictionarySetValue(
-                    dst_attrs.as_mut_ptr(),
-                    kCVPixelBufferPixelFormatTypeKey,
-                    pix_fmt_num.as_ptr(),
-                );
-                CFDictionarySetValue(
-                    dst_attrs.as_mut_ptr(),
-                    kCVPixelBufferIOSurfacePropertiesKey,
-                    iosurface_props.as_ptr(),
-                );
-            }
-
-            let callback_state = Box::into_raw(Box::new(VtCallbackState {
-                slot: Mutex::new(VtCallbackSlot {
-                    color_space: ColorSpace::Bt601,
-                    pts_us: 0,
-                    is_keyframe: false,
-                    result: None,
-                }),
-            }));
-            let cb_record = VtDecompressionOutputCallbackRecord {
-                decompression_output_callback: Some(vt_output_callback),
-                decompression_output_ref_con: callback_state as *mut c_void,
-            };
-
-            let mut session_raw: VtDecompressionSessionRef = ptr::null_mut();
-            let create_status = unsafe {
-                VTDecompressionSessionCreate(
-                    ptr::null(),
-                    format_desc.as_ptr(),
-                    decoder_spec.as_ptr(),
-                    dst_attrs.as_ptr(),
-                    &cb_record,
-                    &mut session_raw,
-                )
-            };
-            if create_status != 0 || session_raw.is_null() {
-                unsafe {
-                    drop(Box::from_raw(callback_state));
-                }
-                return Err(DecodeError::HardwareFailure(format!(
-                    "VTDecompressionSessionCreate failed: OSStatus {create_status}"
-                )));
-            }
-
-            // Best-effort low-latency real-time scheduling hint.
-            unsafe {
-                let _ = VTSessionSetProperty(
-                    session_raw as CfTypeRef,
-                    kVTDecompressionPropertyKey_RealTime,
-                    kCFBooleanTrue,
-                );
-            }
-
-            Ok(VtSession {
-                session: session_raw,
-                callback_state,
-                format_desc,
-            })
+            create_vt_session_for_format(format_desc, desired_pix_fmt, self.emit_zero_copy)
         }
 
         fn decode_avcc_on_active_session(
@@ -2422,131 +3509,14 @@ mod macos_videotoolbox {
             let session = self.session.as_ref().ok_or_else(|| {
                 DecodeError::HardwareFailure("VideoToolbox session not initialized".into())
             })?;
-
-            // Create self-owned CMBlockBuffer and copy AVCC bytes in (zero lifetime coupling).
-            let mut block_raw: CmBlockBufferRef = ptr::null_mut();
-            let bb_status = unsafe {
-                CMBlockBufferCreateWithMemoryBlock(
-                    ptr::null(),
-                    ptr::null_mut(),
-                    avcc.len(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    avcc.len(),
-                    K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG,
-                    &mut block_raw,
-                )
-            };
-            if bb_status != 0 || block_raw.is_null() {
-                return Err(DecodeError::HardwareFailure(format!(
-                    "CMBlockBufferCreateWithMemoryBlock failed: OSStatus {bb_status}"
-                )));
-            }
-            let block_buf = unsafe { CfGuard::from_raw(block_raw as CfTypeRef) }.ok_or_else(
-                || DecodeError::HardwareFailure("CMBlockBuffer was null".into()),
-            )?;
-
-            let rep_status = unsafe {
-                CMBlockBufferReplaceDataBytes(
-                    avcc.as_ptr() as *const c_void,
-                    block_buf.as_mut_ptr(),
-                    0,
-                    avcc.len(),
-                )
-            };
-            if rep_status != 0 {
-                return Err(DecodeError::HardwareFailure(format!(
-                    "CMBlockBufferReplaceDataBytes failed: OSStatus {rep_status}"
-                )));
-            }
-
-            let timing = CmSampleTimingInfo {
-                duration: CmTime::INVALID,
-                presentation_time_stamp: CmTime::from_us(pts_us),
-                decode_time_stamp: CmTime::INVALID,
-            };
-            let sample_size = avcc.len();
-            let mut sample_raw: CmSampleBufferRef = ptr::null_mut();
-            let sb_status = unsafe {
-                CMSampleBufferCreateReady(
-                    ptr::null(),
-                    block_buf.as_mut_ptr(),
-                    session.format_desc.as_ptr(),
-                    1,
-                    1,
-                    &timing,
-                    1,
-                    &sample_size,
-                    &mut sample_raw,
-                )
-            };
-            if sb_status != 0 || sample_raw.is_null() {
-                return Err(DecodeError::HardwareFailure(format!(
-                    "CMSampleBufferCreateReady failed: OSStatus {sb_status}"
-                )));
-            }
-            let sample_buf = unsafe { CfGuard::from_raw(sample_raw as CfTypeRef) }.ok_or_else(
-                || DecodeError::HardwareFailure("CMSampleBuffer was null".into()),
-            )?;
-
-            let color_space = match self.vui_color {
-                Some(meta) if meta.color_space != ColorSpace::Unspecified => meta.color_space,
-                _ => ColorSpace::Bt601,
-            };
-            {
-                let mut slot = session.callback_state().slot.lock();
-                slot.color_space = color_space;
-                slot.pts_us = pts_us;
-                slot.is_keyframe = is_keyframe;
-                slot.result = None;
-            }
-
-            let mut info_flags: u32 = 0;
-            // decode_flags = 0 -> synchronous decode (zero async queue lag).
-            let dec_status = unsafe {
-                VTDecompressionSessionDecodeFrame(
-                    session.session,
-                    sample_buf.as_mut_ptr(),
-                    0,
-                    ptr::null_mut(),
-                    &mut info_flags,
-                )
-            };
-            if dec_status == K_VT_INVALID_SESSION_ERR {
-                return Err(DecodeError::HardwareFailure(format!(
-                    "VideoToolbox session invalidated (OSStatus {dec_status})"
-                )));
-            }
-            if dec_status != 0 {
-                if !is_keyframe
-                    && (dec_status == K_VT_VIDEO_DECODER_BAD_DATA_ERR
-                        || dec_status == K_VT_VIDEO_DECODER_MALFUNCTION_ERR)
-                {
-                    return Err(DecodeError::RecoverableStreamError(format!(
-                        "VideoToolbox decode error on non-keyframe: OSStatus {dec_status}"
-                    )));
-                }
-                return Err(DecodeError::HardwareFailure(format!(
-                    "VTDecompressionSessionDecodeFrame failed: OSStatus {dec_status}"
-                )));
-            }
-            if (info_flags & K_VT_DECODE_INFO_ASYNCHRONOUS) != 0 {
-                let wait_rc =
-                    unsafe { VTDecompressionSessionWaitForAsynchronousFrames(session.session) };
-                if wait_rc != 0 {
-                    return Err(DecodeError::HardwareFailure(format!(
-                        "VTDecompressionSessionWaitForAsynchronousFrames failed: OSStatus {wait_rc}"
-                    )));
-                }
-            }
-
-            let out = session.callback_state().slot.lock().result.take();
-            match out {
-                Some(Ok(frame)) => Ok(Some(frame)),
-                Some(Err(err)) => Err(err),
-                None => Ok(None),
-            }
+            decode_length_prefixed_on_vt_session(
+                session,
+                avcc,
+                pts_us,
+                is_keyframe,
+                self.vui_color,
+                self.emit_zero_copy,
+            )
         }
     }
 
@@ -2560,7 +3530,11 @@ mod macos_videotoolbox {
         }
 
         fn tier(&self) -> DecoderTier {
-            DecoderTier::RamHw
+            if self.emit_zero_copy {
+                DecoderTier::VramHw
+            } else {
+                DecoderTier::RamHw
+            }
         }
 
         fn decode(
@@ -2578,7 +3552,6 @@ mod macos_videotoolbox {
             let parsed = parse_h264_annexb_to_avcc(packet)?;
             let ps_update = self.param_sets.update(&parsed);
             if ps_update.ready && (ps_update.changed || self.session.is_none()) {
-                // Mid-stream SPS/PPS resolution or color change: tear down old session first.
                 self.session = None;
                 self.session = Some(self.build_session()?);
             }
@@ -2593,7 +3566,6 @@ mod macos_videotoolbox {
                 Err(DecodeError::HardwareFailure(msg))
                     if effective_kf && msg.contains("invalidated") =>
                 {
-                    // Transparently rebuild invalidated VT session once on a keyframe.
                     self.session = None;
                     self.session = Some(self.build_session()?);
                     self.decode_avcc_on_active_session(&parsed.avcc_sample, pts_us, true)
@@ -2607,10 +3579,180 @@ mod macos_videotoolbox {
             self.vui_color = None;
         }
     }
+
+    /// Native macOS GPU HEVC (H.265) decoder backed by Apple `VideoToolbox` (VPS=32,
+    /// SPS=33, PPS=34, HVCC 4-byte length prefix, IDR/CRA detection, 8-bit NV12 &
+    /// 10-bit P010, Metal zero-copy `CVPixelBuffer` at `VramHw` + `RamHw` fallback).
+    pub struct VideoToolboxHevcDecoder {
+        param_sets: HevcParamSetTracker,
+        vui_color: Option<BitstreamColorMeta>,
+        bit_depth_luma: u8,
+        emit_zero_copy: bool,
+        session: Option<VtSession>,
+    }
+
+    unsafe impl Send for VideoToolboxHevcDecoder {}
+
+    impl VideoToolboxHevcDecoder {
+        pub fn is_hardware_supported() -> bool {
+            unsafe { VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_TYPE_HEVC) != 0 }
+        }
+
+        pub fn new() -> Result<Self, DecodeError> {
+            Self::new_with_gpu_context(&GpuDecodeContext::None)
+        }
+
+        pub fn new_with_gpu_context(gpu_ctx: &GpuDecodeContext) -> Result<Self, DecodeError> {
+            if !Self::is_hardware_supported() {
+                return Err(DecodeError::HardwareFailure(
+                    "macOS VideoToolbox reports HEVC hardware decode unavailable on this host"
+                        .into(),
+                ));
+            }
+            Ok(Self {
+                param_sets: HevcParamSetTracker::new(),
+                vui_color: None,
+                bit_depth_luma: 8,
+                emit_zero_copy: matches!(gpu_ctx, GpuDecodeContext::Metal),
+                session: None,
+            })
+        }
+
+        fn build_session(&self) -> Result<VtSession, DecodeError> {
+            let vps_list = self.param_sets.vps_list();
+            let sps_list = self.param_sets.sps_list();
+            let pps_list = self.param_sets.pps_list();
+            if vps_list.is_empty() || sps_list.is_empty() || pps_list.is_empty() {
+                return Err(DecodeError::HardwareFailure(
+                    "cannot create VideoToolbox HEVC session without VPS, SPS, and PPS".into(),
+                ));
+            }
+
+            let total = vps_list.len() + sps_list.len() + pps_list.len();
+            let mut ptrs: Vec<*const u8> = Vec::with_capacity(total);
+            let mut sizes: Vec<usize> = Vec::with_capacity(total);
+            for ps in vps_list.iter().chain(sps_list.iter()).chain(pps_list.iter()) {
+                ptrs.push(ps.as_ptr());
+                sizes.push(ps.len());
+            }
+
+            let mut fmt_desc_raw: CmVideoFormatDescriptionRef = ptr::null();
+            let status = unsafe {
+                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    ptr::null(),
+                    ptrs.len(),
+                    ptrs.as_ptr(),
+                    sizes.as_ptr(),
+                    4,
+                    ptr::null(),
+                    &mut fmt_desc_raw,
+                )
+            };
+            if status != 0 {
+                return Err(DecodeError::HardwareFailure(format!(
+                    "CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: OSStatus {status}"
+                )));
+            }
+            let format_desc = unsafe { CfGuard::from_raw(fmt_desc_raw) }.ok_or_else(|| {
+                DecodeError::HardwareFailure("CMVideoFormatDescription(HEVC) output was null".into())
+            })?;
+
+            let is_full = self
+                .vui_color
+                .is_some_and(|m| m.color_range == ColorRange::Full);
+            let desired_pix_fmt: i32 = match (self.bit_depth_luma > 8, is_full) {
+                (true, true) => K_CV_PIXEL_FORMAT_420_10F as i32,
+                (true, false) => K_CV_PIXEL_FORMAT_420_10V as i32,
+                (false, true) => K_CV_PIXEL_FORMAT_420F as i32,
+                (false, false) => K_CV_PIXEL_FORMAT_420V as i32,
+            };
+            create_vt_session_for_format(format_desc, desired_pix_fmt, self.emit_zero_copy)
+        }
+    }
+
+    impl VideoDecoderBackend for VideoToolboxHevcDecoder {
+        fn backend_id(&self) -> DecoderBackendId {
+            DecoderBackendId::VideoToolbox
+        }
+
+        fn codec(&self) -> VideoCodec {
+            VideoCodec::H265
+        }
+
+        fn tier(&self) -> DecoderTier {
+            if self.emit_zero_copy {
+                DecoderTier::VramHw
+            } else {
+                DecoderTier::RamHw
+            }
+        }
+
+        fn decode(
+            &mut self,
+            packet: &[u8],
+            pts_us: u64,
+            is_keyframe: bool,
+        ) -> Result<Option<DecodedVideoFrame>, DecodeError> {
+            let mut bit_depth_changed = false;
+            if let Some(meta) = inspect_hevc_sps_meta(packet) {
+                self.vui_color = meta.vui_color;
+                if meta.bit_depth_luma != self.bit_depth_luma {
+                    self.bit_depth_luma = meta.bit_depth_luma;
+                    bit_depth_changed = true;
+                }
+            }
+
+            let parsed = parse_hevc_annexb_to_hvcc(packet)?;
+            let ps_update = self.param_sets.update(&parsed);
+            if ps_update.ready && (ps_update.changed || bit_depth_changed || self.session.is_none())
+            {
+                self.session = None;
+                self.session = Some(self.build_session()?);
+            }
+
+            if !parsed.has_vcl || parsed.hvcc_sample.is_empty() || self.session.is_none() {
+                return Ok(None);
+            }
+
+            let effective_kf = is_keyframe || parsed.has_idr_or_cra;
+            let session = self.session.as_ref().expect("session checked above");
+            match decode_length_prefixed_on_vt_session(
+                session,
+                &parsed.hvcc_sample,
+                pts_us,
+                effective_kf,
+                self.vui_color,
+                self.emit_zero_copy,
+            ) {
+                Ok(frame) => Ok(frame),
+                Err(DecodeError::HardwareFailure(msg))
+                    if effective_kf && msg.contains("invalidated") =>
+                {
+                    self.session = None;
+                    self.session = Some(self.build_session()?);
+                    let fresh = self.session.as_ref().expect("rebuilt session");
+                    decode_length_prefixed_on_vt_session(
+                        fresh,
+                        &parsed.hvcc_sample,
+                        pts_us,
+                        true,
+                        self.vui_color,
+                        self.emit_zero_copy,
+                    )
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        fn reset(&mut self) {
+            self.session = None;
+            self.vui_color = None;
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use macos_videotoolbox::VideoToolboxH264Decoder;
+pub use macos_videotoolbox::{VideoToolboxH264Decoder, VideoToolboxHevcDecoder};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Windows x64 Native GPU H.264 Decoder (Media Foundation + D3D11/DXVA MFT FFI)
@@ -2620,14 +3762,19 @@ pub use macos_videotoolbox::VideoToolboxH264Decoder;
 mod windows_mf {
     use std::ffi::{CStr, c_char, c_void};
     use std::ptr;
-    use std::sync::mpsc;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, mpsc};
     use std::thread;
+    use std::time::{Duration, Instant};
 
+    use super::win_gpu_handles::D3d11PoolSlotState;
     use super::{
-        BitstreamColorMeta, ColorRange, ColorSpace, DecodeError, DecodedVideoFrame,
-        DecoderBackendId, DecoderTier, RawPixelFormat, RawPlanePtr, SpsColorParseResult,
-        VideoCodec, VideoDecoderBackend, decoded_frame_from_nv12_planes_cropped,
-        decoded_frame_from_raw_plane_ptrs_cropped, inspect_h264_sps_vui_color,
+        BitstreamColorMeta, ColorRange, ColorSpace, D3d11DeviceRef, D3d11QueryRef,
+        D3d11SurfaceLease, D3d11TextureRef, DecodeError, DecodedFrameBacking, DecodedVideoFrame,
+        DecoderBackendId, DecoderTier, GpuDecodeContext, HevcParamSetTracker, PixelLayout,
+        RawPixelFormat, RawPlanePtr, SpsColorParseResult, VideoCodec, VideoDecoderBackend,
+        decoded_frame_from_nv12_planes_cropped, decoded_frame_from_raw_plane_ptrs_cropped,
+        inspect_h264_sps_vui_color, inspect_hevc_sps_meta, parse_hevc_annexb_to_hvcc,
     };
 
     type HResult = i32;
@@ -2667,6 +3814,15 @@ mod windows_mf {
     const D3D_FEATURE_LEVEL_11_0: i32 = 0xB000;
     const D3D_FEATURE_LEVEL_10_1: i32 = 0xA100;
     const D3D_FEATURE_LEVEL_10_0: i32 = 0xA000;
+    const D3D11_USAGE_DEFAULT: u32 = 0;
+    const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
+    const D3D11_QUERY_EVENT: u32 = 0;
+    const D3D11_ASYNC_GETDATA_DONOTFLUSH: u32 = 0x1;
+    const DXGI_FORMAT_NV12: u32 = 103;
+    const DXGI_FORMAT_P010: u32 = 104;
+    const D3D11_TEXTURE_POOL_SLOTS: usize = 4;
+    const MFT_ENUM_FLAG_HARDWARE: u32 = 4;
+    const MFT_ENUM_FLAG_SORTANDFILTER: u32 = 64;
 
     const MF_NOMINAL_RANGE_0_255: u32 = 1;
     const MF_NOMINAL_RANGE_16_235: u32 = 2;
@@ -2695,14 +3851,20 @@ mod windows_mf {
     }
 
     const CLSID_CMSH264_DECODER_MFT: Guid = Guid::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+    const MFT_CATEGORY_VIDEO_DECODER: Guid =
+        Guid::from_u128(0xd6c02d4b_6833_45b4_971a_05a4b04bab91);
     const IID_IMF_TRANSFORM: Guid = Guid::from_u128(0xbf94c121_5b05_4e6f_8000_ba598961414d);
     const IID_IMF_2D_BUFFER: Guid = Guid::from_u128(0x7dc9d5f9_9ed9_44ec_9bbf_0600bb589fbb);
     const IID_IMF_2D_BUFFER2: Guid = Guid::from_u128(0x33ae5ea6_4316_436f_8ddd_d73d22f829ec);
+    const IID_IMF_DXGI_BUFFER: Guid = Guid::from_u128(0xe7174cfa_1c9e_48b1_8866_626226bfc258);
+    const IID_ID3D11_TEXTURE2D: Guid = Guid::from_u128(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
     const IID_ID3D11_MULTITHREAD: Guid = Guid::from_u128(0x9b7e4e00_342c_4106_a19f_4f2704f689f0);
 
     const MF_MEDIA_TYPE_VIDEO: Guid = Guid::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
     const MF_VIDEO_FORMAT_H264: Guid = Guid::from_u128(0x34363248_0000_0010_8000_00aa00389b71);
+    const MF_VIDEO_FORMAT_HEVC: Guid = Guid::from_u128(0x43564548_0000_0010_8000_00aa00389b71);
     const MF_VIDEO_FORMAT_NV12: Guid = Guid::from_u128(0x3231564e_0000_0010_8000_00aa00389b71);
+    const MF_VIDEO_FORMAT_P010: Guid = Guid::from_u128(0x30313050_0000_0010_8000_00aa00389b71);
     const MF_MT_MAJOR_TYPE: Guid = Guid::from_u128(0x48eba18e_f8c9_4687_bf11_0a74c9f96a8f);
     const MF_MT_SUBTYPE: Guid = Guid::from_u128(0xf7e34c9a_42e8_4714_b74b_cb29d72c35e5);
     const MF_MT_FRAME_SIZE: Guid = Guid::from_u128(0x1652c33d_d6b2_4012_b834_72030849a37d);
@@ -2916,6 +4078,63 @@ mod windows_mf {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MftRegisterTypeInfo {
+        guid_major_type: Guid,
+        guid_subtype: Guid,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DxgiSampleDesc {
+        count: u32,
+        quality: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct D3d11Texture2DDesc {
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        array_size: u32,
+        format: u32,
+        sample_desc: DxgiSampleDesc,
+        usage: u32,
+        bind_flags: u32,
+        cpu_access_flags: u32,
+        misc_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct D3d11QueryDesc {
+        query: u32,
+        misc_flags: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct IMFDXGIBufferVtbl {
+        base: IUnknownVtbl,
+        get_resource:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+        get_subresource_index: unsafe extern "system" fn(*mut c_void, *mut u32) -> HResult,
+        _get_unknown: usize,
+        _set_unknown: usize,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct IMFActivateVtbl {
+        base: IMFAttributesVtbl,
+        activate_object:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+        shutdown_object: unsafe extern "system" fn(*mut c_void) -> HResult,
+        _detach_object: usize,
+    }
+
+    #[repr(C)]
     #[allow(dead_code)]
     struct ID3D11MultithreadVtbl {
         base: IUnknownVtbl,
@@ -2927,6 +4146,7 @@ mod windows_mf {
 
     type FnCoInitializeEx = unsafe extern "system" fn(*mut c_void, u32) -> HResult;
     type FnCoUninitialize = unsafe extern "system" fn();
+    type FnCoTaskMemFree = unsafe extern "system" fn(*mut c_void);
     type FnCoCreateInstance = unsafe extern "system" fn(
         *const Guid,
         *mut c_void,
@@ -2941,6 +4161,14 @@ mod windows_mf {
     type FnMfCreateSample = unsafe extern "system" fn(*mut *mut c_void) -> HResult;
     type FnMfCreateDxgiDeviceManager =
         unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HResult;
+    type FnMftEnumEx = unsafe extern "system" fn(
+        Guid,
+        u32,
+        *const MftRegisterTypeInfo,
+        *const MftRegisterTypeInfo,
+        *mut *mut *mut c_void,
+        *mut u32,
+    ) -> HResult;
     type FnD3D11CreateDevice = unsafe extern "system" fn(
         *mut c_void,
         i32,
@@ -2953,6 +4181,277 @@ mod windows_mf {
         *mut i32,
         *mut *mut c_void,
     ) -> HResult;
+
+    // Exact verified ID3D11Device & ID3D11DeviceContext vtable slot call helpers.
+    const ID3D11_DEVICE_SLOT_CREATE_TEXTURE2D: usize = 5;
+    const ID3D11_DEVICE_SLOT_CREATE_QUERY: usize = 24;
+    const ID3D11_DEVICE_SLOT_GET_IMMEDIATE_CONTEXT: usize = 40;
+    const ID3D11_CTX_SLOT_END: usize = 28;
+    const ID3D11_CTX_SLOT_GET_DATA: usize = 29;
+    const ID3D11_CTX_SLOT_COPY_SUBRESOURCE_REGION: usize = 46;
+    const ID3D11_CTX_SLOT_FLUSH: usize = 111;
+
+    unsafe fn d3d11_create_texture2d(
+        device: *mut c_void,
+        desc: &D3d11Texture2DDesc,
+    ) -> Result<D3d11TextureRef, DecodeError> {
+        type FnCreateTex = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3d11Texture2DDesc,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HResult;
+        let vtbl = unsafe { *(device as *const *const usize) };
+        let f: FnCreateTex =
+            unsafe { std::mem::transmute(*vtbl.add(ID3D11_DEVICE_SLOT_CREATE_TEXTURE2D)) };
+        let mut raw: *mut c_void = ptr::null_mut();
+        let hr = unsafe { f(device, desc, ptr::null(), &mut raw) };
+        unsafe { D3d11TextureRef::from_owned_raw(raw) }
+            .filter(|_| hr >= 0)
+            .ok_or_else(|| {
+                DecodeError::HardwareFailure(format!(
+                    "ID3D11Device::CreateTexture2D failed: HRESULT 0x{:08x}",
+                    hr as u32
+                ))
+            })
+    }
+
+    unsafe fn d3d11_create_event_query(device: *mut c_void) -> Result<D3d11QueryRef, DecodeError> {
+        type FnCreateQuery = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3d11QueryDesc,
+            *mut *mut c_void,
+        ) -> HResult;
+        let vtbl = unsafe { *(device as *const *const usize) };
+        let f: FnCreateQuery =
+            unsafe { std::mem::transmute(*vtbl.add(ID3D11_DEVICE_SLOT_CREATE_QUERY)) };
+        let desc = D3d11QueryDesc {
+            query: D3D11_QUERY_EVENT,
+            misc_flags: 0,
+        };
+        let mut raw: *mut c_void = ptr::null_mut();
+        let hr = unsafe { f(device, &desc, &mut raw) };
+        unsafe { D3d11QueryRef::from_owned_raw(raw) }
+            .filter(|_| hr >= 0)
+            .ok_or_else(|| {
+                DecodeError::HardwareFailure(format!(
+                    "ID3D11Device::CreateQuery(EVENT) failed: HRESULT 0x{:08x}",
+                    hr as u32
+                ))
+            })
+    }
+
+    unsafe fn d3d11_get_immediate_context(device: *mut c_void) -> Result<ComPtr, DecodeError> {
+        type FnGetCtx = unsafe extern "system" fn(*mut c_void, *mut *mut c_void);
+        let vtbl = unsafe { *(device as *const *const usize) };
+        let f: FnGetCtx =
+            unsafe { std::mem::transmute(*vtbl.add(ID3D11_DEVICE_SLOT_GET_IMMEDIATE_CONTEXT)) };
+        let mut raw: *mut c_void = ptr::null_mut();
+        unsafe { f(device, &mut raw) };
+        unsafe { ComPtr::from_raw(raw) }.ok_or_else(|| {
+            DecodeError::HardwareFailure("ID3D11Device::GetImmediateContext returned null".into())
+        })
+    }
+
+    unsafe fn d3d11_ctx_copy_subresource_region(
+        ctx: *mut c_void,
+        dst_res: *mut c_void,
+        dst_sub: u32,
+        src_res: *mut c_void,
+        src_sub: u32,
+    ) {
+        type FnCopySub = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            u32,
+            *mut c_void,
+            u32,
+            *const c_void,
+        );
+        let vtbl = unsafe { *(ctx as *const *const usize) };
+        let f: FnCopySub =
+            unsafe { std::mem::transmute(*vtbl.add(ID3D11_CTX_SLOT_COPY_SUBRESOURCE_REGION)) };
+        unsafe { f(ctx, dst_res, dst_sub, 0, 0, 0, src_res, src_sub, ptr::null()) };
+    }
+
+    unsafe fn d3d11_ctx_end_query(ctx: *mut c_void, query: *mut c_void) {
+        type FnEnd = unsafe extern "system" fn(*mut c_void, *mut c_void);
+        let vtbl = unsafe { *(ctx as *const *const usize) };
+        let f: FnEnd = unsafe { std::mem::transmute(*vtbl.add(ID3D11_CTX_SLOT_END)) };
+        unsafe { f(ctx, query) };
+    }
+
+    unsafe fn d3d11_ctx_poll_event_query(ctx: *mut c_void, query: *mut c_void) -> bool {
+        type FnGetData =
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> HResult;
+        let vtbl = unsafe { *(ctx as *const *const usize) };
+        let f: FnGetData = unsafe { std::mem::transmute(*vtbl.add(ID3D11_CTX_SLOT_GET_DATA)) };
+        let mut done: Bool32 = 0;
+        let hr = unsafe {
+            f(
+                ctx,
+                query,
+                (&raw mut done) as *mut c_void,
+                std::mem::size_of::<Bool32>() as u32,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH,
+            )
+        };
+        hr == S_OK && done != 0
+    }
+
+    unsafe fn d3d11_ctx_flush(ctx: *mut c_void) {
+        type FnFlush = unsafe extern "system" fn(*mut c_void);
+        let vtbl = unsafe { *(ctx as *const *const usize) };
+        let f: FnFlush = unsafe { std::mem::transmute(*vtbl.add(ID3D11_CTX_SLOT_FLUSH)) };
+        unsafe { f(ctx) };
+    }
+
+    struct D3d11PoolSlot {
+        texture: D3d11TextureRef,
+        copy_done_query: D3d11QueryRef,
+        state: Arc<D3d11PoolSlotState>,
+    }
+
+    /// 4-slot D3D11 VRAM texture pool (`DXGI_FORMAT_NV12` / `DXGI_FORMAT_P010`,
+    /// `D3D11_BIND_SHADER_RESOURCE`, `D3D11_USAGE_DEFAULT`) synchronizing decoder
+    /// `CopySubresourceRegion` + `Flush()` and presenter `render_done_query` fences.
+    struct D3d11TexturePool {
+        spec: Option<(u32, u32, u32)>,
+        slots: Vec<D3d11PoolSlot>,
+        cursor: usize,
+    }
+
+    impl D3d11TexturePool {
+        fn new() -> Self {
+            Self {
+                spec: None,
+                slots: Vec::with_capacity(D3D11_TEXTURE_POOL_SLOTS),
+                cursor: 0,
+            }
+        }
+
+        fn ensure_allocated(
+            &mut self,
+            device: *mut c_void,
+            width: u32,
+            height: u32,
+            dxgi_format: u32,
+        ) -> Result<(), DecodeError> {
+            let wanted = (width, height, dxgi_format);
+            if self.spec == Some(wanted) && self.slots.len() == D3D11_TEXTURE_POOL_SLOTS {
+                return Ok(());
+            }
+            let desc = D3d11Texture2DDesc {
+                width,
+                height,
+                mip_levels: 1,
+                array_size: 1,
+                format: dxgi_format,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: D3D11_BIND_SHADER_RESOURCE,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut fresh = Vec::with_capacity(D3D11_TEXTURE_POOL_SLOTS);
+            for _ in 0..D3D11_TEXTURE_POOL_SLOTS {
+                let texture = unsafe { d3d11_create_texture2d(device, &desc)? };
+                let copy_done_query = unsafe { d3d11_create_event_query(device)? };
+                fresh.push(D3d11PoolSlot {
+                    texture,
+                    copy_done_query,
+                    state: Arc::new(D3d11PoolSlotState::new()),
+                });
+            }
+            self.slots = fresh;
+            self.spec = Some(wanted);
+            self.cursor = 0;
+            Ok(())
+        }
+
+        /// Acquire a free pool slot whose presenter lease is dropped AND whose optional
+        /// GPU `render_done_query` has completed. Caller must hold `copy_lock` while
+        /// polling `ctx` and performing `CopySubresourceRegion`.
+        fn acquire_slot(
+            &mut self,
+            ctx: *mut c_void,
+            copy_lock: &parking_lot::Mutex<()>,
+        ) -> Result<usize, DecodeError> {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            loop {
+                for step in 0..self.slots.len() {
+                    let idx = (self.cursor + step) % self.slots.len();
+                    let slot = &self.slots[idx];
+                    if slot.state.in_use.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let maybe_render_q = slot.state.render_done_query.lock().clone();
+                    if let Some(rq) = maybe_render_q {
+                        let ready = {
+                            let _g = copy_lock.lock();
+                            unsafe { d3d11_ctx_poll_event_query(ctx, rq.raw_ptr()) }
+                        };
+                        if !ready {
+                            continue;
+                        }
+                        *slot.state.render_done_query.lock() = None;
+                    }
+                    slot.state.in_use.store(true, Ordering::Release);
+                    self.cursor = (idx + 1) % self.slots.len();
+                    return Ok(idx);
+                }
+                if Instant::now() >= deadline {
+                    return Err(DecodeError::HardwareFailure(
+                        "D3d11TexturePool exhausted (all 4 VRAM slots held by presenter)".into(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    struct MftActivateListGuard {
+        ptr: *mut *mut c_void,
+        count: u32,
+        co_task_mem_free: FnCoTaskMemFree,
+    }
+
+    impl Drop for MftActivateListGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    for i in 0..self.count as usize {
+                        let item = *self.ptr.add(i);
+                        if !item.is_null() {
+                            let vtbl = *(item as *const *const IUnknownVtbl);
+                            ((*vtbl).release)(item);
+                        }
+                    }
+                    (self.co_task_mem_free)(self.ptr as *mut c_void);
+                }
+                self.ptr = ptr::null_mut();
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MfCodecKind {
+        H264,
+        Hevc,
+    }
+
+    #[derive(Clone)]
+    struct SharedWinD3d11 {
+        device: D3d11DeviceRef,
+        copy_lock: Arc<parking_lot::Mutex<()>>,
+        device_gen: u64,
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -3082,25 +4581,33 @@ mod windows_mf {
         }
     }
 
-    /// Worker-thread-owned Media Foundation + D3D11/DXVA decoder state.
+    /// Worker-thread-owned Media Foundation + D3D11/DXVA decoder state (H.264 & HEVC,
+    /// supporting both zero-copy `VramHw` 4-slot `D3d11TexturePool` and `RamHw` fallback).
     ///
     /// Field declaration order enforces strict reverse-dependency teardown:
-    /// `mft` -> `dxgi_mgr`/`d3d11` -> `MFShutdown` -> `CoUninitialize` -> `FreeLibrary`.
+    /// `tex_pool` -> `mft` -> `dxgi_mgr` -> `d3d11_ctx`/`d3d11_dev` -> `MFShutdown` ->
+    /// `CoUninitialize` -> `FreeLibrary`.
     struct MfWorkerState {
+        tex_pool: D3d11TexturePool,
         mft: ComPtr,
         _dxgi_mgr: ComPtr,
-        _d3d11_ctx: Option<ComPtr>,
-        _d3d11_dev: ComPtr,
+        d3d11_ctx: Option<ComPtr>,
+        _owned_d3d11_dev: Option<ComPtr>,
+        shared_d3d11: Option<SharedWinD3d11>,
         _mf_guard: MfStartupGuard,
         _com_guard: ComInitGuard,
         _d3d11_dll: DllGuard,
         _mfplat_dll: DllGuard,
         _ole32_dll: DllGuard,
 
+        codec: MfCodecKind,
         mf_create_memory_buffer: FnMfCreateMemoryBuffer,
         mf_create_sample: FnMfCreateSample,
 
         out_stream_info: MftOutputStreamInfo,
+        output_dxgi_format: u32,
+        output_is_p010: bool,
+        prefer_p010: bool,
         coded_w: u32,
         coded_h: u32,
         crop_x: u32,
@@ -3111,12 +4618,74 @@ mod windows_mf {
         mf_color_space: ColorSpace,
         mf_color_range: ColorRange,
         vui_color: Option<BitstreamColorMeta>,
+        hevc_param_sets: HevcParamSetTracker,
         last_accepted_pts_us: u64,
         contiguous_scratch: Vec<u8>,
     }
 
     impl MfWorkerState {
-        fn open() -> Result<Self, DecodeError> {
+        fn activate_hevc_hw_mft(
+            mfplat_dll: &DllGuard,
+            ole32_dll: &DllGuard,
+        ) -> Result<ComPtr, DecodeError> {
+            let mft_enum_ex: FnMftEnumEx =
+                unsafe { std::mem::transmute(mfplat_dll.sym_raw(c"MFTEnumEx")?) };
+            let co_task_mem_free: FnCoTaskMemFree =
+                unsafe { std::mem::transmute(ole32_dll.sym_raw(c"CoTaskMemFree")?) };
+
+            let in_type = MftRegisterTypeInfo {
+                guid_major_type: MF_MEDIA_TYPE_VIDEO,
+                guid_subtype: MF_VIDEO_FORMAT_HEVC,
+            };
+            let mut activates: *mut *mut c_void = ptr::null_mut();
+            let mut count: u32 = 0;
+            let hr = unsafe {
+                mft_enum_ex(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                    &in_type,
+                    ptr::null(),
+                    &mut activates,
+                    &mut count,
+                )
+            };
+            let _guard = MftActivateListGuard {
+                ptr: activates,
+                count,
+                co_task_mem_free,
+            };
+            if hr < 0 || activates.is_null() || count == 0 {
+                return Err(DecodeError::HardwareFailure(format!(
+                    "MFTEnumEx found no hardware HEVC video decoder MFT (HRESULT 0x{:08x}, count={count})",
+                    hr as u32
+                )));
+            }
+
+            for i in 0..count as usize {
+                let act = unsafe { *activates.add(i) };
+                if act.is_null() {
+                    continue;
+                }
+                let mut mft_raw: *mut c_void = ptr::null_mut();
+                let avtbl = unsafe { *(act as *const *const IMFActivateVtbl) };
+                let hr_act =
+                    unsafe { ((*avtbl).activate_object)(act, &IID_IMF_TRANSFORM, &mut mft_raw) };
+                if hr_act >= 0
+                    && let Some(mft) = unsafe { ComPtr::from_raw(mft_raw) }
+                {
+                    return Ok(mft);
+                }
+            }
+
+            Err(DecodeError::HardwareFailure(
+                "MFTEnumEx returned hardware HEVC MFTs, but ActivateObject failed for all".into(),
+            ))
+        }
+
+        fn open(
+            codec: MfCodecKind,
+            shared_d3d11: Option<SharedWinD3d11>,
+        ) -> Result<Self, DecodeError> {
             let ole32_dll = DllGuard::load(c"ole32.dll")?;
             let mfplat_dll = DllGuard::load(c"mfplat.dll")?;
             let d3d11_dll = DllGuard::load(c"d3d11.dll")?;
@@ -3173,51 +4742,68 @@ mod windows_mf {
                 shutdown: mf_shutdown,
             };
 
-            // Create hardware D3D11 video device + multithread protection + DXGI manager
-            // BEFORE instantiating `mft` so even early-error stack unwinding releases COM
-            // objects strictly in reverse dependency order (`mft` -> `dxgi_mgr` -> `d3d11`
-            // -> `MFShutdown` -> `CoUninitialize` -> `FreeLibrary`).
-            let feature_levels = [
-                D3D_FEATURE_LEVEL_11_1,
-                D3D_FEATURE_LEVEL_11_0,
-                D3D_FEATURE_LEVEL_10_1,
-                D3D_FEATURE_LEVEL_10_0,
-            ];
-            let mut dev_raw: *mut c_void = ptr::null_mut();
-            let mut ctx_raw: *mut c_void = ptr::null_mut();
-            let mut actual_level: i32 = 0;
-            let hr_d3d = unsafe {
-                d3d11_create_device(
-                    ptr::null_mut(),
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    ptr::null_mut(),
-                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    feature_levels.as_ptr(),
-                    feature_levels.len() as u32,
-                    D3D11_SDK_VERSION,
-                    &mut dev_raw,
-                    &mut actual_level,
-                    &mut ctx_raw,
-                )
-            };
-            let d3d11_dev_opt = unsafe { ComPtr::from_raw(dev_raw) };
-            let d3d11_ctx = unsafe { ComPtr::from_raw(ctx_raw) };
-            if hr_d3d < 0 {
-                return Err(DecodeError::HardwareFailure(format!(
-                    "D3D11CreateDevice(HARDWARE|VIDEO_SUPPORT) failed: HRESULT 0x{:08x}",
-                    hr_d3d as u32
-                )));
-            }
-            let Some(d3d11_dev) = d3d11_dev_opt else {
-                return Err(DecodeError::HardwareFailure(
-                    "D3D11CreateDevice(HARDWARE|VIDEO_SUPPORT) returned null device".into(),
-                ));
+            // Bind either the presenter's shared `ID3D11Device` (`VramHw`) or an isolated
+            // D3D11 video device (`RamHw`).
+            let (active_dev_ptr, owned_d3d11_dev, d3d11_ctx) = if let Some(ref shared) = shared_d3d11
+            {
+                let dev_ptr = shared.device.raw_ptr();
+                let ctx = unsafe { d3d11_get_immediate_context(dev_ptr)? };
+                (dev_ptr, None, Some(ctx))
+            } else {
+                let feature_levels = [
+                    D3D_FEATURE_LEVEL_11_1,
+                    D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_10_1,
+                    D3D_FEATURE_LEVEL_10_0,
+                ];
+                let mut dev_raw: *mut c_void = ptr::null_mut();
+                let mut ctx_raw: *mut c_void = ptr::null_mut();
+                let mut actual_level: i32 = 0;
+                let hr_d3d = unsafe {
+                    d3d11_create_device(
+                        ptr::null_mut(),
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        ptr::null_mut(),
+                        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        feature_levels.as_ptr(),
+                        feature_levels.len() as u32,
+                        D3D11_SDK_VERSION,
+                        &mut dev_raw,
+                        &mut actual_level,
+                        &mut ctx_raw,
+                    )
+                };
+                let d3d11_dev_opt = unsafe { ComPtr::from_raw(dev_raw) };
+                let d3d11_ctx = unsafe { ComPtr::from_raw(ctx_raw) };
+                if hr_d3d < 0 {
+                    return Err(DecodeError::HardwareFailure(format!(
+                        "D3D11CreateDevice(HARDWARE|VIDEO_SUPPORT) failed: HRESULT 0x{:08x}",
+                        hr_d3d as u32
+                    )));
+                }
+                let Some(d3d11_dev) = d3d11_dev_opt else {
+                    return Err(DecodeError::HardwareFailure(
+                        "D3D11CreateDevice(HARDWARE|VIDEO_SUPPORT) returned null device".into(),
+                    ));
+                };
+                let dev_ptr = d3d11_dev.as_ptr();
+                (dev_ptr, Some(d3d11_dev), d3d11_ctx)
             };
 
-            if let Ok(mt) = unsafe { d3d11_dev.query_interface(&IID_ID3D11_MULTITHREAD) } {
-                unsafe {
-                    let mt_vtbl = *(mt.as_ptr() as *const *const ID3D11MultithreadVtbl);
-                    let _ = ((*mt_vtbl).set_multithread_protected)(mt.as_ptr(), 1);
+            // Ensure `ID3D11Multithread` protection is enabled on the active device.
+            {
+                let mut mt_raw: *mut c_void = ptr::null_mut();
+                let vtbl = unsafe { *(active_dev_ptr as *const *const IUnknownVtbl) };
+                let hr_mt = unsafe {
+                    ((*vtbl).query_interface)(active_dev_ptr, &IID_ID3D11_MULTITHREAD, &mut mt_raw)
+                };
+                if hr_mt >= 0
+                    && let Some(mt) = unsafe { ComPtr::from_raw(mt_raw) }
+                {
+                    unsafe {
+                        let mt_vtbl = *(mt.as_ptr() as *const *const ID3D11MultithreadVtbl);
+                        let _ = ((*mt_vtbl).set_multithread_protected)(mt.as_ptr(), 1);
+                    }
                 }
             }
 
@@ -3235,7 +4821,7 @@ mod windows_mf {
 
             let hr_reset = unsafe {
                 let mvtbl = *(dxgi_mgr.as_ptr() as *const *const IMFDXGIDeviceManagerVtbl);
-                ((*mvtbl).reset_device)(dxgi_mgr.as_ptr(), d3d11_dev.as_ptr(), reset_token)
+                ((*mvtbl).reset_device)(dxgi_mgr.as_ptr(), active_dev_ptr, reset_token)
             };
             if hr_reset < 0 {
                 return Err(DecodeError::HardwareFailure(format!(
@@ -3244,26 +4830,30 @@ mod windows_mf {
                 )));
             }
 
-            let mut mft_raw: *mut c_void = ptr::null_mut();
-            let hr_mft = unsafe {
-                co_create(
-                    &CLSID_CMSH264_DECODER_MFT,
-                    ptr::null_mut(),
-                    CLSCTX_INPROC_SERVER,
-                    &IID_IMF_TRANSFORM,
-                    &mut mft_raw,
-                )
+            let mft = match codec {
+                MfCodecKind::H264 => {
+                    let mut mft_raw: *mut c_void = ptr::null_mut();
+                    let hr_mft = unsafe {
+                        co_create(
+                            &CLSID_CMSH264_DECODER_MFT,
+                            ptr::null_mut(),
+                            CLSCTX_INPROC_SERVER,
+                            &IID_IMF_TRANSFORM,
+                            &mut mft_raw,
+                        )
+                    };
+                    unsafe { ComPtr::from_raw(mft_raw) }
+                        .filter(|_| hr_mft >= 0)
+                        .ok_or_else(|| {
+                            DecodeError::HardwareFailure(format!(
+                                "CoCreateInstance(CMSH264DecoderMFT) failed: HRESULT 0x{:08x}",
+                                hr_mft as u32
+                            ))
+                        })?
+                }
+                MfCodecKind::Hevc => Self::activate_hevc_hw_mft(&mfplat_dll, &ole32_dll)?,
             };
-            let mft = unsafe { ComPtr::from_raw(mft_raw) }.filter(|_| hr_mft >= 0).ok_or_else(
-                || {
-                    DecodeError::HardwareFailure(format!(
-                        "CoCreateInstance(CMSH264DecoderMFT) failed: HRESULT 0x{:08x}",
-                        hr_mft as u32
-                    ))
-                },
-            )?;
 
-            // Configure low-latency mode and verify D3D11/DXVA awareness in a narrow scope.
             {
                 let mut attrs_raw: *mut c_void = ptr::null_mut();
                 let hr_attrs = unsafe {
@@ -3290,7 +4880,7 @@ mod windows_mf {
                 }
                 if d3d11_aware == 0 {
                     return Err(DecodeError::HardwareFailure(
-                        "CMSH264DecoderMFT does not advertise MF_SA_D3D11_AWARE".into(),
+                        "MF video decoder MFT does not advertise MF_SA_D3D11_AWARE".into(),
                     ));
                 }
             }
@@ -3310,9 +4900,6 @@ mod windows_mf {
                 )));
             }
 
-            // Configure H.264 Annex-B input media type in an inner block so `in_mt` is
-            // guaranteed to `Release()` BEFORE `state` (owning `MFShutdown` /
-            // `CoUninitialize` / `FreeLibrary`) is ever constructed.
             {
                 let mut in_mt_raw: *mut c_void = ptr::null_mut();
                 let hr_in_mt = unsafe { mf_create_media_type(&mut in_mt_raw) };
@@ -3321,6 +4908,10 @@ mod windows_mf {
                     .ok_or_else(|| {
                         DecodeError::HardwareFailure("MFCreateMediaType(input) failed".into())
                     })?;
+                let in_subtype = match codec {
+                    MfCodecKind::H264 => &MF_VIDEO_FORMAT_H264,
+                    MfCodecKind::Hevc => &MF_VIDEO_FORMAT_HEVC,
+                };
                 unsafe {
                     let avtbl = *(in_mt.as_ptr() as *const *const IMFAttributesVtbl);
                     let hr1 = ((*avtbl).set_guid)(
@@ -3328,21 +4919,17 @@ mod windows_mf {
                         &MF_MT_MAJOR_TYPE,
                         &MF_MEDIA_TYPE_VIDEO,
                     );
-                    let hr2 = ((*avtbl).set_guid)(
-                        in_mt.as_ptr(),
-                        &MF_MT_SUBTYPE,
-                        &MF_VIDEO_FORMAT_H264,
-                    );
+                    let hr2 = ((*avtbl).set_guid)(in_mt.as_ptr(), &MF_MT_SUBTYPE, in_subtype);
                     if hr1 < 0 || hr2 < 0 {
                         return Err(DecodeError::HardwareFailure(
-                            "failed to configure H.264 input IMFMediaType attributes".into(),
+                            "failed to configure input IMFMediaType attributes".into(),
                         ));
                     }
                     let tvtbl = *(mft.as_ptr() as *const *const IMFTransformVtbl);
                     let hr_set = ((*tvtbl).set_input_type)(mft.as_ptr(), 0, in_mt.as_ptr(), 0);
                     if hr_set < 0 {
                         return Err(DecodeError::HardwareFailure(format!(
-                            "IMFTransform::SetInputType(H264) failed: HRESULT 0x{:08x}",
+                            "IMFTransform::SetInputType failed: HRESULT 0x{:08x}",
                             hr_set as u32
                         )));
                     }
@@ -3350,18 +4937,24 @@ mod windows_mf {
             }
 
             let mut state = Self {
+                tex_pool: D3d11TexturePool::new(),
                 mft,
                 _dxgi_mgr: dxgi_mgr,
-                _d3d11_ctx: d3d11_ctx,
-                _d3d11_dev: d3d11_dev,
+                d3d11_ctx,
+                _owned_d3d11_dev: owned_d3d11_dev,
+                shared_d3d11,
                 _mf_guard: mf_guard,
                 _com_guard: com_guard,
                 _d3d11_dll: d3d11_dll,
                 _mfplat_dll: mfplat_dll,
                 _ole32_dll: ole32_dll,
+                codec,
                 mf_create_memory_buffer,
                 mf_create_sample,
                 out_stream_info: MftOutputStreamInfo::default(),
+                output_dxgi_format: DXGI_FORMAT_NV12,
+                output_is_p010: false,
+                prefer_p010: false,
                 coded_w: 0,
                 coded_h: 0,
                 crop_x: 0,
@@ -3372,11 +4965,12 @@ mod windows_mf {
                 mf_color_space: ColorSpace::Unspecified,
                 mf_color_range: ColorRange::Unspecified,
                 vui_color: None,
+                hevc_param_sets: HevcParamSetTracker::new(),
                 last_accepted_pts_us: 0,
                 contiguous_scratch: Vec::new(),
             };
 
-            state.configure_output_nv12()?;
+            state.configure_output_type()?;
             unsafe {
                 let tvtbl = *(state.mft.as_ptr() as *const *const IMFTransformVtbl);
                 let _ = ((*tvtbl).process_message)(
@@ -3393,148 +4987,164 @@ mod windows_mf {
             Ok(state)
         }
 
-        fn configure_output_nv12(&mut self) -> Result<(), DecodeError> {
+        fn configure_output_type(&mut self) -> Result<(), DecodeError> {
             let tvtbl = unsafe { *(self.mft.as_ptr() as *const *const IMFTransformVtbl) };
-            for idx in 0..64u32 {
-                let mut mt_raw: *mut c_void = ptr::null_mut();
-                let hr = unsafe {
-                    ((*tvtbl).get_output_available_type)(self.mft.as_ptr(), 0, idx, &mut mt_raw)
-                };
-                if hr == MF_E_NO_MORE_TYPES {
-                    break;
-                }
-                if hr < 0 {
-                    return Err(DecodeError::HardwareFailure(format!(
-                        "GetOutputAvailableType({idx}) failed: HRESULT 0x{:08x}",
-                        hr as u32
-                    )));
-                }
-                let Some(mt) = (unsafe { ComPtr::from_raw(mt_raw) }) else {
-                    continue;
-                };
-                let mut subtype = Guid::from_u128(0);
-                let avtbl = unsafe { *(mt.as_ptr() as *const *const IMFAttributesVtbl) };
-                let hr_sub = unsafe {
-                    ((*avtbl).get_guid)(mt.as_ptr(), &MF_MT_SUBTYPE, &mut subtype)
-                };
-                if hr_sub < 0 || subtype != MF_VIDEO_FORMAT_NV12 {
-                    continue;
-                }
+            let preferred_order = if self.prefer_p010 {
+                [MF_VIDEO_FORMAT_P010, MF_VIDEO_FORMAT_NV12]
+            } else {
+                [MF_VIDEO_FORMAT_NV12, MF_VIDEO_FORMAT_P010]
+            };
 
-                let hr_set =
-                    unsafe { ((*tvtbl).set_output_type)(self.mft.as_ptr(), 0, mt.as_ptr(), 0) };
-                if hr_set < 0 {
-                    return Err(DecodeError::HardwareFailure(format!(
-                        "SetOutputType(NV12) failed: HRESULT 0x{:08x}",
-                        hr_set as u32
-                    )));
-                }
+            for wanted_subtype in preferred_order {
+                for idx in 0..64u32 {
+                    let mut mt_raw: *mut c_void = ptr::null_mut();
+                    let hr = unsafe {
+                        ((*tvtbl).get_output_available_type)(self.mft.as_ptr(), 0, idx, &mut mt_raw)
+                    };
+                    if hr == MF_E_NO_MORE_TYPES {
+                        break;
+                    }
+                    if hr < 0 {
+                        return Err(DecodeError::HardwareFailure(format!(
+                            "GetOutputAvailableType({idx}) failed: HRESULT 0x{:08x}",
+                            hr as u32
+                        )));
+                    }
+                    let Some(mt) = (unsafe { ComPtr::from_raw(mt_raw) }) else {
+                        continue;
+                    };
+                    let mut subtype = Guid::from_u128(0);
+                    let avtbl = unsafe { *(mt.as_ptr() as *const *const IMFAttributesVtbl) };
+                    let hr_sub =
+                        unsafe { ((*avtbl).get_guid)(mt.as_ptr(), &MF_MT_SUBTYPE, &mut subtype) };
+                    if hr_sub < 0 || subtype != wanted_subtype {
+                        continue;
+                    }
 
-                // Read coded dimensions, optional display aperture crop, default stride, and color.
-                let mut frame_size: u64 = 0;
-                if unsafe {
-                    ((*avtbl).get_uint64)(mt.as_ptr(), &MF_MT_FRAME_SIZE, &mut frame_size)
-                } >= 0
-                {
-                    self.coded_w = (frame_size >> 32) as u32;
-                    self.coded_h = (frame_size & 0xFFFF_FFFF) as u32;
-                }
-                self.crop_x = 0;
-                self.crop_y = 0;
-                self.display_w = self.coded_w;
-                self.display_h = self.coded_h;
+                    let hr_set =
+                        unsafe { ((*tvtbl).set_output_type)(self.mft.as_ptr(), 0, mt.as_ptr(), 0) };
+                    if hr_set < 0 {
+                        continue;
+                    }
 
-                let mut area = MfVideoArea::default();
-                let mut blob_read: u32 = 0;
-                let area_bytes = std::mem::size_of::<MfVideoArea>() as u32;
-                if unsafe {
-                    ((*avtbl).get_blob)(
-                        mt.as_ptr(),
-                        &MF_MT_MINIMUM_DISPLAY_APERTURE,
-                        (&raw mut area) as *mut u8,
-                        area_bytes,
-                        &mut blob_read,
-                    )
-                } >= 0
-                    && blob_read == area_bytes
-                    && area.area.cx > 0
-                    && area.area.cy > 0
-                    && area.offset_x.value >= 0
-                    && area.offset_y.value >= 0
-                {
-                    let ox = area.offset_x.value as u32;
-                    let oy = area.offset_y.value as u32;
-                    let dw = area.area.cx as u32;
-                    let dh = area.area.cy as u32;
-                    if ox.saturating_add(dw) <= self.coded_w
-                        && oy.saturating_add(dh) <= self.coded_h
+                    self.output_is_p010 = subtype == MF_VIDEO_FORMAT_P010;
+                    self.output_dxgi_format = if self.output_is_p010 {
+                        DXGI_FORMAT_P010
+                    } else {
+                        DXGI_FORMAT_NV12
+                    };
+
+                    let mut frame_size: u64 = 0;
+                    if unsafe {
+                        ((*avtbl).get_uint64)(mt.as_ptr(), &MF_MT_FRAME_SIZE, &mut frame_size)
+                    } >= 0
                     {
-                        self.crop_x = ox;
-                        self.crop_y = oy;
-                        self.display_w = dw;
-                        self.display_h = dh;
+                        self.coded_w = (frame_size >> 32) as u32;
+                        self.coded_h = (frame_size & 0xFFFF_FFFF) as u32;
                     }
-                }
+                    self.crop_x = 0;
+                    self.crop_y = 0;
+                    self.display_w = self.coded_w;
+                    self.display_h = self.coded_h;
 
-                let mut raw_stride: u32 = 0;
-                if unsafe {
-                    ((*avtbl).get_uint32)(mt.as_ptr(), &MF_MT_DEFAULT_STRIDE, &mut raw_stride)
-                } >= 0
-                {
-                    let signed = raw_stride as i32;
-                    self.default_stride = signed.unsigned_abs().max(self.coded_w);
-                } else {
-                    self.default_stride = self.coded_w;
-                }
-
-                let mut nominal_range: u32 = 0;
-                self.mf_color_range = if unsafe {
-                    ((*avtbl).get_uint32)(
-                        mt.as_ptr(),
-                        &MF_MT_VIDEO_NOMINAL_RANGE,
-                        &mut nominal_range,
-                    )
-                } >= 0
-                {
-                    match nominal_range {
-                        MF_NOMINAL_RANGE_0_255 => ColorRange::Full,
-                        MF_NOMINAL_RANGE_16_235 => ColorRange::Limited,
-                        _ => ColorRange::Unspecified,
+                    let mut area = MfVideoArea::default();
+                    let mut blob_read: u32 = 0;
+                    let area_bytes = std::mem::size_of::<MfVideoArea>() as u32;
+                    if unsafe {
+                        ((*avtbl).get_blob)(
+                            mt.as_ptr(),
+                            &MF_MT_MINIMUM_DISPLAY_APERTURE,
+                            (&raw mut area) as *mut u8,
+                            area_bytes,
+                            &mut blob_read,
+                        )
+                    } >= 0
+                        && blob_read == area_bytes
+                        && area.area.cx > 0
+                        && area.area.cy > 0
+                        && area.offset_x.value >= 0
+                        && area.offset_y.value >= 0
+                    {
+                        let ox = area.offset_x.value as u32;
+                        let oy = area.offset_y.value as u32;
+                        let dw = area.area.cx as u32;
+                        let dh = area.area.cy as u32;
+                        if ox.saturating_add(dw) <= self.coded_w
+                            && oy.saturating_add(dh) <= self.coded_h
+                        {
+                            self.crop_x = ox;
+                            self.crop_y = oy;
+                            self.display_w = dw;
+                            self.display_h = dh;
+                        }
                     }
-                } else {
-                    ColorRange::Unspecified
-                };
 
-                let mut matrix: u32 = 0;
-                self.mf_color_space = if unsafe {
-                    ((*avtbl).get_uint32)(mt.as_ptr(), &MF_MT_YUV_MATRIX, &mut matrix)
-                } >= 0
-                {
-                    match matrix {
-                        MF_VIDEO_TRANSFER_MATRIX_BT709 => ColorSpace::Bt709,
-                        MF_VIDEO_TRANSFER_MATRIX_BT601 => ColorSpace::Bt601,
-                        MF_VIDEO_TRANSFER_MATRIX_BT2020_10 => ColorSpace::Bt2020,
-                        _ => ColorSpace::Unspecified,
+                    let min_row_bytes = if self.output_is_p010 {
+                        self.coded_w.saturating_mul(2)
+                    } else {
+                        self.coded_w
+                    };
+                    let mut raw_stride: u32 = 0;
+                    if unsafe {
+                        ((*avtbl).get_uint32)(mt.as_ptr(), &MF_MT_DEFAULT_STRIDE, &mut raw_stride)
+                    } >= 0
+                    {
+                        let signed = raw_stride as i32;
+                        self.default_stride = signed.unsigned_abs().max(min_row_bytes);
+                    } else {
+                        self.default_stride = min_row_bytes;
                     }
-                } else {
-                    ColorSpace::Unspecified
-                };
 
-                let mut info = MftOutputStreamInfo::default();
-                let hr_info =
-                    unsafe { ((*tvtbl).get_output_stream_info)(self.mft.as_ptr(), 0, &mut info) };
-                if hr_info < 0 {
-                    return Err(DecodeError::HardwareFailure(format!(
-                        "GetOutputStreamInfo failed: HRESULT 0x{:08x}",
-                        hr_info as u32
-                    )));
+                    let mut nominal_range: u32 = 0;
+                    self.mf_color_range = if unsafe {
+                        ((*avtbl).get_uint32)(
+                            mt.as_ptr(),
+                            &MF_MT_VIDEO_NOMINAL_RANGE,
+                            &mut nominal_range,
+                        )
+                    } >= 0
+                    {
+                        match nominal_range {
+                            MF_NOMINAL_RANGE_0_255 => ColorRange::Full,
+                            MF_NOMINAL_RANGE_16_235 => ColorRange::Limited,
+                            _ => ColorRange::Unspecified,
+                        }
+                    } else {
+                        ColorRange::Unspecified
+                    };
+
+                    let mut matrix: u32 = 0;
+                    self.mf_color_space = if unsafe {
+                        ((*avtbl).get_uint32)(mt.as_ptr(), &MF_MT_YUV_MATRIX, &mut matrix)
+                    } >= 0
+                    {
+                        match matrix {
+                            MF_VIDEO_TRANSFER_MATRIX_BT709 => ColorSpace::Bt709,
+                            MF_VIDEO_TRANSFER_MATRIX_BT601 => ColorSpace::Bt601,
+                            MF_VIDEO_TRANSFER_MATRIX_BT2020_10 => ColorSpace::Bt2020,
+                            _ => ColorSpace::Unspecified,
+                        }
+                    } else {
+                        ColorSpace::Unspecified
+                    };
+
+                    let mut info = MftOutputStreamInfo::default();
+                    let hr_info = unsafe {
+                        ((*tvtbl).get_output_stream_info)(self.mft.as_ptr(), 0, &mut info)
+                    };
+                    if hr_info < 0 {
+                        return Err(DecodeError::HardwareFailure(format!(
+                            "GetOutputStreamInfo failed: HRESULT 0x{:08x}",
+                            hr_info as u32
+                        )));
+                    }
+                    self.out_stream_info = info;
+                    return Ok(());
                 }
-                self.out_stream_info = info;
-                return Ok(());
             }
 
             Err(DecodeError::HardwareFailure(
-                "CMSH264DecoderMFT did not expose MFVideoFormat_NV12 output type".into(),
+                "MF decoder MFT did not expose NV12 or P010 output type".into(),
             ))
         }
 
@@ -3706,6 +5316,108 @@ mod windows_mf {
                 ColorRange::Limited
             };
 
+            let raw_pix_fmt = if self.output_is_p010 {
+                RawPixelFormat::P010
+            } else {
+                RawPixelFormat::Nv12
+            };
+
+            // Zero-copy `VramHw` path when presenter injected a shared `ID3D11Device`:
+            // GPU-to-GPU `CopySubresourceRegion` into 4-slot `D3d11TexturePool` under
+            // `copy_lock` + `D3D11_QUERY_EVENT` + `Flush()`, releasing `IMFSample` immediately!
+            if let (Some(shared), Some(ctx)) = (self.shared_d3d11.as_ref(), self.d3d11_ctx.as_ref())
+            {
+                let dxgi_buf = unsafe { buf.query_interface(&IID_IMF_DXGI_BUFFER) }.map_err(
+                    |hr| {
+                        DecodeError::HardwareFailure(format!(
+                            "MF output buffer lacks IMFDXGIBuffer for zero-copy VRAM copy: HRESULT 0x{:08x}",
+                            hr as u32
+                        ))
+                    },
+                )?;
+                let mut src_tex_raw: *mut c_void = ptr::null_mut();
+                let mut src_subresource: u32 = 0;
+                unsafe {
+                    let dvtbl = *(dxgi_buf.as_ptr() as *const *const IMFDXGIBufferVtbl);
+                    let hr_res = ((*dvtbl).get_resource)(
+                        dxgi_buf.as_ptr(),
+                        &IID_ID3D11_TEXTURE2D,
+                        &mut src_tex_raw,
+                    );
+                    if hr_res < 0 || src_tex_raw.is_null() {
+                        return Err(DecodeError::HardwareFailure(format!(
+                            "IMFDXGIBuffer::GetResource(ID3D11Texture2D) failed: HRESULT 0x{:08x}",
+                            hr_res as u32
+                        )));
+                    }
+                    let _ = ((*dvtbl).get_subresource_index)(
+                        dxgi_buf.as_ptr(),
+                        &mut src_subresource,
+                    );
+                }
+                let src_tex = unsafe { ComPtr::from_raw(src_tex_raw) }.ok_or_else(|| {
+                    DecodeError::HardwareFailure("IMFDXGIBuffer returned null texture".into())
+                })?;
+
+                self.tex_pool.ensure_allocated(
+                    shared.device.raw_ptr(),
+                    self.coded_w,
+                    self.coded_h,
+                    self.output_dxgi_format,
+                )?;
+                let slot_idx = self
+                    .tex_pool
+                    .acquire_slot(ctx.as_ptr(), &shared.copy_lock)?;
+                let slot = &self.tex_pool.slots[slot_idx];
+                {
+                    let _guard = shared.copy_lock.lock();
+                    unsafe {
+                        d3d11_ctx_copy_subresource_region(
+                            ctx.as_ptr(),
+                            slot.texture.raw_ptr(),
+                            0,
+                            src_tex.as_ptr(),
+                            src_subresource,
+                        );
+                        d3d11_ctx_end_query(ctx.as_ptr(), slot.copy_done_query.raw_ptr());
+                        d3d11_ctx_flush(ctx.as_ptr());
+                    }
+                }
+                // Release MF-owned GPU surface & DXGI buffer immediately BEFORE returning lease!
+                drop(src_tex);
+                drop(dxgi_buf);
+
+                let layout = if self.output_is_p010 {
+                    PixelLayout::P010
+                } else {
+                    PixelLayout::Nv12
+                };
+                let lease = D3d11SurfaceLease::new(
+                    slot.texture.clone(),
+                    0,
+                    self.output_dxgi_format,
+                    self.coded_w,
+                    self.coded_h,
+                    self.crop_x,
+                    self.crop_y,
+                    self.display_w,
+                    self.display_h,
+                    shared.device_gen,
+                    Some(slot.copy_done_query.clone()),
+                    Some(slot.state.clone()),
+                );
+                return Ok(DecodedVideoFrame::from_gpu_backing(
+                    self.display_w,
+                    self.display_h,
+                    layout,
+                    color_space,
+                    color_range,
+                    out_pts_us,
+                    shared.device_gen,
+                    DecodedFrameBacking::D3d11Surface(lease),
+                ));
+            }
+
             let coded_h = self.coded_h as usize;
 
             // Path 1: IMF2DBuffer2::Lock2DSize provides exact buffer start + byte length + pitch.
@@ -3755,7 +5467,7 @@ mod windows_mf {
                             ];
                             return unsafe {
                                 decoded_frame_from_raw_plane_ptrs_cropped(
-                                    RawPixelFormat::Nv12,
+                                    raw_pix_fmt,
                                     color_space,
                                     color_range,
                                     self.crop_x,
@@ -3772,7 +5484,9 @@ mod windows_mf {
             }
 
             // Path 2: IMF2DBuffer::ContiguousCopyTo handles DXGI staging + pitch normalization cleanly.
-            if let Ok(buf2d) = unsafe { buf.query_interface(&IID_IMF_2D_BUFFER) } {
+            if !self.output_is_p010
+                && let Ok(buf2d) = unsafe { buf.query_interface(&IID_IMF_2D_BUFFER) }
+            {
                 let vtbl = unsafe { *(buf2d.as_ptr() as *const *const IMF2DBufferVtbl) };
                 let mut contig_len: u32 = 0;
                 let hr_len =
@@ -3834,16 +5548,22 @@ mod windows_mf {
                     "IMFMediaBuffer::Lock(output) returned null pointer".into(),
                 ));
             }
-            let stride = self.default_stride.max(self.coded_w) as usize;
+            let min_row_bytes = if self.output_is_p010 {
+                (self.coded_w as usize) * 2
+            } else {
+                self.coded_w as usize
+            };
+            let stride = (self.default_stride as usize).max(min_row_bytes);
             let total_len = cur_len as usize;
             let uv_off = coded_h.checked_mul(stride).ok_or_else(|| {
-                DecodeError::HardwareFailure("NV12 output UV offset overflow".into())
+                DecodeError::HardwareFailure("output UV offset overflow".into())
             })?;
             if uv_off > isize::MAX as usize {
                 return Err(DecodeError::InvalidPlaneBounds {
                     plane: 1,
                     stride,
-                    row_bytes: (self.display_w as usize).div_ceil(2) * 2,
+                    row_bytes: (self.display_w as usize).div_ceil(2)
+                        * if self.output_is_p010 { 4 } else { 2 },
                     rows: (self.display_h as usize).div_ceil(2),
                     offset: uv_off,
                     buf_len: total_len,
@@ -3852,7 +5572,8 @@ mod windows_mf {
             let uv_avail = total_len.checked_sub(uv_off).ok_or(DecodeError::InvalidPlaneBounds {
                 plane: 1,
                 stride,
-                row_bytes: (self.display_w as usize).div_ceil(2) * 2,
+                row_bytes: (self.display_w as usize).div_ceil(2)
+                    * if self.output_is_p010 { 4 } else { 2 },
                 rows: (self.display_h as usize).div_ceil(2),
                 offset: uv_off,
                 buf_len: total_len,
@@ -3874,7 +5595,7 @@ mod windows_mf {
             ];
             unsafe {
                 decoded_frame_from_raw_plane_ptrs_cropped(
-                    RawPixelFormat::Nv12,
+                    raw_pix_fmt,
                     color_space,
                     color_range,
                     self.crop_x,
@@ -3930,7 +5651,7 @@ mod windows_mf {
                 if hr == MF_E_TRANSFORM_STREAM_CHANGE
                     || (out_buf.dw_status & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE) != 0
                 {
-                    self.configure_output_nv12()?;
+                    self.configure_output_type()?;
                     continue;
                 }
                 if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
@@ -3945,6 +5666,7 @@ mod windows_mf {
                 if let Some(sample) = owned_sample.as_ref() {
                     latest_frame = Some(self.extract_nv12_sample(sample, fallback_pts_us)?);
                 }
+                // `owned_sample` (`IMFSample`) drops immediately at end of loop iteration!
                 if (out_buf.dw_status & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) == 0 {
                     break;
                 }
@@ -3958,13 +5680,28 @@ mod windows_mf {
             pts_us: u64,
             is_keyframe: bool,
         ) -> Result<Option<DecodedVideoFrame>, DecodeError> {
-            match inspect_h264_sps_vui_color(packet) {
-                SpsColorParseResult::SpsWithColor(meta) => self.vui_color = Some(meta),
-                SpsColorParseResult::SpsWithoutColor => self.vui_color = None,
-                SpsColorParseResult::NoSpsPresent => {}
-            }
+            let effective_packet_owned: Option<Vec<u8>> = match self.codec {
+                MfCodecKind::H264 => {
+                    match inspect_h264_sps_vui_color(packet) {
+                        SpsColorParseResult::SpsWithColor(meta) => self.vui_color = Some(meta),
+                        SpsColorParseResult::SpsWithoutColor => self.vui_color = None,
+                        SpsColorParseResult::NoSpsPresent => {}
+                    }
+                    None
+                }
+                MfCodecKind::Hevc => {
+                    if let Some(meta) = inspect_hevc_sps_meta(packet) {
+                        self.vui_color = meta.vui_color;
+                        self.prefer_p010 = meta.bit_depth_luma > 8;
+                    }
+                    let parsed = parse_hevc_annexb_to_hvcc(packet)?;
+                    let _ = self.hevc_param_sets.update(&parsed);
+                    Some(self.hevc_param_sets.ensure_annexb_param_sets(packet, &parsed))
+                }
+            };
+            let feed = effective_packet_owned.as_deref().unwrap_or(packet);
 
-            let in_sample = self.create_input_sample(packet, pts_us)?;
+            let in_sample = self.create_input_sample(feed, pts_us)?;
             let tvtbl = unsafe { *(self.mft.as_ptr() as *const *const IMFTransformVtbl) };
             let mut hr_in =
                 unsafe { ((*tvtbl).process_input)(self.mft.as_ptr(), 0, in_sample.as_ptr(), 0) };
@@ -4020,26 +5757,51 @@ mod windows_mf {
         },
     }
 
-    /// Native Windows x64 GPU H.264 decoder backed by Media Foundation `CMSH264DecoderMFT`
-    /// with D3D11/DXVA hardware acceleration (`IMFDXGIDeviceManager`).
-    ///
-    /// Runs all COM / D3D11 / Media Foundation calls on one dedicated MTA worker thread so
-    /// `CoInitializeEx`, `MFStartup`, COM `Release()`, `MFShutdown`, `CoUninitialize`, and
-    /// `FreeLibrary` are 100% balanced strictly on the owning thread even when Tokio migrates
-    /// `DisplayDecoderPipeline` across worker threads.
-    pub struct MediaFoundationH264Decoder {
+    fn extract_shared_d3d11(gpu_ctx: &GpuDecodeContext) -> Option<SharedWinD3d11> {
+        match gpu_ctx {
+            GpuDecodeContext::D3d11 {
+                device,
+                copy_lock,
+                device_gen,
+            } => Some(SharedWinD3d11 {
+                device: device.clone(),
+                copy_lock: Arc::clone(copy_lock),
+                device_gen: *device_gen,
+            }),
+            GpuDecodeContext::None => None,
+        }
+    }
+
+    struct MfWorkerClient {
+        codec: VideoCodec,
+        tier: DecoderTier,
         tx: Option<mpsc::SyncSender<MfWorkerCmd>>,
         worker: Option<thread::JoinHandle<()>>,
     }
 
-    impl MediaFoundationH264Decoder {
-        pub fn new() -> Result<Self, DecodeError> {
+    impl MfWorkerClient {
+        fn spawn(codec: MfCodecKind, gpu_ctx: &GpuDecodeContext) -> Result<Self, DecodeError> {
+            let shared = extract_shared_d3d11(gpu_ctx);
+            let tier = if shared.is_some() {
+                DecoderTier::VramHw
+            } else {
+                DecoderTier::RamHw
+            };
+            let video_codec = match codec {
+                MfCodecKind::H264 => VideoCodec::H264,
+                MfCodecKind::Hevc => VideoCodec::H265,
+            };
+            let thread_name = match codec {
+                MfCodecKind::H264 => "mh-mf-h264-dec",
+                MfCodecKind::Hevc => "mh-mf-hevc-dec",
+            };
+
             let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), DecodeError>>(1);
             let (cmd_tx, cmd_rx) = mpsc::sync_channel::<MfWorkerCmd>(1);
             let worker = thread::Builder::new()
-                .name("mh-mf-h264-dec".to_string())
+                .name(thread_name.to_string())
                 .spawn(move || {
-                    let mut state = match MfWorkerState::open() {
+                    let mut state = match MfWorkerState::open(codec, shared) {
                         Ok(s) => {
                             let _ = init_tx.send(Ok(()));
                             s
@@ -4074,6 +5836,8 @@ mod windows_mf {
 
             match init_rx.recv() {
                 Ok(Ok(())) => Ok(Self {
+                    codec: video_codec,
+                    tier,
                     tx: Some(cmd_tx),
                     worker: Some(worker),
                 }),
@@ -4088,30 +5852,6 @@ mod windows_mf {
                     ))
                 }
             }
-        }
-    }
-
-    impl Drop for MediaFoundationH264Decoder {
-        fn drop(&mut self) {
-            // Closing `tx` signals the worker loop to exit and run strict owning-thread teardown.
-            drop(self.tx.take());
-            if let Some(handle) = self.worker.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    impl VideoDecoderBackend for MediaFoundationH264Decoder {
-        fn backend_id(&self) -> DecoderBackendId {
-            DecoderBackendId::D3d11Va
-        }
-
-        fn codec(&self) -> VideoCodec {
-            VideoCodec::H264
-        }
-
-        fn tier(&self) -> DecoderTier {
-            DecoderTier::RamHw
         }
 
         fn decode(
@@ -4149,27 +5889,136 @@ mod windows_mf {
             }
         }
     }
+
+    impl Drop for MfWorkerClient {
+        fn drop(&mut self) {
+            drop(self.tx.take());
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Native Windows x64 GPU H.264 decoder backed by Media Foundation `CMSH264DecoderMFT`
+    /// with D3D11/DXVA hardware acceleration (`VramHw` 4-slot pool + `RamHw` fallback).
+    pub struct MediaFoundationH264Decoder {
+        inner: MfWorkerClient,
+    }
+
+    impl MediaFoundationH264Decoder {
+        pub fn new() -> Result<Self, DecodeError> {
+            Self::new_with_gpu_context(&GpuDecodeContext::None)
+        }
+
+        pub fn new_with_gpu_context(gpu_ctx: &GpuDecodeContext) -> Result<Self, DecodeError> {
+            Ok(Self {
+                inner: MfWorkerClient::spawn(MfCodecKind::H264, gpu_ctx)?,
+            })
+        }
+    }
+
+    impl VideoDecoderBackend for MediaFoundationH264Decoder {
+        fn backend_id(&self) -> DecoderBackendId {
+            DecoderBackendId::D3d11Va
+        }
+
+        fn codec(&self) -> VideoCodec {
+            self.inner.codec
+        }
+
+        fn tier(&self) -> DecoderTier {
+            self.inner.tier
+        }
+
+        fn decode(
+            &mut self,
+            packet: &[u8],
+            pts_us: u64,
+            is_keyframe: bool,
+        ) -> Result<Option<DecodedVideoFrame>, DecodeError> {
+            self.inner.decode(packet, pts_us, is_keyframe)
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
+
+    /// Native Windows x64 GPU HEVC (H.265) decoder discovered via `MFTEnumEx` hardware
+    /// MFT enumeration with Annex-B VPS/SPS/PPS injection, 8-bit NV12 & 10-bit P010, and
+    /// 4-slot `D3d11TexturePool` zero-copy `VramHw` + `RamHw` fallback.
+    pub struct MediaFoundationHevcDecoder {
+        inner: MfWorkerClient,
+    }
+
+    impl MediaFoundationHevcDecoder {
+        /// Probe whether a hardware HEVC decoder MFT is installed and activatable on this host.
+        pub fn is_hardware_supported() -> bool {
+            Self::new_with_gpu_context(&GpuDecodeContext::None).is_ok()
+        }
+
+        pub fn new() -> Result<Self, DecodeError> {
+            Self::new_with_gpu_context(&GpuDecodeContext::None)
+        }
+
+        pub fn new_with_gpu_context(gpu_ctx: &GpuDecodeContext) -> Result<Self, DecodeError> {
+            Ok(Self {
+                inner: MfWorkerClient::spawn(MfCodecKind::Hevc, gpu_ctx)?,
+            })
+        }
+    }
+
+    impl VideoDecoderBackend for MediaFoundationHevcDecoder {
+        fn backend_id(&self) -> DecoderBackendId {
+            DecoderBackendId::D3d11Va
+        }
+
+        fn codec(&self) -> VideoCodec {
+            self.inner.codec
+        }
+
+        fn tier(&self) -> DecoderTier {
+            self.inner.tier
+        }
+
+        fn decode(
+            &mut self,
+            packet: &[u8],
+            pts_us: u64,
+            is_keyframe: bool,
+        ) -> Result<Option<DecodedVideoFrame>, DecodeError> {
+            self.inner.decode(packet, pts_us, is_keyframe)
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use windows_mf::MediaFoundationH264Decoder;
+pub use windows_mf::{MediaFoundationH264Decoder, MediaFoundationHevcDecoder};
 
 // ────────────────────────────────────────────────────────────────────────────
-// Linux Native GPU H.264 Decoder (Dynamic VA-API DRM Probe + libavcodec VAAPI)
+// Linux Native GPU H.264 & HEVC Decoders (VA-API DRM Probe + Zero-Copy DMA-BUF + libavcodec)
 // ────────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
 mod linux_vaapi {
     use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
     use std::fs::OpenOptions;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::ptr;
+    use std::sync::Arc;
 
     use super::{
-        BitstreamColorMeta, ColorRange, ColorSpace, DecodeError, DecodedVideoFrame,
-        DecoderBackendId, DecoderTier, RawPixelFormat, RawPlanePtr, SpsColorParseResult,
-        VideoCodec, VideoDecoderBackend, decoded_frame_from_raw_plane_ptrs_cropped,
-        inspect_h264_sps_vui_color, resolve_ffmpeg_hw_device_ctx_offset,
+        BitstreamColorMeta, ColorRange, ColorSpace, DecodeError, DecodedFrameBacking,
+        DecodedVideoFrame, DecoderBackendId, DecoderTier, DmaBufObject, DmaBufPlane,
+        DmaBufSurfaceLease, GpuDecodeContext, HevcParamSetTracker, PixelLayout, RawPixelFormat,
+        RawPlanePtr, SpsColorParseResult, VideoCodec, VideoDecoderBackend,
+        decoded_frame_from_raw_plane_ptrs_cropped, dmabuf_modifier_supported,
+        inspect_h264_sps_vui_color, inspect_hevc_sps_meta, parse_hevc_annexb_to_hvcc,
+        resolve_ffmpeg_hw_device_ctx_offset,
     };
 
     const RTLD_NOW: c_int = 0x0002;
@@ -4179,8 +6028,17 @@ mod linux_vaapi {
     const VA_PROFILE_H264_MAIN: c_int = 6;
     const VA_PROFILE_H264_HIGH: c_int = 7;
     const VA_PROFILE_H264_CONSTRAINED_BASELINE: c_int = 13;
+    const VA_PROFILE_HEVC_MAIN: c_int = 17;
+    const VA_PROFILE_HEVC_MAIN10: c_int = 18;
     const VA_ENTRYPOINT_VLD: c_int = 1;
     const VA_MAX_ENTRYPOINTS_LIMIT: c_int = 4096;
+
+    const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
+    const VA_EXPORT_SURFACE_READ_ONLY: u32 = 0x0001;
+    const VA_EXPORT_SURFACE_SEPARATE_LAYERS: u32 = 0x0004;
+
+    const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+    const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
 
     const AV_NOPTS_VALUE: i64 = i64::MIN;
     const AV_FRAME_CROP_UNALIGNED: c_int = 1;
@@ -4210,6 +6068,11 @@ mod linux_vaapi {
 
     /// RAII POSIX `dlopen` handle (`dlclose` on drop).
     struct DlGuard(*mut c_void);
+
+    // SAFETY: POSIX `dlopen`/`dlclose` handles are process-wide opaque identifiers safe
+    // to share across threads behind `Arc<DlGuard>`.
+    unsafe impl Send for DlGuard {}
+    unsafe impl Sync for DlGuard {}
 
     impl DlGuard {
         fn open(name: &CStr) -> Result<Self, DecodeError> {
@@ -4245,13 +6108,78 @@ mod linux_vaapi {
         }
     }
 
+    /// ABI-frozen libva 2.x `VADRMPRIMESurfaceDescriptor` (`va/va_drmcommon.h`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VaDrmPrimeObject {
+        fd: c_int,
+        size: u32,
+        drm_format_modifier: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VaDrmPrimeLayer {
+        drm_format: u32,
+        num_planes: u32,
+        object_index: [u32; 4],
+        offset: [u32; 4],
+        pitch: [u32; 4],
+    }
+
+    #[repr(C)]
+    struct VaDrmPrimeSurfaceDescriptor {
+        fourcc: u32,
+        width: u32,
+        height: u32,
+        num_objects: u32,
+        objects: [VaDrmPrimeObject; 4],
+        num_layers: u32,
+        layers: [VaDrmPrimeLayer; 4],
+    }
+
+    impl Default for VaDrmPrimeSurfaceDescriptor {
+        fn default() -> Self {
+            Self {
+                fourcc: 0,
+                width: 0,
+                height: 0,
+                num_objects: 0,
+                objects: [VaDrmPrimeObject {
+                    fd: -1,
+                    size: 0,
+                    drm_format_modifier: 0,
+                }; 4],
+                num_layers: 0,
+                layers: [VaDrmPrimeLayer {
+                    drm_format: 0,
+                    num_planes: 0,
+                    object_index: [0; 4],
+                    offset: [0; 4],
+                    pitch: [0; 4],
+                }; 4],
+            }
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<VaDrmPrimeObject>() == 16);
+        assert!(std::mem::size_of::<VaDrmPrimeLayer>() == 56);
+        assert!(std::mem::size_of::<VaDrmPrimeSurfaceDescriptor>() == 312);
+    };
+
     type FnVaGetDisplayDrm = unsafe extern "C" fn(c_int) -> *mut c_void;
     type FnVaInitialize = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
     type FnVaTerminate = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnVaDisplayIsValid = unsafe extern "C" fn(*mut c_void) -> c_int;
     type FnVaMaxNumEntrypoints = unsafe extern "C" fn(*mut c_void) -> c_int;
     type FnVaQueryConfigEntrypoints =
         unsafe extern "C" fn(*mut c_void, c_int, *mut c_int, *mut c_int) -> c_int;
     type FnVaQueryVendorString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+    type FnVaSyncSurface = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+    type FnVaExportSurfaceHandle =
+        unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut c_void) -> c_int;
 
     struct VaDisplayGuard {
         dpy: *mut c_void,
@@ -4268,7 +6196,7 @@ mod linux_vaapi {
         }
     }
 
-    /// Verified VA-API DRM render node capable of hardware H.264 VLD decode.
+    /// Verified VA-API DRM render node capable of hardware VLD decode for a codec.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct VaapiProbeInfo {
         pub device_path: String,
@@ -4277,10 +6205,10 @@ mod linux_vaapi {
         pub vendor: String,
     }
 
-    /// Dynamically probe `libva.so.2` + `libva-drm.so.2` across `/dev/dri/renderD128..=135`
-    /// for hardware H.264 VLD (`VAEntrypointVLD`) decode support, with full RAII cleanup
-    /// (`vaTerminate` -> `close(fd)` -> `dlclose`).
-    pub fn probe_vaapi_h264_device() -> Result<VaapiProbeInfo, DecodeError> {
+    fn probe_vaapi_profiles(
+        codec_label: &str,
+        profiles: &[c_int],
+    ) -> Result<VaapiProbeInfo, DecodeError> {
         let libva = DlGuard::open(c"libva.so.2")?;
         let libva_drm = DlGuard::open(c"libva-drm.so.2")?;
 
@@ -4310,9 +6238,6 @@ mod linux_vaapi {
                 last_reason = format!("vaGetDisplayDRM({path}) returned null");
                 continue;
             }
-            // Wrap `dpy` immediately BEFORE `vaInitialize` so `vaTerminate` always releases
-            // the display allocation even when `vaInitialize` fails (`_va_guard` drops before
-            // `file` closes the fd and before `libva` is `dlclose`d).
             let _va_guard = VaDisplayGuard {
                 dpy,
                 terminate: va_terminate,
@@ -4333,13 +6258,9 @@ mod linux_vaapi {
                 continue;
             }
             let mut entrypoints = vec![0 as c_int; max_ep as usize];
-            let mut supports_h264_vld = false;
+            let mut supports_vld = false;
 
-            for profile in [
-                VA_PROFILE_H264_HIGH,
-                VA_PROFILE_H264_MAIN,
-                VA_PROFILE_H264_CONSTRAINED_BASELINE,
-            ] {
+            for &profile in profiles {
                 let mut count: c_int = 0;
                 let rc = unsafe {
                     va_query_entrypoints(dpy, profile, entrypoints.as_mut_ptr(), &mut count)
@@ -4347,13 +6268,13 @@ mod linux_vaapi {
                 if rc == VA_STATUS_SUCCESS && count > 0 {
                     let valid_count = (count as usize).min(entrypoints.len());
                     if entrypoints[..valid_count].contains(&VA_ENTRYPOINT_VLD) {
-                        supports_h264_vld = true;
+                        supports_vld = true;
                         break;
                     }
                 }
             }
 
-            if supports_h264_vld {
+            if supports_vld {
                 let vendor = va_query_vendor
                     .and_then(|f| {
                         let ptr = unsafe { f(dpy) };
@@ -4375,15 +6296,33 @@ mod linux_vaapi {
                     vendor,
                 });
             }
-            last_reason = format!("{path} does not support VAEntrypointVLD for H.264");
+            last_reason = format!("{path} does not support VAEntrypointVLD for {codec_label}");
         }
 
         Err(DecodeError::HardwareFailure(format!(
-            "VA-API H.264 hardware decode unavailable: {last_reason}"
+            "VA-API {codec_label} hardware decode unavailable: {last_reason}"
         )))
     }
 
-    // Stable ABI prefix of FFmpeg `AVOption` (FFmpeg 4..9).
+    /// Dynamically probe `libva.so.2` + `libva-drm.so.2` across `/dev/dri/renderD128..=135`
+    /// for hardware H.264 VLD (`VAEntrypointVLD`) decode support.
+    pub fn probe_vaapi_h264_device() -> Result<VaapiProbeInfo, DecodeError> {
+        probe_vaapi_profiles(
+            "H.264",
+            &[
+                VA_PROFILE_H264_HIGH,
+                VA_PROFILE_H264_MAIN,
+                VA_PROFILE_H264_CONSTRAINED_BASELINE,
+            ],
+        )
+    }
+
+    /// Dynamically probe `libva.so.2` + `libva-drm.so.2` across `/dev/dri/renderD128..=135`
+    /// for hardware HEVC Main / Main10 VLD (`VAEntrypointVLD`) decode support.
+    pub fn probe_vaapi_hevc_device() -> Result<VaapiProbeInfo, DecodeError> {
+        probe_vaapi_profiles("HEVC", &[VA_PROFILE_HEVC_MAIN, VA_PROFILE_HEVC_MAIN10])
+    }
+
     #[repr(C)]
     struct AvOptionPrefix {
         _name: *const c_char,
@@ -4392,7 +6331,6 @@ mod linux_vaapi {
         _kind: c_int,
     }
 
-    // Stable ABI prefix of FFmpeg `AVPacket` (FFmpeg 4..9).
     #[repr(C)]
     struct AvPacketHeader {
         _buf: *mut c_void,
@@ -4411,8 +6349,6 @@ mod linux_vaapi {
         _den: c_int,
     }
 
-    // Stable ABI prefix of FFmpeg `AVFrame` (FFmpeg 4..9): `data[8]`, `linesize[8]`,
-    // `extended_data`, `width`, `height`, `nb_samples`, `format`.
     #[repr(C)]
     struct AvFrameHeader {
         data: [*mut u8; 8],
@@ -4424,7 +6360,6 @@ mod linux_vaapi {
         format: c_int,
     }
 
-    // FFmpeg 4..7 (`libavutil` major 56..=59, `FF_API_FRAME_KEY` present).
     #[repr(C)]
     struct AvFrameHeaderPre8 {
         _base: AvFrameHeader,
@@ -4434,13 +6369,19 @@ mod linux_vaapi {
         pts: i64,
     }
 
-    // FFmpeg 8+ (`libavutil` major 60+, `FF_API_FRAME_KEY` removed).
     #[repr(C)]
     struct AvFrameHeaderV8 {
         _base: AvFrameHeader,
         _pict_type: c_int,
         _sample_aspect_ratio: AvRational,
         pts: i64,
+    }
+
+    /// Stable ABI prefix of `AVBufferRef` (`buffer`, `data`, ...).
+    #[repr(C)]
+    struct AvBufferRefHeader {
+        _buffer: *mut c_void,
+        data: *mut u8,
     }
 
     unsafe fn read_av_frame_pts(frame: *const AvFrameHeader, util_major: u32) -> i64 {
@@ -4474,6 +6415,7 @@ mod linux_vaapi {
     type FnAvPacketFree = unsafe extern "C" fn(*mut *mut AvPacketHeader);
 
     type FnAvFrameAlloc = unsafe extern "C" fn() -> *mut AvFrameHeader;
+    type FnAvFrameClone = unsafe extern "C" fn(*const AvFrameHeader) -> *mut AvFrameHeader;
     type FnAvFrameUnref = unsafe extern "C" fn(*mut AvFrameHeader);
     type FnAvFrameFree = unsafe extern "C" fn(*mut *mut AvFrameHeader);
     type FnAvFrameCopyProps =
@@ -4502,6 +6444,29 @@ mod linux_vaapi {
     type FnAvOptSet =
         unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
     type FnAvOptSetInt = unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int;
+
+    /// Keeps a cloned FFmpeg VA-API `AVFrame` (along with its `VASurfaceID`, `AVHWFramesContext`,
+    /// `VADisplay`, `libavutil`, and `libva` shared libraries) alive until the EGL presenter finishes
+    /// sampling the exported DMA-BUF and drops the [`DmaBufSurfaceLease`].
+    struct DmaBufKeepAlive {
+        frame: *mut AvFrameHeader,
+        free_fn: FnAvFrameFree,
+        _libavutil: Arc<DlGuard>,
+        _libva: Arc<DlGuard>,
+    }
+
+    // SAFETY: `frame` is an exclusively owned `av_frame_clone` handle only touched in `Drop`;
+    // `av_frame_free` releases its internal atomic `AVBufferRef` refcounts safely from any thread.
+    unsafe impl Send for DmaBufKeepAlive {}
+    unsafe impl Sync for DmaBufKeepAlive {}
+
+    impl Drop for DmaBufKeepAlive {
+        fn drop(&mut self) {
+            if !self.frame.is_null() {
+                unsafe { (self.free_fn)(&mut self.frame) };
+            }
+        }
+    }
 
     struct AvFrameGuard {
         ptr: *mut AvFrameHeader,
@@ -4572,6 +6537,7 @@ mod linux_vaapi {
     struct RuntimePixFmtIds {
         vaapi: c_int,
         nv12: c_int,
+        p010le: c_int,
         yuv420p: c_int,
         yuv422p: c_int,
         yuv444p: c_int,
@@ -4588,6 +6554,7 @@ mod linux_vaapi {
                 Self {
                     vaapi: get_fmt(c"vaapi".as_ptr()),
                     nv12: get_fmt(c"nv12".as_ptr()),
+                    p010le: get_fmt(c"p010le".as_ptr()),
                     yuv420p: get_fmt(c"yuv420p".as_ptr()),
                     yuv422p: get_fmt(c"yuv422p".as_ptr()),
                     yuv444p: get_fmt(c"yuv444p".as_ptr()),
@@ -4603,6 +6570,8 @@ mod linux_vaapi {
         fn to_raw_pixel_format(self, code: c_int) -> RawPixelFormat {
             if code == self.nv12 {
                 RawPixelFormat::Nv12
+            } else if self.p010le >= 0 && code == self.p010le {
+                RawPixelFormat::P010
             } else if code == self.yuv420p {
                 RawPixelFormat::Yuv420p
             } else if code == self.yuv422p {
@@ -4631,21 +6600,85 @@ mod linux_vaapi {
                 == std::io::ErrorKind::WouldBlock
     }
 
-    /// Native Linux GPU H.264 decoder backed by verified VA-API DRM hardware
-    /// (`/dev/dri/renderD128..=135`) via dynamically `dlopen`'d `libavcodec` + `libavutil`
-    /// (`AV_HWDEVICE_TYPE_VAAPI`) — zero compile-time system library dependencies.
+    /// Extract and validate `VADisplay` from FFmpeg's `AVBufferRef*` (`AVHWDeviceContext*` ->
+    /// `AVVAAPIDeviceContext*`) across FFmpeg 4..8 (`libavutil` major 56..=60), verified by
+    /// `type == vaapi_dev_type` and `vaDisplayIsValid(va_dpy) != 0`.
+    unsafe fn extract_va_display_verified(
+        hw_dev_buf: *mut c_void,
+        vaapi_dev_type: c_int,
+        util_major: u32,
+        va_display_is_valid: FnVaDisplayIsValid,
+    ) -> Result<*mut c_void, DecodeError> {
+        if hw_dev_buf.is_null() {
+            return Err(DecodeError::HardwareFailure("null AVBufferRef hw_dev".into()));
+        }
+        let dev_ctx = unsafe { (*(hw_dev_buf as *const AvBufferRefHeader)).data };
+        if dev_ctx.is_null() {
+            return Err(DecodeError::HardwareFailure(
+                "null AVHWDeviceContext inside AVBufferRef".into(),
+            ));
+        }
+        // FFmpeg 7/8 (`libavutil` >= 59) removed `AVHWDeviceInternal *internal` at offset 8,
+        // placing `type` at offset 8 and `hwctx` at offset 16.
+        // FFmpeg 4..6 (`libavutil` <= 58) place `type` at offset 16 and `hwctx` at offset 24.
+        let (type_off, hwctx_off) = if util_major >= 59 {
+            (8usize, 16usize)
+        } else {
+            (16usize, 24usize)
+        };
+        let actual_type = unsafe { *(dev_ctx.add(type_off) as *const c_int) };
+        if actual_type != vaapi_dev_type {
+            return Err(DecodeError::HardwareFailure(format!(
+                "AVHWDeviceContext::type mismatch for libavutil {util_major}: got {actual_type}, expected {vaapi_dev_type}"
+            )));
+        }
+        let va_hwctx = unsafe { *(dev_ctx.add(hwctx_off) as *const *mut c_void) };
+        if va_hwctx.is_null() {
+            return Err(DecodeError::HardwareFailure(
+                "AVVAAPIDeviceContext hwctx pointer is null".into(),
+            ));
+        }
+        let va_dpy = unsafe { *(va_hwctx as *const *mut c_void) };
+        if va_dpy.is_null() || unsafe { va_display_is_valid(va_dpy) } == 0 {
+            return Err(DecodeError::HardwareFailure(
+                "extracted VADisplay failed vaDisplayIsValid verification".into(),
+            ));
+        }
+        Ok(va_dpy)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VaapiCodecKind {
+        H264,
+        Hevc,
+    }
+
+    struct VaapiZeroCopyState {
+        va_dpy: *mut c_void,
+        supported_modifiers: Arc<Vec<(u32, u64)>>,
+        va_sync_surface: FnVaSyncSurface,
+        va_export_surface_handle: FnVaExportSurfaceHandle,
+        av_frame_clone: FnAvFrameClone,
+        av_frame_free: FnAvFrameFree,
+        libva: Arc<DlGuard>,
+    }
+
+    /// Core VA-API decoder shared by H.264 and HEVC (`VramHw` zero-copy DRM PRIME DMA-BUF
+    /// export with `vaSyncSurface` + modifier filtering, plus `RamHw` transfer fallback).
     ///
     /// Field declaration order guarantees strict teardown:
-    /// `sw_frame`/`hw_frame` -> `pkt` -> `avctx` -> `hw_dev` -> `dlclose(libavcodec, libavutil)`.
-    pub struct VaapiH264Decoder {
+    /// `sw_frame`/`hw_frame` -> `pkt` -> `avctx` -> `hw_dev` -> `dlclose(libavcodec, libavutil, libva)`.
+    struct VaapiDecoderCore {
         sw_frame: AvFrameGuard,
         hw_frame: AvFrameGuard,
         pkt: AvPacketGuard,
         avctx: AvCodecCtxGuard,
         _hw_dev: AvBufferRefGuard,
+        zero_copy: Option<VaapiZeroCopyState>,
         _libavcodec: DlGuard,
-        _libavutil: DlGuard,
+        libavutil: Arc<DlGuard>,
 
+        codec: VaapiCodecKind,
         avcodec_flush_buffers: FnAvCodecFlushBuffers,
         avcodec_send_packet: FnAvCodecSendPacket,
         avcodec_receive_frame: FnAvCodecReceiveFrame,
@@ -4659,20 +6692,22 @@ mod linux_vaapi {
         util_major: u32,
         pix_fmts: RuntimePixFmtIds,
         vui_color: Option<BitstreamColorMeta>,
+        hevc_param_sets: HevcParamSetTracker,
         last_accepted_pts_us: u64,
     }
 
-    // SAFETY: All FFmpeg contexts/frames/packets and `dlopen` handles are owned exclusively
-    // by `VaapiH264Decoder` (&mut self access only) with strict RAII drop ordering.
-    unsafe impl Send for VaapiH264Decoder {}
+    // SAFETY: All FFmpeg/VA-API contexts/frames/packets and `dlopen` handles are owned
+    // exclusively by `VaapiDecoderCore` (`&mut self` access only) with strict RAII teardown.
+    unsafe impl Send for VaapiDecoderCore {}
 
-    impl VaapiH264Decoder {
-        pub fn new() -> Result<Self, DecodeError> {
-            // 1. Verify a live DRM render node actually supports VA-API H.264 VLD.
-            let probe = probe_vaapi_h264_device()?;
-
-            // 2. Load a version-matched `(libavcodec, libavutil)` pair dynamically.
-            let (libavcodec, libavutil) = Self::open_ffmpeg_pair()?;
+    impl VaapiDecoderCore {
+        fn open(codec: VaapiCodecKind, gpu_ctx: &GpuDecodeContext) -> Result<Self, DecodeError> {
+            let probe = match codec {
+                VaapiCodecKind::H264 => probe_vaapi_h264_device()?,
+                VaapiCodecKind::Hevc => probe_vaapi_hevc_device()?,
+            };
+            let (libavcodec, libavutil_raw) = Self::open_ffmpeg_pair()?;
+            let libavutil = Arc::new(libavutil_raw);
 
             let avcodec_version: FnAvVersion =
                 unsafe { std::mem::transmute(libavcodec.sym_raw(c"avcodec_version")?) };
@@ -4715,6 +6750,8 @@ mod linux_vaapi {
 
             let av_frame_alloc: FnAvFrameAlloc =
                 unsafe { std::mem::transmute(libavutil.sym_raw(c"av_frame_alloc")?) };
+            let av_frame_clone: FnAvFrameClone =
+                unsafe { std::mem::transmute(libavutil.sym_raw(c"av_frame_clone")?) };
             let av_frame_unref: FnAvFrameUnref =
                 unsafe { std::mem::transmute(libavutil.sym_raw(c"av_frame_unref")?) };
             let av_frame_free: FnAvFrameFree =
@@ -4780,31 +6817,72 @@ mod linux_vaapi {
                 unref_fn: av_buffer_unref,
             };
 
-            let codec = unsafe { avcodec_find_decoder_by_name(c"h264".as_ptr()) };
-            if codec.is_null() {
-                return Err(DecodeError::HardwareFailure(
-                    "libavcodec does not ship h264 decoder".into(),
-                ));
+            let zero_copy = match gpu_ctx {
+                GpuDecodeContext::EglDmaBuf {
+                    supported_modifiers,
+                } if !supported_modifiers.is_empty() => {
+                    let libva = Arc::new(DlGuard::open(c"libva.so.2")?);
+                    let va_display_is_valid: FnVaDisplayIsValid =
+                        unsafe { std::mem::transmute(libva.sym_raw(c"vaDisplayIsValid")?) };
+                    let va_sync_surface: FnVaSyncSurface =
+                        unsafe { std::mem::transmute(libva.sym_raw(c"vaSyncSurface")?) };
+                    let va_export_surface_handle: FnVaExportSurfaceHandle = unsafe {
+                        std::mem::transmute(libva.sym_raw(c"vaExportSurfaceHandle")?)
+                    };
+                    let va_dpy = unsafe {
+                        extract_va_display_verified(
+                            hw_dev.ptr,
+                            vaapi_dev_type,
+                            util_major,
+                            va_display_is_valid,
+                        )?
+                    };
+                    Some(VaapiZeroCopyState {
+                        va_dpy,
+                        supported_modifiers: Arc::clone(supported_modifiers),
+                        va_sync_surface,
+                        va_export_surface_handle,
+                        av_frame_clone,
+                        av_frame_free,
+                        libva,
+                    })
+                }
+                GpuDecodeContext::EglDmaBuf { .. } => {
+                    return Err(DecodeError::HardwareFailure(
+                        "EGL DMA-BUF context has empty supported_modifiers table".into(),
+                    ));
+                }
+                GpuDecodeContext::None => None,
+            };
+
+            let decoder_name = match codec {
+                VaapiCodecKind::H264 => c"h264",
+                VaapiCodecKind::Hevc => c"hevc",
+            };
+            let av_codec = unsafe { avcodec_find_decoder_by_name(decoder_name.as_ptr()) };
+            if av_codec.is_null() {
+                return Err(DecodeError::HardwareFailure(format!(
+                    "libavcodec does not ship {} decoder",
+                    decoder_name.to_string_lossy()
+                )));
             }
-            let ctx_raw = unsafe { avcodec_alloc_context3(codec) };
+            let ctx_raw = unsafe { avcodec_alloc_context3(av_codec) };
             if ctx_raw.is_null() {
-                return Err(DecodeError::HardwareFailure(
-                    "avcodec_alloc_context3(h264) failed".into(),
-                ));
+                return Err(DecodeError::HardwareFailure(format!(
+                    "avcodec_alloc_context3({}) failed",
+                    decoder_name.to_string_lossy()
+                )));
             }
             let avctx = AvCodecCtxGuard {
                 ptr: ctx_raw,
                 free_fn: avcodec_free_context,
             };
 
-            // Configure low-latency single-threaded GPU dispatch via stable AVOption names.
             unsafe {
                 let _ = av_opt_set(avctx.ptr, c"flags".as_ptr(), c"+low_delay".as_ptr(), 0);
                 let _ = av_opt_set_int(avctx.ptr, c"threads".as_ptr(), 1, 0);
             }
 
-            // Fail-closed runtime ABI verification of `AVCodecContext::hw_device_ctx`
-            // across FFmpeg 4..8 (`libavcodec` major 58..=62).
             Self::attach_hw_device_ctx_verified(
                 avctx.ptr,
                 hw_dev.ptr,
@@ -4813,10 +6891,11 @@ mod linux_vaapi {
                 av_buffer_ref,
             )?;
 
-            let open_rc = unsafe { avcodec_open2(avctx.ptr, codec, ptr::null_mut()) };
+            let open_rc = unsafe { avcodec_open2(avctx.ptr, av_codec, ptr::null_mut()) };
             if open_rc < 0 {
                 return Err(DecodeError::HardwareFailure(format!(
-                    "avcodec_open2(h264+vaapi) failed: {open_rc}"
+                    "avcodec_open2({}+vaapi) failed: {open_rc}",
+                    decoder_name.to_string_lossy()
                 )));
             }
 
@@ -4851,9 +6930,6 @@ mod linux_vaapi {
                 free_fn: av_frame_free,
             };
 
-            // Runtime sanity gate on `AvFrameHeader` + `AVFrame::pts` offsets across
-            // FFmpeg 4..8: verify fresh defaults (`format == -1`, `pts == AV_NOPTS_VALUE`)
-            // and round-trip a probe PTS through `av_frame_copy_props`.
             unsafe {
                 const PROBE_PTS: i64 = 0x0123_4567_89AB_CDEF;
                 let init_ok = (*hw_frame.ptr).format == -1
@@ -4884,8 +6960,10 @@ mod linux_vaapi {
                 pkt,
                 avctx,
                 _hw_dev: hw_dev,
+                zero_copy,
                 _libavcodec: libavcodec,
-                _libavutil: libavutil,
+                libavutil,
+                codec,
                 avcodec_flush_buffers,
                 avcodec_send_packet,
                 avcodec_receive_frame,
@@ -4898,8 +6976,24 @@ mod linux_vaapi {
                 util_major,
                 pix_fmts,
                 vui_color: None,
+                hevc_param_sets: HevcParamSetTracker::new(),
                 last_accepted_pts_us: 0,
             })
+        }
+
+        fn tier(&self) -> DecoderTier {
+            if self.zero_copy.is_some() {
+                DecoderTier::VramHw
+            } else {
+                DecoderTier::RamHw
+            }
+        }
+
+        fn video_codec(&self) -> VideoCodec {
+            match self.codec {
+                VaapiCodecKind::H264 => VideoCodec::H264,
+                VaapiCodecKind::Hevc => VideoCodec::H265,
+            }
         }
 
         fn open_ffmpeg_pair() -> Result<(DlGuard, DlGuard), DecodeError> {
@@ -4986,6 +7080,194 @@ mod linux_vaapi {
             Ok(())
         }
 
+        fn color_meta(&self) -> (ColorSpace, ColorRange) {
+            match self.vui_color {
+                Some(meta) => (
+                    if meta.color_space == ColorSpace::Unspecified {
+                        ColorSpace::Bt601
+                    } else {
+                        meta.color_space
+                    },
+                    meta.color_range,
+                ),
+                None => (ColorSpace::Bt601, ColorRange::Limited),
+            }
+        }
+
+        fn export_dmabuf_frame(
+            &self,
+            zc: &VaapiZeroCopyState,
+            fallback_pts_us: u64,
+        ) -> Result<DecodedVideoFrame, DecodeError> {
+            let hw = unsafe { &*self.hw_frame.ptr };
+            let surface_id = (hw.data[3] as usize) as u32;
+            if surface_id == 0 || surface_id == u32::MAX {
+                return Err(DecodeError::HardwareFailure(format!(
+                    "invalid VA-API surface id in AVFrame::data[3]: {surface_id:#x}"
+                )));
+            }
+
+            // CRITICAL: synchronize VA-API decode completion BEFORE exporting DMA-BUF!
+            let sync_rc = unsafe { (zc.va_sync_surface)(zc.va_dpy, surface_id) };
+            if sync_rc != VA_STATUS_SUCCESS {
+                return Err(DecodeError::HardwareFailure(format!(
+                    "vaSyncSurface({surface_id}) failed: status {sync_rc}"
+                )));
+            }
+
+            let mut desc = VaDrmPrimeSurfaceDescriptor::default();
+            let exp_rc = unsafe {
+                (zc.va_export_surface_handle)(
+                    zc.va_dpy,
+                    surface_id,
+                    VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                    VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+                    (&raw mut desc) as *mut c_void,
+                )
+            };
+            // IMMEDIATELY wrap ALL exported fds >= 0 in RAII `OwnedFd` BEFORE any validation
+            // or early return so ZERO file descriptors can EVER leak on any error path!
+            let mut objects = Vec::with_capacity(4);
+            for obj in desc.objects.iter().take((desc.num_objects as usize).min(4)) {
+                if obj.fd >= 0 {
+                    // SAFETY: `vaExportSurfaceHandle` transferred ownership of this freshly dup'd
+                    // DRM PRIME file descriptor to the caller.
+                    let owned = unsafe { OwnedFd::from_raw_fd(obj.fd) };
+                    objects.push(DmaBufObject {
+                        fd: owned,
+                        size: obj.size,
+                        drm_format_modifier: obj.drm_format_modifier,
+                    });
+                }
+            }
+            if exp_rc != VA_STATUS_SUCCESS {
+                return Err(DecodeError::HardwareFailure(format!(
+                    "vaExportSurfaceHandle(DRM_PRIME_2) failed: status {exp_rc}"
+                )));
+            }
+            if desc.num_objects == 0
+                || desc.num_objects > 4
+                || objects.len() != desc.num_objects as usize
+                || desc.num_layers == 0
+                || desc.num_layers > 4
+            {
+                return Err(DecodeError::HardwareFailure(format!(
+                    "invalid VA-API DRM PRIME descriptor geometry (objects={}, layers={})",
+                    desc.num_objects, desc.num_layers
+                )));
+            }
+
+            let layout = match desc.fourcc {
+                DRM_FORMAT_NV12 => PixelLayout::Nv12,
+                DRM_FORMAT_P010 => PixelLayout::P010,
+                other => return Err(DecodeError::UnsupportedPixFmt(other as i32)),
+            };
+
+            // Filter EVERY exported object's `(fourcc, modifier)` against EGL presenter's
+            // supported modifier table BEFORE accepting zero-copy `VramHw`!
+            for obj in &objects {
+                if !dmabuf_modifier_supported(
+                    &zc.supported_modifiers,
+                    desc.fourcc,
+                    obj.drm_format_modifier,
+                ) {
+                    return Err(DecodeError::HardwareFailure(format!(
+                        "VA-API DMA-BUF (fourcc=0x{:08x}, mod=0x{:016x}) unsupported by EGL presenter",
+                        desc.fourcc, obj.drm_format_modifier
+                    )));
+                }
+            }
+
+            let mut planes = Vec::with_capacity(4);
+            for layer in &desc.layers[..desc.num_layers as usize] {
+                let np = (layer.num_planes as usize).min(4);
+                for p in 0..np {
+                    let obj_idx = layer.object_index[p];
+                    if (obj_idx as usize) >= objects.len() {
+                        return Err(DecodeError::HardwareFailure(format!(
+                            "VA-API DMA-BUF layer plane references out-of-range object {obj_idx}"
+                        )));
+                    }
+                    planes.push(DmaBufPlane {
+                        object_index: obj_idx,
+                        offset: layer.offset[p],
+                        pitch: layer.pitch[p],
+                    });
+                }
+            }
+            if planes.is_empty() {
+                return Err(DecodeError::HardwareFailure(
+                    "VA-API DMA-BUF export returned zero planes".into(),
+                ));
+            }
+
+            let coded_w = desc.width;
+            let coded_h = desc.height;
+            let display_w = u32::try_from(hw.width)
+                .ok()
+                .filter(|&w| w > 0)
+                .unwrap_or(coded_w)
+                .min(coded_w);
+            let display_h = u32::try_from(hw.height)
+                .ok()
+                .filter(|&h| h > 0)
+                .unwrap_or(coded_h)
+                .min(coded_h);
+            if coded_w == 0 || coded_h == 0 || display_w == 0 || display_h == 0 {
+                return Err(DecodeError::InvalidDimensions {
+                    width: display_w,
+                    height: display_h,
+                });
+            }
+
+            // Pin cloned VA-API `AVFrame` inside `DmaBufKeepAlive` so FFmpeg does not recycle
+            // this `VASurfaceID` while the EGL presenter is still sampling the DMA-BUF!
+            let cloned = unsafe { (zc.av_frame_clone)(self.hw_frame.ptr) };
+            if cloned.is_null() {
+                return Err(DecodeError::HardwareFailure(
+                    "av_frame_clone failed while pinning VA-API DMA-BUF surface".into(),
+                ));
+            }
+            let keepalive = DmaBufKeepAlive {
+                frame: cloned,
+                free_fn: zc.av_frame_free,
+                _libavutil: Arc::clone(&self.libavutil),
+                _libva: Arc::clone(&zc.libva),
+            };
+
+            let frame_pts = unsafe { read_av_frame_pts(self.hw_frame.ptr, self.util_major) };
+            let out_pts_us = if frame_pts != AV_NOPTS_VALUE && frame_pts >= 0 {
+                frame_pts as u64
+            } else {
+                fallback_pts_us
+            };
+            let primary_mod = objects[0].drm_format_modifier;
+            let (color_space, color_range) = self.color_meta();
+            let lease = DmaBufSurfaceLease::new(
+                desc.fourcc,
+                primary_mod,
+                coded_w,
+                coded_h,
+                0,
+                0,
+                display_w,
+                display_h,
+                objects,
+                planes,
+                Some(Box::new(keepalive)),
+            );
+            Ok(DecodedVideoFrame::from_gpu_backing(
+                display_w,
+                display_h,
+                layout,
+                color_space,
+                color_range,
+                out_pts_us,
+                0,
+                DecodedFrameBacking::DmaBuf(lease),
+            ))
+        }
+
         fn extract_sw_frame(
             &self,
             fallback_pts_us: u64,
@@ -5011,17 +7293,7 @@ mod linux_vaapi {
             };
 
             let raw_fmt = self.pix_fmts.to_raw_pixel_format(sw.format);
-            let (color_space, declared_range) = match self.vui_color {
-                Some(meta) => (
-                    if meta.color_space == ColorSpace::Unspecified {
-                        ColorSpace::Bt601
-                    } else {
-                        meta.color_space
-                    },
-                    meta.color_range,
-                ),
-                None => (ColorSpace::Bt601, ColorRange::Limited),
-            };
+            let (color_space, declared_range) = self.color_meta();
 
             let mut ptrs = Vec::with_capacity(3);
             for idx in 0..3 {
@@ -5081,12 +7353,17 @@ mod linux_vaapi {
                 };
                 let hw_fmt = unsafe { (*self.hw_frame.ptr).format };
                 if hw_fmt != self.pix_fmts.vaapi {
-                    // Fail honestly if FFmpeg silently fell back to CPU decode instead of VA-API.
                     return Err(DecodeError::HardwareFailure(format!(
                         "libavcodec did not output VAAPI hardware surface (got pix_fmt={hw_fmt}, expected={})",
                         self.pix_fmts.vaapi
                     )));
                 }
+
+                if let Some(ref zc) = self.zero_copy {
+                    latest = Some(self.export_dmabuf_frame(zc, fallback_pts_us)?);
+                    continue;
+                }
+
                 let _sw_unref = FrameUnrefGuard {
                     frame: self.sw_frame.ptr,
                     unref_fn: self.av_frame_unref,
@@ -5099,8 +7376,6 @@ mod linux_vaapi {
                         "av_hwframe_transfer_data(vaapi) failed: {xfer_rc}"
                     )));
                 }
-                // Preserve PTS and pending left/top/right/bottom crop metadata from `hw_frame`
-                // across `av_hwframe_transfer_data`, then apply remaining cropping on `sw_frame`.
                 let props_rc =
                     unsafe { (self.av_frame_copy_props)(self.sw_frame.ptr, self.hw_frame.ptr) };
                 if props_rc < 0 {
@@ -5120,20 +7395,6 @@ mod linux_vaapi {
             }
             Ok(latest)
         }
-    }
-
-    impl VideoDecoderBackend for VaapiH264Decoder {
-        fn backend_id(&self) -> DecoderBackendId {
-            DecoderBackendId::VaApi
-        }
-
-        fn codec(&self) -> VideoCodec {
-            VideoCodec::H264
-        }
-
-        fn tier(&self) -> DecoderTier {
-            DecoderTier::RamHw
-        }
 
         fn decode(
             &mut self,
@@ -5141,14 +7402,28 @@ mod linux_vaapi {
             pts_us: u64,
             is_keyframe: bool,
         ) -> Result<Option<DecodedVideoFrame>, DecodeError> {
-            match inspect_h264_sps_vui_color(packet) {
-                SpsColorParseResult::SpsWithColor(meta) => self.vui_color = Some(meta),
-                SpsColorParseResult::SpsWithoutColor => self.vui_color = None,
-                SpsColorParseResult::NoSpsPresent => {}
-            }
+            let effective_packet_owned: Option<Vec<u8>> = match self.codec {
+                VaapiCodecKind::H264 => {
+                    match inspect_h264_sps_vui_color(packet) {
+                        SpsColorParseResult::SpsWithColor(meta) => self.vui_color = Some(meta),
+                        SpsColorParseResult::SpsWithoutColor => self.vui_color = None,
+                        SpsColorParseResult::NoSpsPresent => {}
+                    }
+                    None
+                }
+                VaapiCodecKind::Hevc => {
+                    if let Some(meta) = inspect_hevc_sps_meta(packet) {
+                        self.vui_color = meta.vui_color;
+                    }
+                    let parsed = parse_hevc_annexb_to_hvcc(packet)?;
+                    let _ = self.hevc_param_sets.update(&parsed);
+                    Some(self.hevc_param_sets.ensure_annexb_param_sets(packet, &parsed))
+                }
+            };
+            let feed = effective_packet_owned.as_deref().unwrap_or(packet);
 
-            let len = c_int::try_from(packet.len()).map_err(|_| {
-                DecodeError::RecoverableStreamError("H.264 packet exceeds FFmpeg c_int limit".into())
+            let len = c_int::try_from(feed.len()).map_err(|_| {
+                DecodeError::RecoverableStreamError("packet exceeds FFmpeg c_int limit".into())
             })?;
             unsafe { (self.av_packet_unref)(self.pkt.ptr) };
             let alloc_rc = unsafe { (self.av_new_packet)(self.pkt.ptr, len) };
@@ -5165,7 +7440,7 @@ mod linux_vaapi {
                         "unexpected libavcodec AVPacket ABI layout".into(),
                     ));
                 }
-                ptr::copy_nonoverlapping(packet.as_ptr(), pkt.data, packet.len());
+                ptr::copy_nonoverlapping(feed.as_ptr(), pkt.data, feed.len());
                 let ts = i64::try_from(pts_us).unwrap_or(i64::MAX);
                 pkt.pts = ts;
                 pkt.dts = ts;
@@ -5186,7 +7461,7 @@ mod linux_vaapi {
             if send_rc < 0 {
                 if !is_keyframe && send_rc == AVERROR_INVALIDDATA {
                     return Err(DecodeError::RecoverableStreamError(format!(
-                        "VA-API H.264 bitstream error on non-keyframe: {send_rc}"
+                        "VA-API bitstream error on non-keyframe: {send_rc}"
                     )));
                 }
                 return Err(DecodeError::HardwareFailure(format!(
@@ -5207,19 +7482,172 @@ mod linux_vaapi {
             }
         }
     }
+
+    /// Native Linux GPU H.264 decoder backed by verified VA-API DRM hardware
+    /// (`VramHw` zero-copy DMA-BUF export + `RamHw` fallback).
+    pub struct VaapiH264Decoder {
+        core: VaapiDecoderCore,
+    }
+
+    impl VaapiH264Decoder {
+        pub fn new() -> Result<Self, DecodeError> {
+            Self::new_with_gpu_context(&GpuDecodeContext::None)
+        }
+
+        pub fn new_with_gpu_context(gpu_ctx: &GpuDecodeContext) -> Result<Self, DecodeError> {
+            Ok(Self {
+                core: VaapiDecoderCore::open(VaapiCodecKind::H264, gpu_ctx)?,
+            })
+        }
+    }
+
+    impl VideoDecoderBackend for VaapiH264Decoder {
+        fn backend_id(&self) -> DecoderBackendId {
+            DecoderBackendId::VaApi
+        }
+
+        fn codec(&self) -> VideoCodec {
+            self.core.video_codec()
+        }
+
+        fn tier(&self) -> DecoderTier {
+            self.core.tier()
+        }
+
+        fn decode(
+            &mut self,
+            packet: &[u8],
+            pts_us: u64,
+            is_keyframe: bool,
+        ) -> Result<Option<DecodedVideoFrame>, DecodeError> {
+            self.core.decode(packet, pts_us, is_keyframe)
+        }
+
+        fn reset(&mut self) {
+            self.core.reset();
+        }
+    }
+
+    /// Native Linux GPU HEVC (H.265 Main / Main10) decoder backed by verified VA-API DRM
+    /// hardware (`VramHw` zero-copy DMA-BUF export + `RamHw` NV12/P010 fallback).
+    pub struct VaapiHevcDecoder {
+        core: VaapiDecoderCore,
+    }
+
+    impl VaapiHevcDecoder {
+        pub fn new() -> Result<Self, DecodeError> {
+            Self::new_with_gpu_context(&GpuDecodeContext::None)
+        }
+
+        pub fn new_with_gpu_context(gpu_ctx: &GpuDecodeContext) -> Result<Self, DecodeError> {
+            Ok(Self {
+                core: VaapiDecoderCore::open(VaapiCodecKind::Hevc, gpu_ctx)?,
+            })
+        }
+    }
+
+    impl VideoDecoderBackend for VaapiHevcDecoder {
+        fn backend_id(&self) -> DecoderBackendId {
+            DecoderBackendId::VaApi
+        }
+
+        fn codec(&self) -> VideoCodec {
+            self.core.video_codec()
+        }
+
+        fn tier(&self) -> DecoderTier {
+            self.core.tier()
+        }
+
+        fn decode(
+            &mut self,
+            packet: &[u8],
+            pts_us: u64,
+            is_keyframe: bool,
+        ) -> Result<Option<DecodedVideoFrame>, DecodeError> {
+            self.core.decode(packet, pts_us, is_keyframe)
+        }
+
+        fn reset(&mut self) {
+            self.core.reset();
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_vaapi::{VaapiH264Decoder, VaapiProbeInfo, probe_vaapi_h264_device};
+pub use linux_vaapi::{
+    VaapiH264Decoder, VaapiHevcDecoder, VaapiProbeInfo, probe_vaapi_h264_device,
+    probe_vaapi_hevc_device,
+};
 
-/// Default cross-platform factory pairing native GPU hardware H.264 decode
+/// Probe the exact list of [`VideoCodec`]s supported by this host + build + [`GpuDecodeContext`],
+/// in preference order (H.264 baseline always included when decodable; HEVC included only when
+/// native hardware HEVC decode is verified available; VP9 included only when static or validated
+/// dynamic `libvpx` decode is available).
+pub fn probe_supported_codecs(gpu_ctx: &GpuDecodeContext) -> Vec<VideoCodec> {
+    let mut out = Vec::with_capacity(3);
+
+    // 1. H.264 baseline (HW or OpenH264 SW).
+    #[cfg(feature = "openh264-decode")]
+    {
+        out.push(VideoCodec::H264);
+    }
+    #[cfg(not(feature = "openh264-decode"))]
+    {
+        if DefaultDecoderFactory::open_native_h264_hw(gpu_ctx).is_ok()
+            || DefaultDecoderFactory::open_native_h264_hw(&GpuDecodeContext::None).is_ok()
+        {
+            out.push(VideoCodec::H264);
+        }
+    }
+
+    // 2. HEVC (H.265) hardware decode probe.
+    if DefaultDecoderFactory::is_native_hevc_hw_supported(gpu_ctx) {
+        out.push(VideoCodec::H265);
+    }
+
+    // 3. VP9 (4:2:0 / 4:2:2 / 4:4:4) software decode probe (validates dlopen/ABI before advertising).
+    if Vp9DecoderBackend::is_available() {
+        out.push(VideoCodec::Vp9);
+    }
+
+    out
+}
+
+/// Default cross-platform factory pairing native GPU hardware H.264 & HEVC decode
 /// (`VideoToolbox` on macOS, `Media Foundation D3D11/DXVA` on Windows, `VA-API`
-/// on Linux) at [`DecoderTier::RamHw`] with automatic single-display fallback to
-/// [`OpenH264DecoderBackend`] at [`DecoderTier::RamSw`].
-#[derive(Debug, Default)]
-pub struct DefaultDecoderFactory;
+/// on Linux) at [`DecoderTier::VramHw`] (when presenter provides [`GpuDecodeContext`])
+/// and [`DecoderTier::RamHw`], plus automatic single-display fallback to
+/// [`OpenH264DecoderBackend`] (H.264) and [`Vp9DecoderBackend`] (VP9 4:4:4) at
+/// [`DecoderTier::RamSw`].
+#[derive(Debug)]
+pub struct DefaultDecoderFactory {
+    gpu_context: parking_lot::Mutex<GpuDecodeContext>,
+}
+
+impl Default for DefaultDecoderFactory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl DefaultDecoderFactory {
+    pub fn new() -> Self {
+        Self {
+            gpu_context: parking_lot::Mutex::new(GpuDecodeContext::None),
+        }
+    }
+
+    pub fn with_gpu_context(gpu_context: GpuDecodeContext) -> Self {
+        Self {
+            gpu_context: parking_lot::Mutex::new(gpu_context),
+        }
+    }
+
+    pub fn gpu_context(&self) -> GpuDecodeContext {
+        self.gpu_context.lock().clone()
+    }
+
     /// Preferred HW backend identifier on the current host OS.
     pub const fn platform_hw_backend_id() -> DecoderBackendId {
         #[cfg(target_os = "macos")]
@@ -5236,21 +7664,28 @@ impl DefaultDecoderFactory {
         }
     }
 
-    fn open_native_h264_hw() -> Result<Box<dyn VideoDecoderBackend>, DecodeError> {
+    fn open_native_h264_hw(
+        gpu_ctx: &GpuDecodeContext,
+    ) -> Result<Box<dyn VideoDecoderBackend>, DecodeError> {
         #[cfg(target_os = "macos")]
         {
-            Ok(Box::new(VideoToolboxH264Decoder::new()?))
+            Ok(Box::new(VideoToolboxH264Decoder::new_with_gpu_context(
+                gpu_ctx,
+            )?))
         }
         #[cfg(target_os = "windows")]
         {
-            Ok(Box::new(MediaFoundationH264Decoder::new()?))
+            Ok(Box::new(MediaFoundationH264Decoder::new_with_gpu_context(
+                gpu_ctx,
+            )?))
         }
         #[cfg(target_os = "linux")]
         {
-            Ok(Box::new(VaapiH264Decoder::new()?))
+            Ok(Box::new(VaapiH264Decoder::new_with_gpu_context(gpu_ctx)?))
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
+            let _ = gpu_ctx;
             Err(DecodeError::HardwareFailure(format!(
                 "native H.264 hardware backend {:?} unsupported on this target OS",
                 Self::platform_hw_backend_id()
@@ -5258,20 +7693,57 @@ impl DefaultDecoderFactory {
         }
     }
 
+    fn open_native_hevc_hw(
+        gpu_ctx: &GpuDecodeContext,
+    ) -> Result<Box<dyn VideoDecoderBackend>, DecodeError> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Box::new(VideoToolboxHevcDecoder::new_with_gpu_context(
+                gpu_ctx,
+            )?))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Ok(Box::new(MediaFoundationHevcDecoder::new_with_gpu_context(
+                gpu_ctx,
+            )?))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Box::new(VaapiHevcDecoder::new_with_gpu_context(gpu_ctx)?))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = gpu_ctx;
+            Err(DecodeError::HardwareFailure(format!(
+                "native HEVC hardware backend {:?} unsupported on this target OS",
+                Self::platform_hw_backend_id()
+            )))
+        }
+    }
+
+    fn is_native_hevc_hw_supported(_gpu_ctx: &GpuDecodeContext) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            VideoToolboxHevcDecoder::is_hardware_supported()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            MediaFoundationHevcDecoder::is_hardware_supported()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            probe_vaapi_hevc_device().is_ok()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     /// Video codecs actually decodable by [`DefaultDecoderFactory`] in this build.
     pub fn supported_codecs() -> Vec<VideoCodec> {
-        #[cfg(feature = "openh264-decode")]
-        {
-            vec![VideoCodec::H264]
-        }
-        #[cfg(not(feature = "openh264-decode"))]
-        {
-            if Self::open_native_h264_hw().is_ok() {
-                vec![VideoCodec::H264]
-            } else {
-                Vec::new()
-            }
-        }
+        probe_supported_codecs(&GpuDecodeContext::None)
     }
 }
 
@@ -5282,11 +7754,33 @@ impl DecoderFactory for DefaultDecoderFactory {
         tier: DecoderTier,
     ) -> Result<Box<dyn VideoDecoderBackend>, DecodeError> {
         match (codec, tier) {
-            (VideoCodec::H264, DecoderTier::RamHw) => Self::open_native_h264_hw(),
-            #[cfg(feature = "openh264-decode")]
-            (VideoCodec::H264, DecoderTier::RamSw) => {
-                Ok(Box::new(OpenH264DecoderBackend::new()?))
+            (VideoCodec::H264, DecoderTier::VramHw) => {
+                let ctx = self.gpu_context.lock().clone();
+                if !ctx.is_gpu_enabled() {
+                    return Err(DecodeError::HardwareFailure(
+                        "VramHw H.264 requires an active presenter GpuDecodeContext".into(),
+                    ));
+                }
+                Self::open_native_h264_hw(&ctx)
             }
+            (VideoCodec::H264, DecoderTier::RamHw) => {
+                Self::open_native_h264_hw(&GpuDecodeContext::None)
+            }
+            #[cfg(feature = "openh264-decode")]
+            (VideoCodec::H264, DecoderTier::RamSw) => Ok(Box::new(OpenH264DecoderBackend::new()?)),
+            (VideoCodec::H265, DecoderTier::VramHw) => {
+                let ctx = self.gpu_context.lock().clone();
+                if !ctx.is_gpu_enabled() {
+                    return Err(DecodeError::HardwareFailure(
+                        "VramHw HEVC requires an active presenter GpuDecodeContext".into(),
+                    ));
+                }
+                Self::open_native_hevc_hw(&ctx)
+            }
+            (VideoCodec::H265, DecoderTier::RamHw) => {
+                Self::open_native_hevc_hw(&GpuDecodeContext::None)
+            }
+            (VideoCodec::Vp9, DecoderTier::RamSw) => Ok(Box::new(Vp9DecoderBackend::new()?)),
             (c, DecoderTier::VramHw | DecoderTier::RamHw) => Err(DecodeError::HardwareFailure(
                 format!(
                     "hardware backend {:?} unavailable for {:?} tier {:?} in this build",
@@ -5297,6 +7791,10 @@ impl DecoderFactory for DefaultDecoderFactory {
             )),
             (c, DecoderTier::RamSw) => Err(DecodeError::NoViableDecoder { codec: c }),
         }
+    }
+
+    fn rebind_gpu_context(&mut self, new_ctx: GpuDecodeContext) {
+        *self.gpu_context.lock() = new_ctx;
     }
 }
 
@@ -5349,7 +7847,16 @@ pub struct DisplayDecoderPipeline<F: DecoderFactory = DefaultDecoderFactory> {
 
 impl DisplayDecoderPipeline<DefaultDecoderFactory> {
     pub fn new_default(codec: VideoCodec) -> Result<Self, DecodeError> {
-        Self::with_factory(codec, DefaultDecoderFactory)
+        Self::with_factory(codec, DefaultDecoderFactory::new())
+    }
+
+    /// Initialize the default cross-platform decoder pipeline bound to a presenter's
+    /// [`GpuDecodeContext`] so `DecoderTier::VramHw` zero-copy decode is attempted first.
+    pub fn new_with_gpu_context(
+        codec: VideoCodec,
+        gpu_context: GpuDecodeContext,
+    ) -> Result<Self, DecodeError> {
+        Self::with_factory(codec, DefaultDecoderFactory::with_gpu_context(gpu_context))
     }
 }
 
@@ -5443,6 +7950,20 @@ impl<F: DecoderFactory> DisplayDecoderPipeline<F> {
         self.gated_non_keyframe_count = 0;
         self.startup_stall_since = None;
         self.hevc_zero_refs_rounds = 0;
+    }
+
+    /// Rebind the underlying GPU device context (e.g., after Windows `DXGI_ERROR_DEVICE_REMOVED`),
+    /// dropping the old decoder backend, clearing `VramHw` exclusions, re-arming the IDR gate,
+    /// and opening the highest viable decoder tier on the new GPU context.
+    pub fn rebind_gpu_context(
+        &mut self,
+        new_ctx: GpuDecodeContext,
+    ) -> Result<ActiveDecoderSpec, DecodeError> {
+        self.backend = None;
+        self.factory.rebind_gpu_context(new_ctx);
+        self.exclusions.clear_tier(DecoderTier::VramHw);
+        self.awaiting_keyframe = true;
+        self.open_exact_codec(self.codec)
     }
 
     /// Open the highest non-excluded tier for the EXACT requested `codec` without
@@ -6466,21 +8987,21 @@ mod tests {
         assert_ne!(f_2020[0..3], f_601[0..3], "BT.2020 must not render as BT.601");
         assert_ne!(f_2020[0..3], f_709[0..3], "BT.2020 must not render as BT.709");
 
-        // 2. Exact-codec `switch_codec(H265)` on `DefaultDecoderFactory` MUST fail closed
+        // 2. Exact-codec `switch_codec(Av1)` on `DefaultDecoderFactory` MUST fail closed
         // instead of silently returning an H.264 decoder!
         #[cfg(feature = "openh264-decode")]
         {
             let mut pipe = DisplayDecoderPipeline::new_default(VideoCodec::H264).unwrap();
             assert!(matches!(
-                pipe.switch_codec(VideoCodec::H265),
+                pipe.switch_codec(VideoCodec::Av1),
                 Err(DecodeError::NoViableDecoder {
-                    codec: VideoCodec::H265
+                    codec: VideoCodec::Av1
                 })
             ));
             assert!(matches!(
-                DisplayDecoderPipeline::new_default(VideoCodec::H265),
+                DisplayDecoderPipeline::new_default(VideoCodec::Av1),
                 Err(DecodeError::NoViableDecoder {
-                    codec: VideoCodec::H265
+                    codec: VideoCodec::Av1
                 })
             ));
         }
@@ -7472,5 +9993,110 @@ mod tests {
         assert!(p_fault.request_keyframe);
         assert!(mid.is_awaiting_keyframe());
         assert_eq!(mid.active_tier(), Some(DecoderTier::RamSw));
+    }
+
+    #[test]
+    fn p010_10bit_frame_bounds_and_rgba_conversion_work_cleanly() {
+        // 4x4 P010 full-range frame: Y = 0xFFFF (10-bit max), UV = (0x8000, 0x8000) neutral -> white RGBA.
+        let mut y = Vec::with_capacity(4 * 4 * 2);
+        for _ in 0..(4 * 4) {
+            y.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        }
+        let mut uv = Vec::with_capacity(2 * 2 * 4);
+        for _ in 0..(2 * 2) {
+            uv.extend_from_slice(&0x8000u16.to_le_bytes());
+            uv.extend_from_slice(&0x8000u16.to_le_bytes());
+        }
+        let planes = [
+            RawPlaneView {
+                data: &y,
+                offset: 0,
+                stride: 8,
+            },
+            RawPlaneView {
+                data: &uv,
+                offset: 0,
+                stride: 8,
+            },
+        ];
+        let frame = DecodedVideoFrame::from_raw_planes(
+            RawPixelFormat::P010,
+            ColorSpace::Bt2020,
+            ColorRange::Full,
+            4,
+            4,
+            42_000,
+            &planes,
+        )
+        .expect("P010 frame builds cleanly");
+        assert_eq!(frame.layout, PixelLayout::P010);
+        assert!(matches!(frame.backing, DecodedFrameBacking::Cpu { .. }));
+        let rgba = frame.to_rgba();
+        assert_eq!(rgba.len(), 4 * 4 * 4);
+        assert_eq!(&rgba[0..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn dmabuf_modifier_filter_fails_closed_on_empty_or_mismatched_pairs() {
+        let nv12 = u32::from_le_bytes(*b"NV12");
+        let p010 = u32::from_le_bytes(*b"P010");
+        assert!(!dmabuf_modifier_supported(&[], nv12, 0));
+        let table = vec![(nv12, 0u64), (p010, DRM_FORMAT_MOD_INVALID)];
+        assert!(dmabuf_modifier_supported(&table, nv12, 0));
+        assert!(!dmabuf_modifier_supported(&table, nv12, 0x0100_0000_0000_0001));
+        assert!(dmabuf_modifier_supported(&table, p010, 0x0100_0000_0000_0002));
+    }
+
+    #[test]
+    fn rebind_gpu_context_clears_vram_exclusion_and_rearms_idr_gate() {
+        struct RebindableFactory {
+            vram_ready: bool,
+        }
+        impl DecoderFactory for RebindableFactory {
+            fn open(
+                &self,
+                codec: VideoCodec,
+                tier: DecoderTier,
+            ) -> Result<Box<dyn VideoDecoderBackend>, DecodeError> {
+                match tier {
+                    DecoderTier::VramHw if self.vram_ready => Ok(Box::new(MockBackend {
+                        id: DecoderBackendId::D3d11Va,
+                        codec,
+                        tier: DecoderTier::VramHw,
+                        behavior: MockBehavior::DeliverYuvj420p,
+                    })),
+                    DecoderTier::VramHw => Err(DecodeError::HardwareFailure("device lost".into())),
+                    DecoderTier::RamHw => Ok(Box::new(MockBackend {
+                        id: DecoderBackendId::D3d11Va,
+                        codec,
+                        tier: DecoderTier::RamHw,
+                        behavior: MockBehavior::DeliverYuvj420p,
+                    })),
+                    DecoderTier::RamSw => Ok(Box::new(MockBackend {
+                        id: DecoderBackendId::OpenH264Sw,
+                        codec,
+                        tier: DecoderTier::RamSw,
+                        behavior: MockBehavior::DeliverYuvj420p,
+                    })),
+                }
+            }
+
+            fn rebind_gpu_context(&mut self, _new_ctx: GpuDecodeContext) {
+                self.vram_ready = true;
+            }
+        }
+
+        let mut pipe = DisplayDecoderPipeline::with_factory(
+            VideoCodec::H264,
+            RebindableFactory { vram_ready: false },
+        )
+        .unwrap();
+        assert_eq!(pipe.active_tier(), Some(DecoderTier::RamHw));
+        assert!(pipe.exclusions().is_excluded(VideoCodec::H264, DecoderTier::VramHw));
+
+        let spec = pipe.rebind_gpu_context(GpuDecodeContext::None).unwrap();
+        assert_eq!(spec.1, DecoderTier::VramHw);
+        assert_eq!(pipe.active_tier(), Some(DecoderTier::VramHw));
+        assert!(pipe.is_awaiting_keyframe());
     }
 }

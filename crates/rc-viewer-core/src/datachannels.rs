@@ -36,6 +36,7 @@ pub const DC_INPUT_RELIABLE: &str = "input-reliable";
 pub const DC_CLIPBOARD: &str = "clipboard";
 pub const DC_CURSOR: &str = "cursor";
 pub const DC_FILES: &str = "files";
+pub const DC_PRIVACY: &str = "privacy";
 
 pub const MAX_INPUT_PAYLOAD_BYTES: usize = 4096;
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -848,6 +849,22 @@ pub enum ControlOutMsg {
     AppsLaunch {
         id: String,
     },
+    /// Request a wire codec / chroma switch on `"video-bytes"` or QUIC `VideoBytes`
+    /// (`{"t":"rc:codec","codec":"h264"|"h265"|"vp9","chroma":"420"|"444"}`).
+    CodecPref {
+        codec: String,
+        chroma: Option<String>,
+    },
+    /// Transactional multi-monitor switch (`{"t":"rc:monitor","monitor":<idx>}`).
+    Monitor {
+        monitor: u8,
+    },
+    /// Query host display list (`{"t":"rc:displays.list"}`).
+    ListDisplays,
+    /// Toggle host Opus audio capture/pump (`{"t":"rc:audio.set","enabled":bool}`).
+    AudioSet {
+        enabled: bool,
+    },
 }
 
 /// Guard against forbidden control messages on the DataChannel (`rc:admin.takeover` is
@@ -960,6 +977,34 @@ impl ControlOutMsg {
             Self::AppsList => serde_json::json!({ "t": "rc:apps.list" }),
             Self::AppsFocus { id } => serde_json::json!({ "t": "rc:apps.focus", "id": id }),
             Self::AppsLaunch { id } => serde_json::json!({ "t": "rc:apps.launch", "id": id }),
+            Self::CodecPref { codec, chroma } => {
+                let clean = codec.trim().to_ascii_lowercase();
+                if !matches!(clean.as_str(), "h264" | "h265" | "hevc" | "vp9" | "av1") {
+                    return Err(ViewerError::DataChannel(format!(
+                        "invalid rc:codec value: {codec:?}"
+                    )));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("t".into(), serde_json::json!("rc:codec"));
+                obj.insert("codec".into(), serde_json::json!(clean));
+                if let Some(c) = chroma
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj.insert("chroma".into(), serde_json::json!(c));
+                }
+                serde_json::Value::Object(obj)
+            }
+            Self::Monitor { monitor } => serde_json::json!({
+                "t": "rc:monitor",
+                "monitor": monitor,
+            }),
+            Self::ListDisplays => serde_json::json!({ "t": "rc:displays.list" }),
+            Self::AudioSet { enabled } => serde_json::json!({
+                "t": "rc:audio.set",
+                "enabled": enabled,
+            }),
         };
         Ok(serde_json::to_string(&val)?)
     }
@@ -1019,6 +1064,17 @@ pub struct ControlParticipant {
     pub input: bool,
 }
 
+/// Remote host display descriptor returned by `rc:displays`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayDescriptor {
+    pub index: u8,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub primary: bool,
+}
+
 /// Agent -> Controller messages arriving on the `"control"` DataChannel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlInMsg {
@@ -1031,6 +1087,20 @@ pub enum ControlInMsg {
         native_w: u32,
         native_h: u32,
         viewers: u32,
+        /// Monotonic stream generation incremented on monitor/codec switches.
+        stream_gen: u64,
+        /// Active captured monitor index, when reported by host.
+        monitor: Option<u8>,
+    },
+    MonitorState {
+        ok: bool,
+        monitor: u8,
+        stream_gen: u64,
+        error: Option<String>,
+    },
+    Displays {
+        active: u8,
+        displays: Vec<DisplayDescriptor>,
     },
     MediaUnavailable {
         code: String,
@@ -1100,7 +1170,38 @@ pub fn parse_control_in_msg(raw: &str) -> Result<ControlInMsg> {
             native_w: val.get("native_w").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
             native_h: val.get("native_h").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
             viewers: val.get("viewers").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+            stream_gen: val.get("stream_gen").and_then(|v| v.as_u64()).unwrap_or(0),
+            monitor: val
+                .get("monitor")
+                .and_then(|v| v.as_u64())
+                .and_then(|m| u8::try_from(m).ok()),
         },
+        "rc:monitor.state" => ControlInMsg::MonitorState {
+            ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+            monitor: val
+                .get("monitor")
+                .and_then(|v| v.as_u64())
+                .and_then(|m| u8::try_from(m).ok())
+                .unwrap_or(0),
+            stream_gen: val.get("stream_gen").and_then(|v| v.as_u64()).unwrap_or(0),
+            error: val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        },
+        "rc:displays" => {
+            let active = val
+                .get("active")
+                .and_then(|v| v.as_u64())
+                .and_then(|m| u8::try_from(m).ok())
+                .unwrap_or(0);
+            let displays: Vec<DisplayDescriptor> = val
+                .get("displays")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            ControlInMsg::Displays { active, displays }
+        }
         "rc:media-unavailable" => ControlInMsg::MediaUnavailable {
             code: val
                 .get("code")
@@ -1738,6 +1839,64 @@ pub fn parse_cursor_msg(raw: &str) -> Result<CursorMsg> {
     }
 }
 
+/// Controller -> Agent messages sent over the `"privacy"` channel (gated on `Permissions::PRIVACY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivacyOutMsg {
+    Set { id: String, on: bool },
+    Status { id: String },
+}
+
+impl PrivacyOutMsg {
+    pub fn to_wire_json(&self) -> Result<String> {
+        let val = match self {
+            Self::Set { id, on } => serde_json::json!({
+                "t": "rc:privacy.set",
+                "id": id,
+                "on": on,
+            }),
+            Self::Status { id } => serde_json::json!({
+                "t": "rc:privacy.status",
+                "id": id,
+            }),
+        };
+        Ok(serde_json::to_string(&val)?)
+    }
+}
+
+/// Agent -> Controller privacy curtain state (`rc:privacy.state` matching `meshharbord/src/privacy.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyStateMsg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub host_muted: bool,
+}
+
+pub fn parse_privacy_state_msg(raw: &str) -> Result<PrivacyStateMsg> {
+    let val: serde_json::Value = serde_json::from_str(raw)?;
+    let tag = val.get("t").and_then(|v| v.as_str()).unwrap_or_default();
+    if tag != "rc:privacy.state" {
+        return Err(ViewerError::DataChannel(format!(
+            "unexpected privacy message tag: {tag:?}"
+        )));
+    }
+    Ok(PrivacyStateMsg {
+        id: val.get("id").and_then(|v| v.as_str()).map(str::to_string),
+        on: val.get("on").and_then(|v| v.as_bool()).unwrap_or(false),
+        reason: val
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        host_muted: val
+            .get("host_muted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    })
+}
+
 /// Typed control messages exchanged on the `"files"` DataChannel (`Permissions::FILES`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t")]
@@ -2094,5 +2253,66 @@ mod tests {
             .unwrap();
         assert_eq!(done.as_deref(), Some("hello world"));
         assert_eq!(r.pending_len(), 0);
+    }
+
+    #[test]
+    fn privacy_monitor_codec_pref_and_stream_gen_roundtrip_cleanly() {
+        let priv_set = PrivacyOutMsg::Set {
+            id: "req-1".into(),
+            on: true,
+        }
+        .to_wire_json()
+        .unwrap();
+        let pv: serde_json::Value = serde_json::from_str(&priv_set).unwrap();
+        assert_eq!(pv["t"], "rc:privacy.set");
+        assert_eq!(pv["id"], "req-1");
+        assert_eq!(pv["on"], true);
+
+        let st = parse_privacy_state_msg(
+            r#"{"t":"rc:privacy.state","id":"req-1","on":true,"host_muted":true}"#,
+        )
+        .unwrap();
+        assert!(st.on);
+        assert!(st.host_muted);
+        assert_eq!(st.reason, None);
+
+        let codec_msg = ControlOutMsg::CodecPref {
+            codec: "vp9".into(),
+            chroma: Some("444".into()),
+        }
+        .to_wire_json()
+        .unwrap();
+        let cv: serde_json::Value = serde_json::from_str(&codec_msg).unwrap();
+        assert_eq!(cv["t"], "rc:codec");
+        assert_eq!(cv["codec"], "vp9");
+        assert_eq!(cv["chroma"], "444");
+
+        let vi = parse_control_in_msg(
+            r#"{"t":"rc:video-info","codec":"h265","encoder":"nvenc","hardware":true,"native_w":2560,"native_h":1440,"stream_gen":3,"monitor":1}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            vi,
+            ControlInMsg::VideoInfo {
+                codec: Some(VideoCodec::H265),
+                stream_gen: 3,
+                monitor: Some(1),
+                ..
+            }
+        ));
+
+        let ms = parse_control_in_msg(
+            r#"{"t":"rc:monitor.state","ok":true,"monitor":1,"stream_gen":3}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ms,
+            ControlInMsg::MonitorState {
+                ok: true,
+                monitor: 1,
+                stream_gen: 3,
+                error: None
+            }
+        ));
     }
 }
