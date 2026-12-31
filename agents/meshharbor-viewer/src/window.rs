@@ -74,7 +74,7 @@ use crate::ipc::{
     classify_decoder_tier,
 };
 use crate::presenter::{
-    PlatformSurfaceHandles, RgbaCompositor, VideoPresenter, ViewportMapping,
+    PlatformSurfaceHandles, RgbaCompositor, ViewportMapping,
     try_create_platform_gpu_presenter,
 };
 
