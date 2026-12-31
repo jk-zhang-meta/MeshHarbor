@@ -14,6 +14,22 @@
           size="small"
           variant="tonal"
           color="primary"
+          prepend-icon="mdi-shield-crown-outline"
+          data-testid="devices-management-btn"
+          @click="openManagementDrawer()"
+        >
+          {{ t('mh.mgmtDevices.title') }}
+          <span
+            v-if="managementDeviceCount > 0"
+            class="ml-1 mh-tabular"
+            data-testid="devices-management-count"
+          >
+            ({{ managementDeviceCount }})
+          </span>
+        </v-btn>
+        <v-btn
+          size="small"
+          variant="outlined"
           prepend-icon="mdi-console-network-outline"
           data-testid="devices-open-ssh-drawer-btn"
           @click="openSshDrawer()"
@@ -32,17 +48,7 @@
       </div>
     </div>
 
-    <!-- Super-Admin 3-Axis Scope Bar (`workspace-web` / PersonalWeb :57006 ONLY — NEVER in personal mode or Desktop) -->
-    <component
-      :is="SuperAdminScopeBar"
-      v-if="showSuperAdminScopeBar"
-      :user-id="scopeUserId"
-      :agent-id="scopeAgentId"
-      @update:user-id="onScopeUserSelected"
-      @update:agent-id="onScopeAgentSelected"
-    />
-
-    <!-- Device Class Axis (Personal: Device Class x Feature; Super-Admin: Account x Device/Class x Feature) -->
+    <!-- Device Class Axis (Own Devices Only) -->
     <div class="d-flex align-center flex-wrap ga-2 mb-3" data-testid="devices-class-pills-bar">
       <span class="text-caption text-medium-emphasis">{{ t('mh.deviceClass.filterLabel') }}:</span>
       <v-chip
@@ -203,18 +209,42 @@
       @open-ssh="(aid) => openSshDrawer([aid])"
       @upgrade="runSingleUpgrade"
     />
+
+    <!-- Apple Native Sequoia Management Devices Sheet (Accessible to EVERY Account Owner) -->
+    <v-dialog
+      v-if="managementDrawerOpen"
+      v-model="managementDrawerOpen"
+      max-width="720"
+      scrollable
+      data-testid="management-devices-drawer"
+    >
+      <v-card class="mgmt-devices-sheet">
+        <v-card-text class="pa-4 pa-md-5">
+          <ManagementDevicesPanel
+            v-if="tenantId"
+            :key="tenantId"
+            :tenant-id="tenantId"
+            closable
+            @close="managementDrawerOpen = false"
+            @updated="onManagementDevicesUpdated"
+          />
+        </v-card-text>
+      </v-card>
+    </v-dialog>
   </v-container>
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AgentsSection from '@/components/admin/AgentsSection.vue'
 import ManagedDevicesSection from '@/components/admin/ManagedDevicesSection.vue'
 import DesktopPageLoadingShell from '@/components/desktop/DesktopPageLoadingShell.vue'
 import DeviceHubDrawer, { type DeviceHubTarget } from '@/components/devices/DeviceHubDrawer.vue'
+import ManagementDevicesPanel from '@/components/devices/ManagementDevicesPanel.vue'
 import SshTerminalDrawer from '@/components/ssh/SshTerminalDrawer.vue'
+import type { ManagementDevicesResponse } from '@/api/managementDevices'
 import { currentPlatformView } from '@/api/platformView'
 import { useDeferredTab, useViewActive } from '@/composables/useKeepAliveState'
 import { getPlatformAdapter, isSuperAdminBuildEnabled } from '@/platform'
@@ -241,68 +271,15 @@ const agentStore = useAgentStore()
 const deviceStore = useDeviceStore()
 const { isActive, onActivate } = useViewActive()
 
-const showSuperAdminScopeBar = computed(
-  () => isSuperAdminBuildEnabled() && auth.isSuperAdminWorkspace,
-)
-const SuperAdminScopeBar = isSuperAdminBuildEnabled()
-  ? defineAsyncComponent(() => import('@/components/workspace/SuperAdminScopeBar.vue'))
-  : null
+const managementDrawerOpen = ref(false)
+const managementOverrideCount = ref<number | null>(null)
 
-function resolveScopeUserFromQuery(q: Record<string, unknown>): string | null {
-  if (q.account_scope === 'guest_only' || q.access === 'guest' || q.user_id === '__guest__') {
-    return '__guest__'
-  }
-  const raw = q.user_id ?? q.owner
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+function openManagementDrawer() {
+  managementDrawerOpen.value = true
 }
 
-function resolveScopeAgentFromQuery(q: Record<string, unknown>): string | null {
-  const raw = q.agent_id ?? q.device_id
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
-}
-
-const scopeUserId = ref<string | null>(
-  resolveScopeUserFromQuery(route.query as Record<string, unknown>),
-)
-const scopeAgentId = ref<string | null>(
-  resolveScopeAgentFromQuery(route.query as Record<string, unknown>),
-)
-
-function syncScopeFromRoute(q: Record<string, unknown>) {
-  const nextUser = resolveScopeUserFromQuery(q)
-  if (nextUser !== scopeUserId.value) scopeUserId.value = nextUser
-  const nextAgent = resolveScopeAgentFromQuery(q)
-  if (nextAgent !== scopeAgentId.value) scopeAgentId.value = nextAgent
-}
-
-watch(
-  () => route.query,
-  (q) => {
-    if (!isActive.value) return
-    syncScopeFromRoute(q as Record<string, unknown>)
-  },
-)
-
-function onScopeUserSelected(next: string | null) {
-  scopeUserId.value = next
-  const query: Record<string, unknown> = { ...route.query }
-  if (next === '__guest__') {
-    query.account_scope = 'guest_only'
-    query.access = 'guest'
-    delete query.user_id
-    delete query.owner
-  } else if (next) {
-    query.user_id = next
-    query.owner = next
-    delete query.account_scope
-    if (query.access === 'guest') delete query.access
-  } else {
-    delete query.user_id
-    delete query.owner
-    delete query.account_scope
-    if (query.access === 'guest') delete query.access
-  }
-  void router.replace({ query: query as Record<string, string> })
+function onManagementDevicesUpdated(res: ManagementDevicesResponse) {
+  managementOverrideCount.value = res.management_device_ids.length
 }
 
 const sshDrawerOpen = ref(false)
@@ -318,7 +295,8 @@ const tenantId = computed(() => String(route.params.tenantId || tenantStore.curr
 
 const allTargets = computed<Array<DeviceHubTarget & { ownerId?: string | null; isGuest: boolean }>>(() => {
   const byId = new Map<string, DeviceHubTarget & { ownerId?: string | null; isGuest: boolean }>()
-  const uid = auth.user?.id ?? null
+  const uid = auth.user?.id?.trim() || null
+  const currentTid = tenantId.value
 
   const upsert = (raw: {
     id: string
@@ -340,19 +318,25 @@ const allTargets = computed<Array<DeviceHubTarget & { ownerId?: string | null; i
     is_guest?: boolean | null
     ephemeral?: boolean | null
     is_temporary?: boolean | null
+    invite?: unknown
   }) => {
     const tags = Array.isArray(raw.tags) ? raw.tags.map(normalizeDeviceTag) : []
     const ownerId = (raw.owner_user_id || raw.user_id || '').trim() || null
-    const isGuest = Boolean(
-      raw.guest_enrollment || raw.is_guest || raw.ephemeral || raw.is_temporary || !ownerId,
-    )
+    const isGuest = Boolean(raw.guest_enrollment || raw.is_guest)
+    // Default Devices view is strictly own-only: require a verified signed-in
+    // user and matching owner_user_id in the current tenant; strictly exclude
+    // Guest, foreign-tenant, foreign-owner, and ownerless rows.
+    if (isGuest) return
+    if (currentTid && raw.tenant_id && raw.tenant_id !== currentTid) return
+    if (!uid || !ownerId || ownerId !== uid) return
+
     const canPowerControl = Boolean(
-      auth.isSuperAdminWorkspace || (!isGuest && uid && ownerId === uid),
+      !isGuest && !raw.ephemeral && !raw.is_temporary && uid && ownerId === uid,
     )
     byId.set(raw.id, {
       id: raw.id,
       name: raw.display_name || raw.name,
-      tenantId: raw.tenant_id || tenantId.value || null,
+      tenantId: raw.tenant_id || currentTid || null,
       online: Boolean(raw.is_online || raw.presence === 'online'),
       tags,
       deviceClass: classifyDeviceClass({
@@ -364,11 +348,9 @@ const allTargets = computed<Array<DeviceHubTarget & { ownerId?: string | null; i
         name: raw.display_name || raw.name,
       }),
       ownerId,
-      isGuest,
+      isGuest: false,
       canPowerControl,
-      ownerLabel: showSuperAdminScopeBar.value
-        ? raw.owner_email || raw.owner_user_id || (isGuest ? t('mh.superAdminScope.guestBadge') : null)
-        : null,
+      ownerLabel: null,
     })
   }
 
@@ -386,22 +368,38 @@ const allTargets = computed<Array<DeviceHubTarget & { ownerId?: string | null; i
   return Array.from(byId.values())
 })
 
+const deviceStoreManagementSignature = computed(() => {
+  const facetCount =
+    typeof deviceStore.facets?.management_devices === 'number'
+      ? deviceStore.facets.management_devices
+      : 'none'
+  const itemFlags = deviceStore.items
+    .map(
+      (r) =>
+        `${r.id}:${r.tenant_id ?? ''}:${r.owner_user_id ?? ''}:${r.is_guest ? 1 : 0}:${r.is_management_device ? 1 : 0}`,
+    )
+    .join(',')
+  return `${facetCount}|${itemFlags}`
+})
+
+const managementDeviceCount = computed(() => {
+  const uid = auth.user?.id?.trim() || null
+  if (!uid) return 0
+  if (managementOverrideCount.value !== null) return managementOverrideCount.value
+  const fromFacet = deviceStore.facets?.management_devices
+  if (typeof fromFacet === 'number') return fromFacet
+  const currentTid = tenantId.value
+  return deviceStore.items.filter((r) => {
+    if (!r.is_management_device || r.is_guest) return false
+    if (currentTid && r.tenant_id && r.tenant_id !== currentTid) return false
+    return (r.owner_user_id || '').trim() === uid
+  }).length
+})
+
 const filteredTargets = computed(() =>
   allTargets.value.filter((d) => {
     if (selectedClass.value && d.deviceClass !== selectedClass.value) return false
     if (selectedTag.value && !d.tags.includes(selectedTag.value)) return false
-    if (showSuperAdminScopeBar.value && scopeUserId.value) {
-      if (scopeUserId.value === '__guest__') {
-        if (!d.isGuest) return false
-      } else {
-        // Super-Admin Sovereignty (§8) + P1-12: Exclude guests AND ownerless rows
-        // when filtering a concrete user (guests carry admin's owner_user_id!).
-        if (d.isGuest || !d.ownerId || d.ownerId !== scopeUserId.value) {
-          return false
-        }
-      }
-    }
-    if (scopeAgentId.value && d.id !== scopeAgentId.value) return false
     return true
   }),
 )
@@ -446,13 +444,18 @@ function openDeviceHub(dev: DeviceHubTarget) {
   hubOpen.value = true
 }
 
-function onScopeAgentSelected(agentId: string | null) {
-  scopeAgentId.value = agentId
-  if (agentId) {
-    const found = allTargets.value.find((d) => d.id === agentId)
-    if (found) openDeviceHub(found)
-  }
-}
+watch(
+  [
+    tenantId,
+    () => auth.user?.id?.trim() ?? '',
+    () => deviceStore.items,
+    deviceStoreManagementSignature,
+  ],
+  () => {
+    managementOverrideCount.value = null
+  },
+  { flush: 'sync' },
+)
 
 async function runTaggedBatchUpgrade() {
   if (!tenantId.value || taggedOnlineIds.value.length === 0) return
@@ -538,7 +541,6 @@ watch(
 )
 
 onActivate(() => {
-  syncScopeFromRoute(route.query as Record<string, unknown>)
   redirectLegacySharingTab(route.query.tab, tenantId.value)
 })
 

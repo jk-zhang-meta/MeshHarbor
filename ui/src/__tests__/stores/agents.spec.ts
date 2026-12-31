@@ -90,9 +90,8 @@ describe('useAgentStore', () => {
     })
     const s = useAgentStore()
     await s.fetchAgents(TENANT_ID)
-    // per_page=100 (the server cap): without it the server defaulted to 25
-    // and every consumer saw a silently truncated fleet.
-    expect(mockApi.get).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/agent?per_page=100`)
+    // per_page=100 (the server cap) and unconditional scope=own default for all users.
+    expect(mockApi.get).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/agent?per_page=100&scope=own`)
     expect(s.agents).toHaveLength(2)
     expect(s.total).toBe(2)
   })

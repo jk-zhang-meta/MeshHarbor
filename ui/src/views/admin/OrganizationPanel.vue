@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <PlatformAccountsView v-if="auth.isSuperAdminWorkspace" />
+  <PlatformAccountsView v-if="auth.isSuperAdminWorkspace && activeTab !== 'admin-grants'" />
   <v-container v-else fluid class="pa-2 pa-md-4 pa-xl-6">
     <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
       <div>
@@ -100,7 +100,10 @@
 
     <!-- Tab 2: Policies -->
     <SettingsSection v-else-if="renderedTab === 'admin-settings'" :tenant-id="tenantId" />
-    <GrantsSection v-else-if="renderedTab === 'admin-grants' && tenantId" :key="tenantId" :tenant-id="tenantId" />
+    <div v-else-if="renderedTab === 'admin-grants' && tenantId" class="d-flex flex-column ga-5">
+      <ManagementDevicesPanel :key="`mgmt-${tenantId}`" :tenant-id="tenantId" />
+      <GrantsSection :key="tenantId" :tenant-id="tenantId" />
+    </div>
   </v-container>
 </template>
 
@@ -118,6 +121,7 @@ import MembersSection from '@/components/admin/MembersSection.vue'
 import InviteManageView from '@/views/invite/InviteManageView.vue'
 import SettingsSection from '@/components/admin/SettingsSection.vue'
 import GrantsSection from '@/components/admin/GrantsSection.vue'
+import ManagementDevicesPanel from '@/components/devices/ManagementDevicesPanel.vue'
 
 type OrgTab = 'admin-members' | 'admin-settings' | 'admin-grants'
 type MembersSub = 'members' | 'invites'

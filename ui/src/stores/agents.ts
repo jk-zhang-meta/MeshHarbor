@@ -445,8 +445,10 @@ export interface Agent {
   gpu_inventory?: import('@/api/gpu').GpuInventory | null
   /** Super-admin only: true for Guest devices; omitted/false otherwise. */
   is_guest?: boolean
-  /** True for devices pinned as management devices in `management_domain`; omitted/false otherwise. */
+  /** True for devices designated as Management Devices; omitted/false otherwise. */
   is_management_device?: boolean
+  /** 3-tier classification for one-way management protection. */
+  device_tier?: 'management' | 'standard' | 'invited'
 }
 
 /** Fleet RPC — whether a device accepts remote commands at all. Mirrors the
@@ -1052,7 +1054,7 @@ export const useAgentStore = defineStore('agents', () => {
 
   async function fetchAgents(
     tenantId: string,
-    opts: { scope?: 'all' | 'tenant'; ownerUserId?: string } = {},
+    opts: { scope?: 'own' | 'all' | 'others' | 'guests' | 'tenant'; ownerUserId?: string } = {},
   ) {
     const tenantStore = useTenantStore()
     const currentTidAtStart = tenantStore.current?.id ?? null
@@ -1079,9 +1081,8 @@ export const useAgentStore = defineStore('agents', () => {
       // endpoint is the paginated path for that scale.
       const params = new URLSearchParams()
       params.set('per_page', '100')
-      const scope =
-        opts.scope ?? (useAuthStore().user?.is_platform_admin ? 'all' : undefined)
-      if (scope) params.set('scope', scope)
+      const scope = opts.scope ?? 'own'
+      params.set('scope', scope)
       const ownerUserId = opts.ownerUserId?.trim()
       if (ownerUserId) params.set('owner_user_id', ownerUserId)
       const resp = await api.get<AgentListResponse>(

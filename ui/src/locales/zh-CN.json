@@ -1929,6 +1929,8 @@
     "nav": {
       "account": "账号",
       "accounts": "账号管理",
+      "superadmin": "超管",
+      "managementDevices": "管理设备",
       "safeBrowser": "安全浏览器",
       "myDevices": "我的设备与分享",
       "deviceShares": "设备分享",
@@ -5118,6 +5120,10 @@
     "api": {
       "httpError": "请求错误（HTTP {status}）",
       "notAMember": "你已不再是该组织的成员。",
+      "unauthorized": "登录状态已失效，请重新登录。",
+      "forbidden": "你没有权限执行此操作。",
+      "notFound": "未找到目标设备或资源。",
+      "conflict": "配置已在其他地方更新，请刷新后重试。",
       "rateLimitedRetryAfter": "请求过于频繁，请在 {sec} 秒后重试。",
       "rateLimited": "请求过于频繁，请稍后再试。",
       "unreachable": "无法连接到服务器，请稍后再试。",
@@ -5529,6 +5535,92 @@
       "allAccountsAndGuests": "全部账号与访客设备",
       "guestDevicesOnly": "仅访客 / 临时设备",
       "guestBadge": "访客设备"
+    },
+    "mgmtDevices": {
+      "title": "管理设备",
+      "subtitle": "选择您名下的可信设备作为管理设备，开启三层单向保护。",
+      "configuredCount": "已设 {n} 台",
+      "ruleTitle": "三层设备单向保护说明",
+      "tier": {
+        "management": "管理",
+        "standard": "普通",
+        "invited": "邀请·分享"
+      },
+      "tierDesc": {
+        "management": "您可信的主控设备，可单向访问和管理名下的普通设备及邀请/分享设备，同时受保护不被反向控制。",
+        "standard": "您的常规个人设备，由管理设备单向管理，不能反向控制或推送文件至管理设备。",
+        "invited": "通过临时邀请或设备分享接入的外部设备，无法反向控制您的管理设备。"
+      },
+      "filter": {
+        "all": "全部"
+      },
+      "pinnedBadge": "系统固定",
+      "invitedReadOnlyHint": "邀请或分享设备不可设为管理设备",
+      "pinnedReadOnlyHint": "已由服务端固定为管理设备",
+      "unconfiguredHint": "尚未指定管理设备。开启下方任意一台自有设备后，单向保护将自动生效。",
+      "searchPlaceholder": "搜索设备名称或操作系统…",
+      "empty": "当前账号下暂无已注册设备。",
+      "emptyFiltered": "没有符合当前筛选条件的设备。",
+      "toggleAria": "切换 {name} 的管理设备状态",
+      "enabledNotice": "已将 {name} 设为管理设备。",
+      "disabledNotice": "已取消 {name} 的管理设备设置。",
+      "loadFailed": "无法加载管理设备列表。",
+      "saveFailed": "无法保存管理设备设置。",
+      "menuSet": "设为管理设备",
+      "menuUnset": "取消管理设备"
+    },
+    "superadmin": {
+      "title": "超管设备总览",
+      "badge": "超管",
+      "subtitle": "统一查看并管理全平台所有账号的设备以及未登录 Guest 设备。",
+      "kpi": {
+        "all": "全部设备",
+        "others": "其他账号",
+        "guests": "未登录 Guest",
+        "matching": "当前筛选",
+        "onlineCount": "{n} 台在线",
+        "accountsCount": "{n} 个账号",
+        "guestsHint": "未登录访客设备",
+        "onlineInView": "当前 {n} 台在线"
+      },
+      "tabs": {
+        "all": "全部",
+        "others": "其他账号",
+        "guests": "未登录 Guest"
+      },
+      "presence": {
+        "all": "全部状态",
+        "online": "在线",
+        "offline": "离线"
+      },
+      "searchPlaceholder": "搜索设备名称、所属账号、IP 或标签…",
+      "accountFilterLabel": "按账号筛选",
+      "osFilterLabel": "操作系统",
+      "guestBadge": "未登录 Guest",
+      "guestAccountLabel": "未登录 Guest",
+      "col": {
+        "actions": "快捷操作",
+        "device": "设备",
+        "account": "所属账号",
+        "status": "状态",
+        "system": "系统与版本",
+        "network": "网络位置"
+      },
+      "action": {
+        "remoteControl": "远控",
+        "ssh": "SSH",
+        "exec": "命令",
+        "manage": "管理"
+      },
+      "emptyAll": "全平台暂无已注册设备。",
+      "emptyOthers": "暂无其他账号的设备。",
+      "emptyGuests": "当前没有未登录 Guest 设备。",
+      "emptyFiltered": "没有符合当前筛选条件的设备。",
+      "emptyHint": "可切换分类标签或重置筛选条件后查看。",
+      "loadFailed": "无法加载全平台设备列表。",
+      "execLoadFailed": "无法打开该设备的远程命令控制台。",
+      "execForbidden": "你没有权限在该设备上执行远程命令。",
+      "upgradeFailed": "无法向该设备下发更新指令。"
     },
     "platformClipboard": {
       "title": "全平台剪贴板管理",

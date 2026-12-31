@@ -140,11 +140,17 @@ export interface DeviceRow {
   is_outdated?: boolean
   /** Super-admin only: true for Guest devices; omitted/false otherwise. */
   is_guest?: boolean
-  /** True for devices pinned as management devices in `management_domain`; omitted/false otherwise. */
+  /** True for devices designated as Management Devices; omitted/false otherwise. */
   is_management_device?: boolean
+  /** True when pinned as a Management Device by server policy (cannot be unset). */
+  is_pinned?: boolean
+  /** 3-tier classification for one-way management protection. */
+  device_tier?: 'management' | 'standard' | 'invited'
+  /** Cross-account shared device marker when surfaced. */
+  is_shared?: boolean
 }
 
-interface DeviceListResponse {
+export interface DeviceListResponse {
   items: DeviceRow[]
   total: number
   page: number
@@ -155,6 +161,8 @@ interface DeviceListResponse {
   platform_admin_active?: boolean
 }
 
+export type DeviceListScope = 'own' | 'all' | 'others' | 'guests' | 'tenant'
+
 export interface DeviceFetchOpts {
   page?: number
   perPage?: number
@@ -163,7 +171,8 @@ export interface DeviceFetchOpts {
   dir?: 'asc' | 'desc'
   kind?: 'agent' | 'tunnel_client'
   ownerUserId?: string
-  scope?: 'all' | 'tenant'
+  owner?: string
+  scope?: DeviceListScope
   presence?: DevicePresenceFilter
   access?: DeviceAccessFilter
   os?: DeviceOsFilter
@@ -238,7 +247,12 @@ export const useDeviceStore = defineStore('devices', () => {
       if (opts.dir) params.set('dir', opts.dir)
       if (opts.kind) params.set('kind', opts.kind)
       const ownerUserId = opts.ownerUserId?.trim()
+      const owner = opts.owner?.trim()
       if (ownerUserId) params.set('owner_user_id', ownerUserId)
+      if (owner) {
+        params.set('owner', owner)
+        if (!ownerUserId) params.set('owner_user_id', owner)
+      }
       if (opts.scope) params.set('scope', opts.scope)
       if (opts.presence) params.set('presence', opts.presence)
       if (opts.access) params.set('access', opts.access)
@@ -322,6 +336,13 @@ export const useDeviceStore = defineStore('devices', () => {
     }
   }
 
+  /** Invalidate any in-flight `fetchDevices()` response so stale reads started
+   *  before a mutation (e.g. Management Device updates) never overwrite newer state. */
+  function invalidateInFlightFetches() {
+    fetchSeq += 1
+    loading.value = false
+  }
+
   return {
     items,
     owners,
@@ -335,6 +356,7 @@ export const useDeviceStore = defineStore('devices', () => {
     error,
     presenceDirtySeq,
     fetchDevices,
+    invalidateInFlightFetches,
     applyPresence,
     patchRow,
   }

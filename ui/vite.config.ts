@@ -9,6 +9,7 @@ import { resolve } from 'path'
 type BuildTarget = 'personal-web' | 'workspace-web' | 'desktop'
 
 const DESKTOP_EXCLUDED_PATTERNS = [
+  /views\/admin\/SuperadminView(?:\.vue)?$/,
   /views\/admin\/PlatformAccountsView(?:\.vue)?$/,
   /views\/admin\/OrganizationPanel(?:\.vue)?$/,
   /views\/account\/AccountApprovalView(?:\.vue)?$/,

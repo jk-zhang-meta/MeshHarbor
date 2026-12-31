@@ -135,6 +135,42 @@ const _routeNavigating = ref(false)
 /** Reactive flag indicating an in-flight route transition (used with 150ms delayed top bar). */
 export const isRouteNavigating = readonly(_routeNavigating)
 
+const webSuperadminRootChildren: RouteRecordRaw[] = !isDesktopBuild && routeLoaders.superadmin
+  ? [
+      {
+        // Dedicated Web Superadmin shortcut — resolves default tenant and opens `/tenant/:tid/superadmin`.
+        path: 'superadmin',
+        name: 'superadmin-root',
+        component: routeLoaders.superadmin,
+        meta: { module: 'fleet', titleKey: 'mh.superadmin.title' },
+      },
+    ]
+  : []
+
+const webSuperadminTenantChildren: RouteRecordRaw[] = !isDesktopBuild && routeLoaders.superadmin
+  ? [
+      {
+        // Dedicated Web Superadmin Console — accessible ANYTIME logged into a platform admin account
+        // (`auth.user?.is_platform_admin === true`), on BOTH `:443` and `:57006`.
+        path: 'superadmin',
+        name: 'superadmin',
+        component: routeLoaders.superadmin,
+        meta: { module: 'fleet', titleKey: 'mh.superadmin.title' },
+      },
+    ]
+  : []
+
+const personalGrantsFallbackChildren: RouteRecordRaw[] = !superAdminBuild && !isDesktopBuild
+  ? [
+      {
+        path: 'admin/grants',
+        name: 'admin-grants',
+        component: routeLoaders.managementDevices,
+        meta: { titleKey: 'mh.mgmtDevices.title' },
+      },
+    ]
+  : []
+
 const superAdminRootChildren: RouteRecordRaw[] = superAdminBuild
   ? [
       {
@@ -414,6 +450,7 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/remote/SharedRemoteView.vue'),
         meta: { module: 'remote', remountOn: 'shareId', titleKey: 'mh.nav.deviceShares' },
       },
+      ...webSuperadminRootChildren,
       ...superAdminRootChildren,
       {
         path: 'profile/edit',
@@ -454,6 +491,13 @@ const routes: RouteRecordRaw[] = [
             name: 'devices',
             component: routeLoaders.devices,
             meta: { module: 'fleet', titleKey: 'mh.nav.devices' },
+          },
+          {
+            // Management Devices settings — accessible to EVERY logged-in account owner.
+            path: 'management-devices',
+            name: 'management-devices',
+            component: routeLoaders.managementDevices,
+            meta: { module: 'fleet', titleKey: 'mh.mgmtDevices.title' },
           },
           {
             // Unified standalone Sharing & Invitations module (Device Shares + Temporary Invitations).
@@ -557,6 +601,8 @@ const routes: RouteRecordRaw[] = [
               { path: 'inventory',      redirect: (to) => ({ name: 'network-advanced', params: to.params, query: { ...to.query, sub: 'inventory' } }) },
             ],
           },
+          ...webSuperadminTenantChildren,
+          ...personalGrantsFallbackChildren,
           ...superAdminTenantChildren,
           {
             // 0.5.0 — Unified SSH & Remote Control Monitoring Console
@@ -743,15 +789,24 @@ router.beforeEach((to, from) => {
   const isTenantAdminRoute =
     to.name === 'admin-members' ||
     to.name === 'admin-settings' ||
-    to.name === 'admin-grants' ||
     to.name === 'admin-roles' ||
     to.name === 'invites'
+  const isSuperadminConsoleRoute =
+    to.name === 'superadmin' || to.name === 'superadmin-root'
   const operatorPage =
     to.name === 'platform-accounts' ||
     to.name === 'account-approval' ||
     to.name === 'observability'
 
-  if (!isDeviceSharesRedirect && !isMyDevicesRedirect && !isDashboardRedirect && !hint && !operatorPage && !isTenantAdminRoute) {
+  if (
+    !isDeviceSharesRedirect &&
+    !isMyDevicesRedirect &&
+    !isDashboardRedirect &&
+    !hint &&
+    !operatorPage &&
+    !isTenantAdminRoute &&
+    !isSuperadminConsoleRoute
+  ) {
     return
   }
 
@@ -837,6 +892,22 @@ router.beforeEach((to, from) => {
 
     const authed = await ensureAuthAndPlatform()
     if (!authed) return { name: 'my-devices' }
+
+    if (isSuperadminConsoleRoute) {
+      if (!auth.isPlatformAdmin) {
+        const tid = String(to.params.tenantId || '') || (await resolveDefaultTenantId())
+        return tid
+          ? { name: 'devices', params: { tenantId: tid } }
+          : { name: 'my-devices' }
+      }
+      if (to.name === 'superadmin-root') {
+        const tid = await resolveDefaultTenantId()
+        return tid
+          ? { name: 'superadmin', params: { tenantId: tid }, query: to.query, hash: to.hash }
+          : { name: 'my-devices' }
+      }
+      return
+    }
 
     if (operatorPage) {
       if (!auth.isSuperAdminWorkspace) {

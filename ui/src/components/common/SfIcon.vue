@@ -204,6 +204,12 @@
       <path d="M6.25 8l2.5 2-2.5 2M10.5 12h3.25" />
     </template>
 
+    <!-- shield.lefthalf.filled / crown-faceted superadmin precision icon -->
+    <template v-else-if="name === 'superadmin'">
+      <path d="M10 2.5L4 4.8v4.7c0 3.7 2.55 6.85 6 7.95 3.45-1.1 6-4.25 6-7.95V4.8L10 2.5z" />
+      <path d="M10 6.35l1.05 2.15 2.35.35-1.7 1.65.4 2.35L10 11.75l-2.1 1.1.4-2.35-1.7-1.65 2.35-.35L10 6.35z" />
+    </template>
+
     <!-- fallback dot -->
     <template v-else>
       <circle cx="10" cy="10" r="3" />
@@ -229,6 +235,7 @@ export type SfIconName =
   | 'terminal'
   | 'alerts'
   | 'accounts'
+  | 'superadmin'
   | 'settings'
   | 'network'
   | 'monitoring'
