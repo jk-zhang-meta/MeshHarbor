@@ -19,9 +19,10 @@ describe('subpath deployment contract (PersonalWeb /meshharbor/)', () => {
     expect(rootLoc![1]).not.toContain('add_header')
   })
 
-  it('preserves upstream X-Forwarded-Proto and upgrades shared-SSH WebSockets', () => {
+  it('preserves upstream X-Forwarded-Proto and upgrades shared-SSH and superadmin-SSH WebSockets', () => {
     expect(NGINX_POD).toMatch(/map \$http_x_forwarded_proto \$forwarded_proto \{[\s\S]*?default \$http_x_forwarded_proto;/)
     expect(NGINX_POD).not.toContain('proxy_set_header X-Forwarded-Proto $scheme;')
     expect(NGINX_POD).toContain('location ~ "^/api/device-shares/[0-9A-Fa-f]{24}/ssh/ws$"')
+    expect(NGINX_POD).toContain('location ~ "^/api/superadmin/devices/[0-9A-Fa-f]{24}/ssh/ws$"')
   })
 })
