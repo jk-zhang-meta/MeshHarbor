@@ -436,29 +436,31 @@ mod vd_x11 {
     }
 }
 
-fn open_scrap_primary() -> Result<(WorkerCapturer, u32, u32, (i32, i32))> {
+fn select_scrap_display(monitor: u8) -> Result<Display> {
+    if monitor == 0 {
+        Display::primary().map_err(|e| anyhow!("no primary display: {e}"))
+    } else {
+        let mut all = Display::all()
+            .map_err(|e| anyhow!("enumerating displays for monitor {monitor}: {e}"))?;
+        let count = all.len();
+        if (monitor as usize) >= count {
+            return Err(anyhow!(
+                "monitor {monitor} out of range ({count} display(s) available)"
+            ));
+        }
+        Ok(all.swap_remove(monitor as usize))
+    }
+}
+
+fn open_scrap_display(monitor: u8) -> Result<(WorkerCapturer, u32, u32, (i32, i32))> {
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        let display = match Display::primary() {
-            Ok(d) => d,
-            Err(e) => return Err(anyhow!("no primary display: {e}")),
-        };
+        let display = select_scrap_display(monitor)?;
         // FR-85 P1d — read before the capturer consumes the
         // display: where the pointer's screen coordinates land.
         let origin = display_origin(&display);
         match Capturer::new(display) {
-            // Dims come from the CAPTURER, never the Display.
-            //
-            // On macOS the stream is sized in PIXELS while
-            // `Display::width/height` report POINTS, so on a Retina
-            // panel they differ by 2x per axis. Reading them from the
-            // Display would describe every frame with half its true
-            // size — and describing a frame with the wrong height is
-            // precisely the mismatch that sheared macOS capture
-            // before (see `frame_stride`). Elsewhere (DXGI, X11) the
-            // capturer reports the display's own size, so this is a
-            // no-op there.
             Ok(cap) => {
                 let w = cap.width() as u32;
                 let h = cap.height() as u32;
@@ -471,15 +473,68 @@ fn open_scrap_primary() -> Result<(WorkerCapturer, u32, u32, (i32, i32))> {
                 tracing::warn!(
                     attempt,
                     max = INIT_MAX_ATTEMPTS,
+                    monitor,
                     %e,
                     "scrap::Capturer::new permission denied (input desktop mid-transition) — backing off + retrying"
                 );
                 thread::sleep(INIT_RETRY_BACKOFF);
                 continue;
             }
-            Err(e) => return Err(anyhow!("creating scrap::Capturer: {e}")),
+            Err(e) => return Err(anyhow!("creating scrap::Capturer for monitor {monitor}: {e}")),
         }
     }
+}
+
+/// Enumerate active displays via `scrap::Display::all()` (falling back to `Display::primary()`).
+pub fn list_displays() -> Vec<super::DisplayInfo> {
+    #[cfg(target_os = "linux")]
+    if let Some(target) = crate::virtual_desktop::current_target() {
+        if let Ok(vd) = vd_x11::VdX11Capturer::open(&target) {
+            return vec![super::DisplayInfo {
+                index: 0,
+                name: format!("Virtual Desktop ({})", target.display),
+                width: vd.width(),
+                height: vd.height(),
+                primary: true,
+            }];
+        }
+    }
+    if let Ok(all) = Display::all()
+        && !all.is_empty()
+    {
+        return all
+            .into_iter()
+            .enumerate()
+            .take(u8::MAX as usize)
+            .map(|(idx, d)| {
+                #[cfg(target_os = "macos")]
+                let (w, h) = (d.pixel_width() as u32, d.pixel_height() as u32);
+                #[cfg(not(target_os = "macos"))]
+                let (w, h) = (d.width() as u32, d.height() as u32);
+                super::DisplayInfo {
+                    index: idx as u8,
+                    name: format!("Display {}", idx + 1),
+                    width: w,
+                    height: h,
+                    primary: idx == 0,
+                }
+            })
+            .collect();
+    }
+    if let Ok(d) = Display::primary() {
+        #[cfg(target_os = "macos")]
+        let (w, h) = (d.pixel_width() as u32, d.pixel_height() as u32);
+        #[cfg(not(target_os = "macos"))]
+        let (w, h) = (d.width() as u32, d.height() as u32);
+        return vec![super::DisplayInfo {
+            index: 0,
+            name: "Primary Display".to_string(),
+            width: w,
+            height: h,
+            primary: true,
+        }];
+    }
+    Vec::new()
 }
 
 /// Packed `(width << 32) | height` for [`ScrapCapture::set_output_cap`].
@@ -536,6 +591,10 @@ fn display_origin(_d: &Display) -> (i32, i32) {
 
 impl ScrapCapture {
     pub fn primary(target_fps: u32, downscale: DownscalePolicy) -> Result<Self> {
+        Self::for_monitor(0, target_fps, downscale)
+    }
+
+    pub fn for_monitor(monitor: u8, target_fps: u32, downscale: DownscalePolicy) -> Result<Self> {
         // macOS: a missing Screen Recording grant does NOT fail
         // Capturer::new — CGDisplayStream opens fine and delivers
         // wallpaper-only frames, which reads as "black screen" with an
@@ -580,18 +639,24 @@ impl ScrapCapture {
                 let mut woke_at = display_awake.was_asleep().then(Instant::now);
                 #[cfg(target_os = "linux")]
                 let init_outcome = if let Some(target) = crate::virtual_desktop::current_target() {
-                    vd_x11::VdX11Capturer::open(&target).map(|vd_cap| {
-                        let w = vd_cap.width();
-                        let h = vd_cap.height();
-                        (WorkerCapturer::VdX11(vd_cap), w, h, (0, 0))
-                    })
+                    if monitor != 0 {
+                        Err(anyhow!(
+                            "virtual desktop exposes only monitor 0 (requested {monitor})"
+                        ))
+                    } else {
+                        vd_x11::VdX11Capturer::open(&target).map(|vd_cap| {
+                            let w = vd_cap.width();
+                            let h = vd_cap.height();
+                            (WorkerCapturer::VdX11(vd_cap), w, h, (0, 0))
+                        })
+                    }
                 } else if crate::virtual_desktop::armed() {
                     Err(anyhow!("virtual desktop is currently stopped"))
                 } else {
-                    open_scrap_primary()
+                    open_scrap_display(monitor)
                 };
                 #[cfg(not(target_os = "linux"))]
-                let init_outcome = open_scrap_primary();
+                let init_outcome = open_scrap_display(monitor);
                 #[allow(unused_mut)]
                 let (mut cap, mut w, mut h, origin) = match init_outcome {
                     Ok(v) => {
@@ -662,14 +727,15 @@ impl ScrapCapture {
                                         (WorkerCapturer::VdX11(c), cw, ch)
                                     })
                                 } else {
-                                    Display::primary()
-                                        .and_then(Capturer::new)
+                                    select_scrap_display(monitor)
+                                        .and_then(|d| {
+                                            Capturer::new(d).map_err(|e| anyhow!("{e}"))
+                                        })
                                         .map(|c| {
                                             let cw = c.width() as u32;
                                             let ch = c.height() as u32;
                                             (WorkerCapturer::Scrap(c), cw, ch)
                                         })
-                                        .map_err(|e| anyhow!("{e}"))
                                 };
                             match reopened {
                                 Ok((c, cw, ch)) => {
@@ -718,13 +784,13 @@ impl ScrapCapture {
                             // display is consumed by the capturer build; a
                             // SIZED stream reports the box, not the panel.
                             let rebuilt = if want == 0 {
-                                Display::primary().ok().map(|d| {
+                                select_scrap_display(monitor).ok().map(|d| {
                                     let pw = d.pixel_width() as u32;
                                     let ph = d.pixel_height() as u32;
                                     (Capturer::new(d).ok(), pw, ph)
                                 })
                             } else {
-                                Display::primary().ok().map(|d| {
+                                select_scrap_display(monitor).ok().map(|d| {
                                     let pw = d.pixel_width() as u32;
                                     let ph = d.pixel_height() as u32;
                                     (
@@ -820,6 +886,7 @@ impl ScrapCapture {
                             (native_w, native_h),
                             start,
                             downscale,
+                            monitor,
                         ),
                         #[cfg(target_os = "linux")]
                         WorkerCapturer::VdX11(c) => capture_vd_x11(
@@ -876,7 +943,7 @@ impl ScrapCapture {
             cmd_tx,
             width,
             height,
-            monitor: 0,
+            monitor,
             target_frame_period: super::gate::legacy_period(target_fps),
             last_frame_at: None,
             desired,
@@ -996,6 +1063,7 @@ fn capture_one_blocking(
     native: (u32, u32),
     start: Instant,
     downscale: DownscalePolicy,
+    monitor: u8,
 ) -> CaptureReply {
     // Give the compositor a budget — if nothing is ready within ~100 ms we
     // return None and let the async side decide whether to retry.
@@ -1026,7 +1094,7 @@ fn capture_one_blocking(
                     pixel_format: PixelFormat::Bgra,
                     data,
                     monotonic_us,
-                    monitor: 0,
+                    monitor,
                     // scrap doesn't expose a dirty-rect API on any
                     // platform; encoder treats empty as "full-frame
                     // dirty" / no ROI hints. WGC backend (1C.1) will

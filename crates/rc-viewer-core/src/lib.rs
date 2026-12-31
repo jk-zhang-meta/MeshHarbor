@@ -31,12 +31,16 @@
 //!   with pinned SHA-256 cert verification and seamless WebRTC fallback (`AutoMediaTransport`).
 //! - [`session`]: Integrated viewer session coordinator.
 
+pub mod audio;
 pub mod clipboard;
 pub mod datachannels;
 pub mod decode;
+pub mod decode_hevc;
+pub mod decode_vp9;
 pub mod error;
 pub mod h264_rtp;
 pub mod input_state;
+pub mod presenter_contract;
 pub mod quic_transport;
 pub mod session;
 pub mod signaling;
@@ -44,3 +48,7 @@ pub mod transport;
 
 pub use error::{Result, ViewerError};
 pub use meshharbor_remote_control::permissions::Permissions;
+pub use presenter_contract::{
+    HudRect, HudRenderPacket, HudTextureSurface, PresentedFrameSummary, PresenterRenderOutcome,
+    PresenterStepOutcome, ScalingMode, VideoPresenter,
+};

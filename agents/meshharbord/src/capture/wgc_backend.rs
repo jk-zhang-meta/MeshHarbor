@@ -61,9 +61,13 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
+use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -261,7 +265,109 @@ fn bake_cursor(request: PointerRequest, env_escape_hatch: bool) -> bool {
     request == PointerRequest::InFrame || env_escape_hatch
 }
 
+/// Enumerated Windows display descriptor pairing `HMONITOR` with its logical metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct WinMonitorEntry {
+    pub hmon: HMONITOR,
+    pub info: super::DisplayInfo,
+}
+
+/// Enumerate all active Windows monitors via `EnumDisplayMonitors` + `GetMonitorInfoW`,
+/// placing the primary display at index `0` so `DisplayInfo::index` matches `WgcCapture::primary`.
+pub(crate) fn enumerate_monitors() -> Vec<WinMonitorEntry> {
+    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let entries = unsafe { &mut *(data.0 as *mut Vec<(HMONITOR, String, u32, u32, bool)>) };
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        let ok = unsafe {
+            GetMonitorInfoW(hmon, (&raw mut mi.monitorInfo) as *mut MONITORINFO).as_bool()
+        };
+        if ok {
+            let rc = mi.monitorInfo.rcMonitor;
+            let w = (rc.right - rc.left).max(0) as u32;
+            let h = (rc.bottom - rc.top).max(0) as u32;
+            let primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+            let raw_name = &mi.szDevice;
+            let nul_pos = raw_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(raw_name.len());
+            let name = String::from_utf16_lossy(&raw_name[..nul_pos]);
+            entries.push((hmon, name, w, h, primary));
+        }
+        BOOL(1)
+    }
+
+    let mut raw: Vec<(HMONITOR, String, u32, u32, bool)> = Vec::new();
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_proc),
+            LPARAM((&raw mut raw) as isize),
+        )
+    };
+    // Ensure primary monitor is deterministically index 0.
+    if let Some(pos) = raw.iter().position(|e| e.4)
+        && pos > 0
+    {
+        raw.swap(0, pos);
+    }
+    raw.into_iter()
+        .enumerate()
+        .take(u8::MAX as usize)
+        .map(|(idx, (hmon, name, width, height, primary))| WinMonitorEntry {
+            hmon,
+            info: super::DisplayInfo {
+                index: idx as u8,
+                name: if name.is_empty() {
+                    format!("Display {}", idx + 1)
+                } else {
+                    name
+                },
+                width,
+                height,
+                primary,
+            },
+        })
+        .collect()
+}
+
+/// List all active Windows displays for `rc:displays`.
+pub fn list_displays() -> Vec<super::DisplayInfo> {
+    enumerate_monitors().into_iter().map(|e| e.info).collect()
+}
+
 impl WgcCapture {
+    /// Open WGC capture for logical monitor `monitor_index` (0 = primary) via
+    /// `EnumDisplayMonitors`, failing cleanly without mutating any active capturer when
+    /// `monitor_index` is out of range or cannot be opened.
+    pub fn for_monitor_index(
+        monitor_index: u8,
+        target_fps: u32,
+        downscale: DownscalePolicy,
+        pointer: PointerRequest,
+    ) -> Result<Self> {
+        if monitor_index == 0 {
+            return Self::primary_with(target_fps, downscale, pointer);
+        }
+        let monitors = enumerate_monitors();
+        let entry = monitors.get(monitor_index as usize).ok_or_else(|| {
+            anyhow!(
+                "monitor {monitor_index} out of range ({} display(s) available)",
+                monitors.len()
+            )
+        })?;
+        Self::for_monitor(entry.hmon, monitor_index, target_fps, downscale, pointer)
+    }
+
     /// Build a capture bound to the system's primary monitor. Fails
     /// early if D3D11 / WinRT / WGC is unavailable; the caller treats
     /// `Err` as "fall back to scrap".

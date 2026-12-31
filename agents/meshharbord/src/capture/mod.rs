@@ -2794,6 +2794,123 @@ impl Default for ReopenBackoff {
     }
 }
 
+/// Logical display descriptor reported over `rc:displays` for transactional multi-monitor switching.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DisplayInfo {
+    pub index: u8,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+/// Enumerate active host displays for `rc:displays`.
+pub fn list_displays() -> Vec<DisplayInfo> {
+    #[cfg(feature = "synthetic-frame-source")]
+    if synthetic_env_enabled() {
+        return vec![DisplayInfo {
+            index: 0,
+            name: "Synthetic".to_string(),
+            width: 320,
+            height: 240,
+            primary: true,
+        }];
+    }
+    #[cfg(all(target_os = "windows", feature = "wgc-capture"))]
+    {
+        if !capture_env_prefers_scrap() {
+            let list = wgc_backend::list_displays();
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+    #[cfg(feature = "scrap-capture")]
+    {
+        let list = scrap_backend::list_displays();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+/// Fallible, transactional monitor opener used by `rc:monitor`.
+///
+/// Unlike [`open_default`] (which silently falls back to [`NoopCapture`]), this returns
+/// `Err(...)` whenever the target monitor cannot be opened so callers can swap capturers
+/// ONLY on `Ok(new_cap)` and keep the previous monitor streaming uninterrupted on failure.
+pub fn open_monitor(
+    monitor: u8,
+    target_fps: u32,
+    downscale: DownscalePolicy,
+) -> Result<Box<dyn ScreenCapture>> {
+    if monitor == 0 {
+        let cap = open_default(target_fps, downscale);
+        if let Some(unavail) = cap.unavailable() {
+            anyhow::bail!("monitor 0 unavailable ({}): {}", unavail.code.wire(), unavail.detail);
+        }
+        return Ok(cap);
+    }
+
+    #[cfg(all(target_os = "windows", feature = "wgc-capture"))]
+    if !capture_env_prefers_scrap() {
+        match wgc_backend::WgcCapture::for_monitor_index(
+            monitor,
+            target_fps,
+            downscale,
+            pointer::PointerRequest::Separate,
+        ) {
+            Ok(c) => {
+                tracing::info!(
+                    monitor,
+                    width = c.width(),
+                    height = c.height(),
+                    "capture: opened target monitor via wgc"
+                );
+                return Ok(Box::new(c));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    monitor,
+                    error = %format!("{e:#}"),
+                    "wgc monitor open failed — trying scrap fallback"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "scrap-capture")]
+    {
+        let c = scrap_backend::ScrapCapture::for_monitor(monitor, target_fps, downscale)?;
+        tracing::info!(
+            monitor,
+            width = c.width(),
+            height = c.height(),
+            "capture: opened target monitor via scrap"
+        );
+        return Ok(Box::new(c));
+    }
+
+    #[cfg(not(feature = "scrap-capture"))]
+    {
+        let _ = (target_fps, downscale);
+        anyhow::bail!("monitor {monitor} switch unavailable without multi-monitor capture backend")
+    }
+}
+
+/// Async non-blocking wrapper around [`open_monitor`] for transactional `rc:monitor` switching.
+pub async fn open_monitor_async(
+    monitor: u8,
+    target_fps: u32,
+    downscale: DownscalePolicy,
+) -> Result<Box<dyn ScreenCapture>> {
+    tokio::task::spawn_blocking(move || open_monitor(monitor, target_fps, downscale))
+        .await
+        .map_err(|e| anyhow::anyhow!("monitor open task panicked: {e}"))?
+}
+
 /// back to [`NoopCapture`] if no display is reachable or the crate was
 /// built without a capture backend feature.
 ///
@@ -5057,5 +5174,28 @@ mod move_rect_and_surface_tests {
         .expect("must not sleep 1h once seat becomes active");
         assert!(res.is_err(), "reopen signal must return Err to trigger pump reopen");
         assert_eq!(ticks.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn open_monitor_fails_closed_for_out_of_range_index_and_display_info_roundtrips() {
+        let info = super::DisplayInfo {
+            index: 1,
+            name: "HDMI-1".into(),
+            width: 2560,
+            height: 1440,
+            primary: false,
+        };
+        let raw = serde_json::to_string(&info).unwrap();
+        let parsed: super::DisplayInfo = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, info);
+
+        // Requesting an impossible monitor index MUST return Err (transactional failure —
+        // never silently returning NoopCapture!).
+        let err = super::open_monitor_async(250, 30, super::DownscalePolicy::Auto)
+            .await
+            .err()
+            .expect("out-of-range monitor 250 must fail transactionally");
+        assert!(!err.to_string().is_empty());
+        let _ = super::list_displays();
     }
 }

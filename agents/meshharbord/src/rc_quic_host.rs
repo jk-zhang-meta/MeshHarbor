@@ -86,6 +86,7 @@ pub enum QuicChannelId {
     Clipboard = 3,
     Cursor = 4,
     Files = 5,
+    Privacy = 6,
 }
 
 impl QuicChannelId {
@@ -96,13 +97,14 @@ impl QuicChannelId {
             3 => Some(Self::Clipboard),
             4 => Some(Self::Cursor),
             5 => Some(Self::Files),
+            6 => Some(Self::Privacy),
             _ => None,
         }
     }
 
     pub const fn max_frame_bytes(self) -> usize {
         match self {
-            Self::Control | Self::Input | Self::Cursor => MAX_QUIC_CONTROL_MSG_BYTES,
+            Self::Control | Self::Input | Self::Cursor | Self::Privacy => MAX_QUIC_CONTROL_MSG_BYTES,
             Self::Clipboard => MAX_QUIC_CLIPBOARD_MSG_BYTES,
             Self::Files => MAX_QUIC_BULK_MSG_BYTES,
         }
@@ -503,6 +505,11 @@ pub struct RcQuicSessionGrant {
 
 /// Process-wide handle to the running production [`RcQuicHostListener`] control plane.
 static PRIMARY_RC_QUIC_HOST: OnceLock<RcQuicHostControl> = OnceLock::new();
+/// Optional process-wide privacy curtain host (set by the desktop/overlay runtime on
+/// platforms that support `WDA_EXCLUDEFROMCAPTURE`) so QUIC sessions enforce the exact
+/// same 4-gate privacy curtain contract as WebRTC (`crate::privacy`).
+static PRIMARY_PRIVACY_CURTAIN_HOST: OnceLock<Arc<dyn crate::privacy::CurtainHost>> =
+    OnceLock::new();
 
 pub fn set_primary_rc_quic_host(ctrl: RcQuicHostControl) {
     let _ = PRIMARY_RC_QUIC_HOST.set(ctrl);
@@ -510,6 +517,14 @@ pub fn set_primary_rc_quic_host(ctrl: RcQuicHostControl) {
 
 pub fn primary_rc_quic_host() -> Option<RcQuicHostControl> {
     PRIMARY_RC_QUIC_HOST.get().cloned()
+}
+
+pub fn set_primary_privacy_curtain_host(host: Arc<dyn crate::privacy::CurtainHost>) {
+    let _ = PRIMARY_PRIVACY_CURTAIN_HOST.set(host);
+}
+
+fn primary_privacy_curtain_host() -> Option<Arc<dyn crate::privacy::CurtainHost>> {
+    PRIMARY_PRIVACY_CURTAIN_HOST.get().cloned()
 }
 
 /// Cancel-safe RAII write guard around a persistent QUIC [`SendStream`] so a cancelled
@@ -535,7 +550,7 @@ impl Drop for HostStreamWriteGuard {
 }
 
 /// Persistent per-channel outbound [`SendStream`] table (`Control=1`, `Input=2`,
-/// `Clipboard=3`, `Cursor=4`, `Files=5`) preserving strict FIFO ordered reliable
+/// `Clipboard=3`, `Cursor=4`, `Files=5`, `Privacy=6`) preserving strict FIFO ordered reliable
 /// delivery across EVERY channel (P1-R5-12).
 #[derive(Clone, Default)]
 struct PersistentChannelSenders {
@@ -544,6 +559,7 @@ struct PersistentChannelSenders {
     clipboard: Arc<tokio::sync::Mutex<Option<SendStream>>>,
     cursor: Arc<tokio::sync::Mutex<Option<SendStream>>>,
     files: Arc<tokio::sync::Mutex<Option<SendStream>>>,
+    privacy: Arc<tokio::sync::Mutex<Option<SendStream>>>,
 }
 
 impl PersistentChannelSenders {
@@ -554,6 +570,7 @@ impl PersistentChannelSenders {
             QuicChannelId::Clipboard => &self.clipboard,
             QuicChannelId::Cursor => &self.cursor,
             QuicChannelId::Files => &self.files,
+            QuicChannelId::Privacy => &self.privacy,
         }
     }
 }
@@ -1224,26 +1241,50 @@ struct RcQuicLiveControls {
     quality_mode: AtomicU8,
     target_fps: AtomicU32,
     active_monitor: AtomicU8,
+    stream_gen: AtomicU64,
     last_input_seq: AtomicU32,
     target_resolution: Mutex<Option<(u32, u32)>>,
+    requested_codec: Mutex<(String, Option<String>)>,
+    codec_revision: AtomicU64,
+    audio_enabled: AtomicBool,
+    audio_notify: Notify,
 }
 
 impl RcQuicLiveControls {
-    fn new(initial_fps: u32) -> Self {
+    fn new(initial_fps: u32, audio_enabled: bool) -> Self {
         Self {
             keyframe_requested: AtomicBool::new(true),
             keyframe_notify: Notify::new(),
             quality_mode: AtomicU8::new(0),
             target_fps: AtomicU32::new(initial_fps.clamp(1, 240)),
             active_monitor: AtomicU8::new(0),
+            stream_gen: AtomicU64::new(1),
             last_input_seq: AtomicU32::new(0),
             target_resolution: Mutex::new(None),
+            requested_codec: Mutex::new(("h264".to_string(), None)),
+            codec_revision: AtomicU64::new(0),
+            audio_enabled: AtomicBool::new(audio_enabled),
+            audio_notify: Notify::new(),
         }
     }
 
     fn request_keyframe(&self) {
         self.keyframe_requested.store(true, Ordering::Release);
         self.keyframe_notify.notify_one();
+    }
+
+    fn request_codec(&self, codec: String, chroma: Option<String>) {
+        *self
+            .requested_codec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (codec, chroma);
+        self.codec_revision.fetch_add(1, Ordering::AcqRel);
+        self.request_keyframe();
+    }
+
+    fn set_audio_enabled(&self, enabled: bool) {
+        self.audio_enabled.store(enabled, Ordering::Release);
+        self.audio_notify.notify_one();
     }
 
     fn bitrate_for(&self, w: u32, h: u32, fps: u32) -> u32 {
@@ -1260,6 +1301,71 @@ impl RcQuicLiveControls {
     }
 }
 
+const MONITOR_SWITCH_PENDING: u8 = 0;
+const MONITOR_SWITCH_COMMITTED: u8 = 1;
+const MONITOR_SWITCH_ABORTED: u8 = 2;
+
+struct MonitorSwitchReq {
+    target: u8,
+    deadline: Instant,
+    /// Single-point linearizable CAS gate (`PENDING -> COMMITTED` by pump vs
+    /// `PENDING -> ABORTED` by caller on timeout) so host commit and viewer reply
+    /// can NEVER disagree.
+    state: Arc<AtomicU8>,
+    reply: tokio::sync::oneshot::Sender<Result<(u8, u64), String>>,
+}
+
+type QuicEncoderOpener = Box<
+    dyn FnMut(
+            &str,
+            Option<&str>,
+            u32,
+            u32,
+            u32,
+        ) -> (Box<dyn crate::encode::VideoEncoder>, &'static str, &'static str)
+        + Send,
+>;
+
+type QuicMediaFactory = Box<
+    dyn FnOnce(
+            u32,
+            crate::encode::EncoderPreference,
+        ) -> (Box<dyn crate::capture::ScreenCapture>, QuicEncoderOpener)
+        + Send,
+>;
+
+type MonitorOpener = Arc<
+    dyn Fn(
+            u8,
+            u32,
+            crate::capture::DownscalePolicy,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Box<dyn crate::capture::ScreenCapture>>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+type DisplayLister = Arc<dyn Fn() -> Vec<crate::capture::DisplayInfo> + Send + Sync>;
+
+#[async_trait::async_trait]
+trait QuicOpusAudioSource: Send {
+    async fn next_opus_packet(&mut self) -> Result<Option<(u64, Vec<u8>)>>;
+}
+
+type QuicAudioSourceFactory =
+    Box<dyn FnOnce() -> Result<Box<dyn QuicOpusAudioSource>, (String, String)> + Send>;
+
+struct QuicSessionHooks {
+    media_factory: QuicMediaFactory,
+    monitor_opener: MonitorOpener,
+    display_lister: DisplayLister,
+    audio_source_factory: Option<QuicAudioSourceFactory>,
+    privacy_ctx_override: Option<crate::privacy::PrivacyCtx>,
+}
+
 type MediaPipelineFactory = Box<
     dyn FnOnce(
             u32,
@@ -1270,39 +1376,128 @@ type MediaPipelineFactory = Box<
         ) + Send,
 >;
 
-fn default_production_media_factory() -> MediaPipelineFactory {
-    Box::new(|fps, pref| {
+fn open_quic_encoder(
+    codec: &str,
+    chroma: Option<&str>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    pref: crate::encode::EncoderPreference,
+) -> (Box<dyn crate::encode::VideoEncoder>, &'static str, &'static str) {
+    let norm = codec.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "vp9" => {
+            #[cfg(feature = "vp9-444")]
+            {
+                let ch = match chroma
+                    .map(|c| c.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("yuv420") => crate::encode::libvpx::Vp9Chroma::Yuv420,
+                    _ => crate::encode::libvpx::Vp9Chroma::Yuv444,
+                };
+                match crate::encode::libvpx::Vp9Encoder::new_with_fps_chroma(
+                    width & !1,
+                    height & !1,
+                    fps,
+                    ch,
+                ) {
+                    Ok(enc) => return (Box::new(enc), "vp9", ch.as_str()),
+                    Err(e) => {
+                        tracing::warn!(%e, "rc-quic-host: VP9 encoder init failed; falling back to H.264");
+                    }
+                }
+            }
+            #[cfg(not(feature = "vp9-444"))]
+            let _ = (chroma, fps);
+            (crate::encode::open_default(width, height, pref), "h264", "yuv420")
+        }
+        "h265" | "hevc" => {
+            let (enc, actual_codec) = crate::encode::open_for_codec("h265", width, height, pref);
+            if enc.name() != "noop" {
+                (enc, actual_codec, "yuv420")
+            } else {
+                (crate::encode::open_default(width, height, pref), "h264", "yuv420")
+            }
+        }
+        "av1" => {
+            let (enc, actual_codec) = crate::encode::open_for_codec("av1", width, height, pref);
+            if enc.name() != "noop" {
+                (enc, actual_codec, "yuv420")
+            } else {
+                (crate::encode::open_default(width, height, pref), "h264", "yuv420")
+            }
+        }
+        _ => (crate::encode::open_default(width, height, pref), "h264", "yuv420"),
+    }
+}
+
+fn default_production_hooks() -> QuicSessionHooks {
+    let media_factory: QuicMediaFactory = Box::new(|fps, pref| {
         let downscale = match pref {
             crate::encode::EncoderPreference::Hardware => crate::capture::DownscalePolicy::Never,
             _ => crate::capture::DownscalePolicy::Auto,
         };
         let capturer = crate::capture::open_default(fps, downscale);
-        let enc_factory = Box::new(move |w: u32, h: u32| crate::encode::open_default(w, h, pref));
-        (capturer, enc_factory)
-    })
+        let enc_opener: QuicEncoderOpener = Box::new(move |codec, chroma, w, h, cur_fps| {
+            open_quic_encoder(codec, chroma, w, h, cur_fps, pref)
+        });
+        (capturer, enc_opener)
+    });
+    let monitor_opener: MonitorOpener = Arc::new(|monitor, fps, downscale| {
+        Box::pin(async move { crate::capture::open_monitor_async(monitor, fps, downscale).await })
+    });
+    let display_lister: DisplayLister = Arc::new(crate::capture::list_displays);
+    QuicSessionHooks {
+        media_factory,
+        monitor_opener,
+        display_lister,
+        audio_source_factory: None,
+        privacy_ctx_override: None,
+    }
 }
 
-/// Real production RC host media + control/input/clipboard/files/cursor bridge (`P1-R6-06`)
-/// with clean immediate disconnect teardown (`P1-R6-07`).
+/// Real production RC host media + control/input/clipboard/files/cursor/audio/privacy bridge
+/// (`P1-R6-06`) with clean immediate disconnect teardown (`P1-R6-07`).
 pub async fn run_live_rc_quic_session(
     sess: RcQuicMediaSession,
     control: RcQuicHostControl,
     shutdown: watch::Receiver<bool>,
 ) {
-    run_live_rc_quic_session_with_media(
-        sess,
-        control,
-        shutdown,
-        default_production_media_factory(),
-    )
-    .await;
+    run_live_rc_quic_session_with_hooks(sess, control, shutdown, default_production_hooks()).await;
 }
 
+#[cfg(test)]
 async fn run_live_rc_quic_session_with_media(
+    sess: RcQuicMediaSession,
+    control: RcQuicHostControl,
+    shutdown: watch::Receiver<bool>,
+    media_factory: MediaPipelineFactory,
+) {
+    let adapted_factory: QuicMediaFactory = Box::new(move |fps, pref| {
+        let (cap, mut enc_fn) = media_factory(fps, pref);
+        let opener: QuicEncoderOpener =
+            Box::new(move |_codec, _chroma, w, h, _fps| (enc_fn(w, h), "h264", "yuv420"));
+        (cap, opener)
+    });
+    let unsupported_monitor_opener: MonitorOpener = Arc::new(|_mon, _fps, _downscale| {
+        Box::pin(async { Err(anyhow::anyhow!("monitor_switch_unsupported")) })
+    });
+    let hooks = QuicSessionHooks {
+        media_factory: adapted_factory,
+        monitor_opener: unsupported_monitor_opener,
+        display_lister: Arc::new(crate::capture::list_displays),
+        audio_source_factory: None,
+        privacy_ctx_override: None,
+    };
+    run_live_rc_quic_session_with_hooks(sess, control, shutdown, hooks).await;
+}
+
+async fn run_live_rc_quic_session_with_hooks(
     mut sess: RcQuicMediaSession,
     control: RcQuicHostControl,
     mut shutdown: watch::Receiver<bool>,
-    media_factory: MediaPipelineFactory,
+    hooks: QuicSessionHooks,
 ) {
     let ctx = sess.bridge_context();
     let sid = ctx.session_id;
@@ -1313,6 +1508,8 @@ async fn run_live_rc_quic_session_with_media(
     // Register with the host InputArbiter when INPUT is permitted so held keys/buttons are
     // tracked, modifier-fenced, and guaranteed released on disconnect/teardown.
     let can_input = ctx.permissions.contains(Permissions::INPUT);
+    let can_audio = ctx.permissions.contains(Permissions::AUDIO);
+    let can_privacy = !ctx.silent_monitor && ctx.permissions.contains(Permissions::PRIVACY);
     let arbiter_registered = can_input || !ctx.silent_monitor;
     if arbiter_registered {
         crate::input::arbiter::global().session_open_with_silent_in_tenant(
@@ -1331,16 +1528,29 @@ async fn run_live_rc_quic_session_with_media(
         crate::encode::EncoderPreference::Hardware => 60,
         _ => 30,
     };
-    let live_ctrl = Arc::new(RcQuicLiveControls::new(initial_fps));
+    let live_ctrl = Arc::new(RcQuicLiveControls::new(initial_fps, can_audio));
+    let (monitor_tx, monitor_rx) = mpsc::channel::<MonitorSwitchReq>(4);
+    let display_lister = hooks.display_lister;
 
-    // 1. Outbound screen capture + video encode -> QUIC unreliable datagrams (`video-bytes` + `MHT1`).
+    // 1. Outbound screen capture + multi-codec video encode -> QUIC unreliable datagrams (`video-bytes` + `MHT1`).
     let video_task = {
         let sender_v = sender.clone();
         let ctrl_v = Arc::clone(&live_ctrl);
         let cancel_v = session_cancel.child_token();
         let pref = ctx.encoder_preference;
+        let media_factory = hooks.media_factory;
+        let monitor_opener = hooks.monitor_opener;
         tokio::spawn(async move {
-            run_quic_video_pump(sender_v, ctrl_v, cancel_v, pref, media_factory).await;
+            run_quic_video_pump(
+                sender_v,
+                ctrl_v,
+                cancel_v,
+                pref,
+                media_factory,
+                monitor_opener,
+                monitor_rx,
+            )
+            .await;
         })
     };
 
@@ -1352,6 +1562,69 @@ async fn run_live_rc_quic_session_with_media(
             run_quic_cursor_pump(sender_c, cancel_c).await;
         })
     };
+
+    // 2b. Outbound low-latency Opus audio -> QUIC unreliable `QuicMediaKind::OpusAudio` datagrams
+    //     when `Permissions::AUDIO` is granted.
+    let audio_task = if can_audio {
+        let sender_a = sender.clone();
+        let ctrl_a = Arc::clone(&live_ctrl);
+        let cancel_a = session_cancel.child_token();
+        let audio_factory = hooks.audio_source_factory;
+        Some(tokio::spawn(async move {
+            run_quic_audio_pump(sender_a, ctrl_a, cancel_a, audio_factory).await;
+        }))
+    } else {
+        None
+    };
+
+    // 2c. Per-session privacy curtain state (`QuicChannelId::Privacy`), mirroring `crate::privacy`.
+    let privacy_session: Option<(Arc<crate::privacy::Session>, fn() -> bool)> = if can_privacy {
+        let pctx = hooks.privacy_ctx_override.or_else(|| {
+            let host = primary_privacy_curtain_host()?;
+            let outbound = ctx.signaling_outbound.clone()?;
+            Some(crate::privacy::PrivacyCtx {
+                session_id: sid,
+                controller_name: ctx.controller_name.clone(),
+                host,
+                possible: crate::privacy::curtain_possible,
+                report: crate::privacy::Reporter {
+                    outbound,
+                    tenant_id: ctx.tenant_id.clone(),
+                    ledger: crate::privacy::ledger(),
+                },
+                mute: crate::host_mute::host_mute(),
+            })
+        });
+        pctx.map(|pc| {
+            let possible_fn = pc.possible;
+            (Arc::new(crate::privacy::Session::new(pc)), possible_fn)
+        })
+    } else {
+        None
+    };
+    let privacy_watcher_task = privacy_session.as_ref().map(|(ps, _)| {
+        let ps = Arc::clone(ps);
+        let sender_p = sender.clone();
+        let cancel_p = session_cancel.child_token();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_p.cancelled() => break,
+                    _ = sender_p.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+                if ps.is_on() && !crate::privacy::device_allowed() {
+                    let s = Arc::clone(&ps);
+                    if let Ok(Some(msg)) =
+                        tokio::task::spawn_blocking(move || s.owner_switched_off()).await
+                    {
+                        send_quic_privacy_state(&sender_p, &msg).await;
+                    }
+                }
+            }
+        })
+    });
 
     // 3. Per-session file-transfer handler (gated strictly on `Permissions::FILES`).
     let files_handler = if ctx.permissions.contains(Permissions::FILES) {
@@ -1401,6 +1674,14 @@ async fn run_live_rc_quic_session_with_media(
                     continue;
                 };
                 let msg_t = val.get("t").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if ctx.silent_monitor
+                    && !matches!(
+                        msg_t,
+                        "rc:clock" | "rc:keyframe" | "video:request-keyframe" | "rc:decodestat" | "rc:terminate"
+                    )
+                {
+                    continue;
+                }
                 match msg_t {
                     "rc:admin.takeover" => {
                         // Forbidden on media channel — server control WS only!
@@ -1432,6 +1713,67 @@ async fn run_live_rc_quic_session_with_media(
                                 .store((fps as u32).clamp(1, 240), Ordering::Release);
                         }
                     }
+                    "rc:codec" => {
+                        if let Some(raw_codec) = val.get("codec").and_then(|v| v.as_str()) {
+                            let norm = match raw_codec.trim().to_ascii_lowercase().as_str() {
+                                "h264" => Some("h264"),
+                                "h265" | "hevc" => Some("h265"),
+                                "vp9" => Some("vp9"),
+                                "av1" => Some("av1"),
+                                _ => None,
+                            };
+                            if let Some(codec) = norm {
+                                let chroma = val
+                                    .get("chroma")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|c| match c.trim().to_ascii_lowercase().as_str() {
+                                        "420" | "yuv420" => Some("yuv420".to_string()),
+                                        "444" | "yuv444" => Some("yuv444".to_string()),
+                                        _ => None,
+                                    });
+                                live_ctrl.request_codec(codec.to_string(), chroma);
+                            }
+                        }
+                    }
+                    "rc:audio.set" => {
+                        let enabled = val
+                            .get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        if !can_audio {
+                            if enabled {
+                                send_quic_audio_unavailable(
+                                    &sender,
+                                    "not_granted",
+                                    "session does not hold AUDIO permission",
+                                )
+                                .await;
+                            }
+                        } else {
+                            live_ctrl.set_audio_enabled(enabled);
+                        }
+                    }
+                    "rc:displays.list" => {
+                        let lister = Arc::clone(&display_lister);
+                        let displays = tokio::task::spawn_blocking(move || (lister)())
+                            .await
+                            .unwrap_or_default();
+                        let active = live_ctrl.active_monitor.load(Ordering::Acquire);
+                        let reply = serde_json::json!({
+                            "t": "rc:displays",
+                            "active": active,
+                            "displays": displays,
+                        });
+                        if let Ok(bytes) = serde_json::to_vec(&reply) {
+                            let _ = sender
+                                .send_channel_frame(
+                                    QuicChannelId::Control,
+                                    STREAM_FRAME_TEXT,
+                                    &bytes,
+                                )
+                                .await;
+                        }
+                    }
                     "rc:monitor" => {
                         if let Some(mon) = val
                             .get("monitor")
@@ -1439,28 +1781,87 @@ async fn run_live_rc_quic_session_with_media(
                             .and_then(|v| v.as_u64())
                         {
                             let requested = mon.min(u8::MAX as u64) as u8;
-                            let actual = live_ctrl.active_monitor.load(Ordering::Acquire);
-                            if requested == actual {
-                                live_ctrl.request_keyframe();
-                            } else {
-                                // `capture::open_default` captures a single active source; NEVER
-                                // mutate `active_monitor` or confirm a switch that was not applied!
-                                let reply = serde_json::json!({
-                                    "t": "rc:monitor.state",
-                                    "monitor": actual,
-                                    "requested_monitor": requested,
-                                    "supported": false,
-                                    "error": "monitor_switch_unsupported",
-                                });
-                                if let Ok(bytes) = serde_json::to_vec(&reply) {
-                                    let _ = sender
-                                        .send_channel_frame(
-                                            QuicChannelId::Control,
-                                            STREAM_FRAME_TEXT,
-                                            &bytes,
-                                        )
-                                        .await;
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            let state = Arc::new(AtomicU8::new(MONITOR_SWITCH_PENDING));
+                            let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+                            let reply = if monitor_tx
+                                .try_send(MonitorSwitchReq {
+                                    target: requested,
+                                    deadline,
+                                    state: Arc::clone(&state),
+                                    reply: reply_tx,
+                                })
+                                .is_ok()
+                            {
+                                let outcome = tokio::select! {
+                                    biased;
+                                    res = &mut reply_rx => match res {
+                                        Ok(r) => r,
+                                        Err(_) => Err("monitor_switch_aborted".into()),
+                                    },
+                                    _ = tokio::time::sleep_until(deadline.into()) => {
+                                        // Linearize timeout vs pump commit via atomic CAS:
+                                        // - If we win (`PENDING -> ABORTED`), pump will drop new_cap
+                                        //   and NEVER commit.
+                                        // - If pump already won (`COMMITTED`), await `reply_rx`
+                                        //   (sent immediately before old capturer/encoder drop) so
+                                        //   viewer receives the exact committed `(active, new_gen)`.
+                                        if state
+                                            .compare_exchange(
+                                                MONITOR_SWITCH_PENDING,
+                                                MONITOR_SWITCH_ABORTED,
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                            )
+                                            .is_ok()
+                                        {
+                                            Err("monitor_switch_timeout".into())
+                                        } else {
+                                            match reply_rx.await {
+                                                Ok(r) => r,
+                                                Err(_) => Err("monitor_switch_aborted".into()),
+                                            }
+                                        }
+                                    }
+                                };
+                                match outcome {
+                                    Ok((active, stream_gen)) => serde_json::json!({
+                                        "t": "rc:monitor.state",
+                                        "ok": true,
+                                        "supported": true,
+                                        "monitor": active,
+                                        "requested_monitor": requested,
+                                        "stream_gen": stream_gen,
+                                    }),
+                                    Err(err) => serde_json::json!({
+                                        "t": "rc:monitor.state",
+                                        "ok": false,
+                                        "supported": false,
+                                        "monitor": live_ctrl.active_monitor.load(Ordering::Acquire),
+                                        "requested_monitor": requested,
+                                        "stream_gen": live_ctrl.stream_gen.load(Ordering::Acquire),
+                                        "error": err,
+                                    }),
                                 }
+                            } else {
+                                serde_json::json!({
+                                    "t": "rc:monitor.state",
+                                    "ok": false,
+                                    "supported": false,
+                                    "monitor": live_ctrl.active_monitor.load(Ordering::Acquire),
+                                    "requested_monitor": requested,
+                                    "stream_gen": live_ctrl.stream_gen.load(Ordering::Acquire),
+                                    "error": "monitor_switch_busy",
+                                })
+                            };
+                            if let Ok(bytes) = serde_json::to_vec(&reply) {
+                                let _ = sender
+                                    .send_channel_frame(
+                                        QuicChannelId::Control,
+                                        STREAM_FRAME_TEXT,
+                                        &bytes,
+                                    )
+                                    .await;
                             }
                         }
                     }
@@ -1850,14 +2251,102 @@ async fn run_live_rc_quic_session_with_media(
                 }
             }
             QuicChannelId::Cursor => {}
+            QuicChannelId::Privacy => {
+                if frame.frame_type != STREAM_FRAME_TEXT {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&frame.payload) else {
+                    continue;
+                };
+                if !can_privacy {
+                    let id = serde_json::from_str::<serde_json::Value>(text)
+                        .ok()
+                        .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string))
+                        .unwrap_or_default();
+                    let state = crate::privacy::StateMsg {
+                        t: "rc:privacy.state",
+                        id,
+                        on: false,
+                        reason: Some("not_granted"),
+                        host_muted: None,
+                    };
+                    send_quic_privacy_state(&sender, &state).await;
+                    continue;
+                }
+                match serde_json::from_str::<crate::privacy::Incoming>(text) {
+                    Ok(crate::privacy::Incoming::Set { id, on }) => {
+                        if let Some((ref ps, possible_fn)) = privacy_session {
+                            let s = Arc::clone(ps);
+                            let allowed = crate::privacy::device_allowed();
+                            let possible = (possible_fn)();
+                            if let Ok(state) = tokio::task::spawn_blocking(move || {
+                                s.set(&id, on, allowed, possible)
+                            })
+                            .await
+                            {
+                                send_quic_privacy_state(&sender, &state).await;
+                            }
+                        } else {
+                            let reason = if !on {
+                                None
+                            } else if !crate::privacy::device_allowed() {
+                                Some("disabled_on_device")
+                            } else {
+                                Some("unavailable")
+                            };
+                            if let (Some(r), Some(sig_tx)) = (reason, ctx.signaling_outbound.as_ref()) {
+                                let _ = sig_tx.try_send(ClientMsg::PrivacyActivity {
+                                    session_id: sid,
+                                    kind: meshharbor_remote_control::models::PrivacyActivityKind::Refused,
+                                    reason: Some(r.to_string()),
+                                });
+                            }
+                            let state = crate::privacy::StateMsg {
+                                t: "rc:privacy.state",
+                                id,
+                                on: false,
+                                reason,
+                                host_muted: None,
+                            };
+                            send_quic_privacy_state(&sender, &state).await;
+                        }
+                    }
+                    Ok(crate::privacy::Incoming::Status { id }) => {
+                        let (is_on, host_muted) = privacy_session
+                            .as_ref()
+                            .map(|(ps, _)| (ps.is_on(), ps.host_muted()))
+                            .unwrap_or((false, None));
+                        let state = crate::privacy::StateMsg {
+                            t: "rc:privacy.state",
+                            id,
+                            on: is_on,
+                            reason: None,
+                            host_muted,
+                        };
+                        send_quic_privacy_state(&sender, &state).await;
+                    }
+                    Err(e) => {
+                        tracing::debug!(session_id = %sid_str, %e, "rc-quic-host: malformed privacy frame");
+                    }
+                }
+            }
         }
     }
 
-    // Teardown: cancel background pumps, release input arbiter held keys, unwatch clipboard,
-    // and finalize/abort active file transfers cleanly!
+    // Teardown: cancel background pumps, take down any active privacy curtain, release input
+    // arbiter held keys, unwatch clipboard, and finalize/abort active file transfers cleanly!
     session_cancel.cancel();
     video_task.abort();
     cursor_task.abort();
+    if let Some(t) = audio_task {
+        t.abort();
+    }
+    if let Some(t) = privacy_watcher_task {
+        t.abort();
+    }
+    if let Some((ps, _)) = privacy_session {
+        let _ = tokio::task::spawn_blocking(move || ps.end()).await;
+    }
     #[cfg(feature = "clipboard")]
     if let Some((cb, old_id, old_task)) = clipboard_watch.take() {
         cb.unwatch(old_id);
@@ -1871,21 +2360,253 @@ async fn run_live_rc_quic_session_with_media(
     }
 }
 
+async fn send_quic_privacy_state(
+    sender: &RcQuicSessionSender,
+    state: &crate::privacy::StateMsg,
+) {
+    if let Ok(bytes) = serde_json::to_vec(state) {
+        let _ = sender
+            .send_channel_frame(QuicChannelId::Privacy, STREAM_FRAME_TEXT, &bytes)
+            .await;
+    }
+}
+
+async fn send_quic_audio_unavailable(
+    sender: &RcQuicSessionSender,
+    code: &str,
+    detail: &str,
+) {
+    let msg = serde_json::json!({
+        "t": "rc:audio-unavailable",
+        "code": code,
+        "detail": detail,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&msg) {
+        let _ = sender
+            .send_channel_frame(QuicChannelId::Control, STREAM_FRAME_TEXT, &bytes)
+            .await;
+    }
+}
+
+#[cfg(feature = "audio")]
+struct ProductionQuicOpusSource {
+    cap: Box<dyn crate::audio::AudioCapture>,
+    enc: crate::audio::opus_encode::OpusEncoder,
+    pending: std::collections::VecDeque<Vec<u8>>,
+}
+
+#[cfg(feature = "audio")]
+#[async_trait::async_trait]
+impl QuicOpusAudioSource for ProductionQuicOpusSource {
+    async fn next_opus_packet(&mut self) -> Result<Option<(u64, Vec<u8>)>> {
+        loop {
+            if let Some(pkt) = self.pending.pop_front() {
+                return Ok(Some((HostCaptureTelemetry::now_unix_us(), pkt)));
+            }
+            let Some(frame) = self.cap.next_frame().await? else {
+                return Ok(None);
+            };
+            let pkts = self
+                .enc
+                .push(&frame.samples, frame.channels, frame.sample_rate)?;
+            self.pending.extend(pkts);
+        }
+    }
+}
+
+async fn run_quic_audio_pump(
+    sender: RcQuicSessionSender,
+    ctrl: Arc<RcQuicLiveControls>,
+    cancel: CancellationToken,
+    source_factory: Option<QuicAudioSourceFactory>,
+) {
+    let source_res: Result<Box<dyn QuicOpusAudioSource>, (String, String)> = match source_factory {
+        Some(f) => (f)(),
+        None => {
+            #[cfg(feature = "audio")]
+            {
+                match tokio::task::spawn_blocking(crate::audio::open_default).await {
+                    Ok(Ok(cap)) => match crate::audio::opus_encode::OpusEncoder::new() {
+                        Ok(enc) => Ok(Box::new(ProductionQuicOpusSource {
+                            cap,
+                            enc,
+                            pending: std::collections::VecDeque::new(),
+                        })),
+                        Err(e) => Err(("encoder_error".into(), format!("{e:#}"))),
+                    },
+                    Ok(Err(unavail)) => Err((
+                        format!("{:?}", unavail.code),
+                        unavail.detail.clone(),
+                    )),
+                    Err(e) => Err(("spawn_error".into(), format!("{e:#}"))),
+                }
+            }
+            #[cfg(not(feature = "audio"))]
+            {
+                Err((
+                    "not_supported".into(),
+                    "audio feature disabled in this daemon build".into(),
+                ))
+            }
+        }
+    };
+
+    let mut source = match source_res {
+        Ok(s) => s,
+        Err((code, detail)) => {
+            if ctrl.audio_enabled.load(Ordering::Acquire) {
+                send_quic_audio_unavailable(&sender, &code, &detail).await;
+            }
+            return;
+        }
+    };
+
+    let mut audio_seq: u32 = 0;
+    loop {
+        if cancel.is_cancelled() || sender.is_closed() {
+            break;
+        }
+        if !ctrl.audio_enabled.load(Ordering::Acquire) {
+            let notified = ctrl.audio_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if ctrl.audio_enabled.load(Ordering::Acquire) {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = sender.closed() => break,
+                _ = notified => continue,
+            }
+        }
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = sender.closed() => break,
+            _ = ctrl.audio_notify.notified() => continue,
+            res = source.next_opus_packet() => res,
+        };
+        match next {
+            Ok(Some((pts_us, opus_pkt))) => {
+                if opus_pkt.is_empty() || !ctrl.audio_enabled.load(Ordering::Acquire) {
+                    continue;
+                }
+                audio_seq = audio_seq.wrapping_add(1);
+                if sender.send_audio_packet(audio_seq, pts_us, &opus_pkt).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                tracing::debug!(error = %e, "rc-quic-host: audio capture/encode error");
+                send_quic_audio_unavailable(&sender, "capture_error", &format!("{e:#}")).await;
+                break;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_quic_monitor_switch_req(
+    req: MonitorSwitchReq,
+    ctrl: &RcQuicLiveControls,
+    monitor_opener: &MonitorOpener,
+    capturer: &mut Box<dyn crate::capture::ScreenCapture>,
+    encoder: &mut Option<(u32, u32, Box<dyn crate::encode::VideoEncoder>)>,
+    last_monitor: &mut u8,
+    target_fps: u32,
+    downscale: crate::capture::DownscalePolicy,
+    last_res: Option<(u32, u32)>,
+) {
+    let current = ctrl.active_monitor.load(Ordering::Acquire);
+    if req.state.load(Ordering::Acquire) != MONITOR_SWITCH_PENDING
+        || req.reply.is_closed()
+        || Instant::now() >= req.deadline
+    {
+        let _ = req.reply.send(Err("monitor_switch_timeout".into()));
+        return;
+    }
+    if req.target == current {
+        ctrl.request_keyframe();
+        let cur_gen = ctrl.stream_gen.load(Ordering::Acquire);
+        let _ = req.reply.send(Ok((current, cur_gen)));
+        return;
+    }
+    // Transactional switch with hard deadline cancellation AND atomic CAS commit:
+    // 1. Open and configure `new_cap` FIRST (off-commit, bounded by `req.deadline`).
+    // 2. Atomically claim `PENDING -> COMMITTED` via CAS. If the caller already timed out
+    //    and flipped `PENDING -> ABORTED`, drop `new_cap` and leave active capture untouched!
+    // 3. Swap pointers + store `active_monitor` + bump `stream_gen` + send `req.reply`
+    //    BEFORE dropping `old_cap` / `old_enc` so resource destruction NEVER delays ACK!
+    let open_res = tokio::time::timeout_at(
+        req.deadline.into(),
+        (monitor_opener)(req.target, target_fps, downscale),
+    )
+    .await;
+    match open_res {
+        Ok(Ok(mut new_cap)) => {
+            new_cap.set_target_fps(target_fps);
+            new_cap.set_output_cap(last_res);
+            if req.reply.is_closed()
+                || req
+                    .state
+                    .compare_exchange(
+                        MONITOR_SWITCH_PENDING,
+                        MONITOR_SWITCH_COMMITTED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+            {
+                drop(new_cap);
+                return;
+            }
+            let old_cap = std::mem::replace(capturer, new_cap);
+            let old_enc = encoder.take();
+            let new_gen = ctrl.stream_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            ctrl.active_monitor.store(req.target, Ordering::Release);
+            *last_monitor = req.target;
+            ctrl.request_keyframe();
+            let _ = req.reply.send(Ok((req.target, new_gen)));
+            // Destroy previous capturer/encoder ONLY after ACK is queued.
+            drop(old_enc);
+            drop(old_cap);
+        }
+        Ok(Err(err)) => {
+            let _ = req.reply.send(Err(format!("{err:#}")));
+        }
+        Err(_) => {
+            let _ = req.reply.send(Err("monitor_switch_timeout".into()));
+        }
+    }
+}
+
 async fn run_quic_video_pump(
     sender: RcQuicSessionSender,
     ctrl: Arc<RcQuicLiveControls>,
     cancel: CancellationToken,
     pref: crate::encode::EncoderPreference,
-    media_factory: MediaPipelineFactory,
+    media_factory: QuicMediaFactory,
+    monitor_opener: MonitorOpener,
+    mut monitor_rx: mpsc::Receiver<MonitorSwitchReq>,
 ) {
     let initial_fps = ctrl.target_fps.load(Ordering::Acquire).clamp(1, 240);
-    let (mut capturer, mut make_encoder) = media_factory(initial_fps, pref);
+    let downscale = match pref {
+        crate::encode::EncoderPreference::Hardware => crate::capture::DownscalePolicy::Never,
+        _ => crate::capture::DownscalePolicy::Auto,
+    };
+    let (mut capturer, mut open_encoder) = media_factory(initial_fps, pref);
     let mut encoder: Option<(u32, u32, Box<dyn crate::encode::VideoEncoder>)> = None;
+    let mut active_codec: &'static str = "h264";
+    let mut active_chroma: &'static str = "yuv420";
+    let mut applied_codec_rev: u64 = 0;
     let mut frame_seq: u32 = 0;
     let mut last_fps = initial_fps;
     let mut last_quality = ctrl.quality_mode.load(Ordering::Acquire);
     let mut last_res: Option<(u32, u32)> = None;
     let mut last_monitor = ctrl.active_monitor.load(Ordering::Acquire);
+    let mut last_emitted_gen: u64 = 0;
 
     loop {
         if cancel.is_cancelled() || sender.is_closed() {
@@ -1908,12 +2629,36 @@ async fn run_quic_video_pump(
             capturer.set_output_cap(cur_res);
             last_res = cur_res;
         }
+        let req_codec_rev = ctrl.codec_revision.load(Ordering::Acquire);
+        if req_codec_rev != applied_codec_rev {
+            applied_codec_rev = req_codec_rev;
+            ctrl.stream_gen.fetch_add(1, Ordering::AcqRel);
+            encoder = None;
+            ctrl.request_keyframe();
+        }
 
         let t0 = Instant::now();
         let next_frame = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             _ = sender.closed() => break,
+            maybe_mon = monitor_rx.recv() => {
+                if let Some(req) = maybe_mon {
+                    handle_quic_monitor_switch_req(
+                        req,
+                        &ctrl,
+                        &monitor_opener,
+                        &mut capturer,
+                        &mut encoder,
+                        &mut last_monitor,
+                        target_fps,
+                        downscale,
+                        last_res,
+                    )
+                    .await;
+                }
+                continue;
+            }
             res = capturer.next_frame() => res,
         };
         let frame = match next_frame {
@@ -1924,6 +2669,22 @@ async fn run_quic_video_pump(
                     biased;
                     _ = cancel.cancelled() => break,
                     _ = sender.closed() => break,
+                    maybe_mon = monitor_rx.recv() => {
+                        if let Some(req) = maybe_mon {
+                            handle_quic_monitor_switch_req(
+                                req,
+                                &ctrl,
+                                &monitor_opener,
+                                &mut capturer,
+                                &mut encoder,
+                                &mut last_monitor,
+                                target_fps,
+                                downscale,
+                                last_res,
+                            )
+                            .await;
+                        }
+                    }
                     _ = ctrl.keyframe_notify.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                 }
@@ -1946,12 +2707,21 @@ async fn run_quic_video_pump(
         // never an unapplied viewer-requested monitor index (P1-R6-06).
         let cur_mon = frame.monitor;
         ctrl.active_monitor.store(cur_mon, Ordering::Release);
+        let cur_gen = ctrl.stream_gen.load(Ordering::Acquire);
         let need_rebuild = encoder
             .as_ref()
             .is_none_or(|(ew, eh, _)| *ew != fw || *eh != fh);
-        if need_rebuild || cur_mon != last_monitor {
+        if need_rebuild || cur_mon != last_monitor || cur_gen != last_emitted_gen {
             if need_rebuild {
-                let mut enc = make_encoder(fw, fh);
+                let (req_codec, req_chroma) = ctrl
+                    .requested_codec
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let (mut enc, actual_codec, actual_chroma) =
+                    open_encoder(&req_codec, req_chroma.as_deref(), fw, fh, target_fps);
+                active_codec = actual_codec;
+                active_chroma = actual_chroma;
                 enc.set_frame_rate(target_fps);
                 enc.set_bitrate(ctrl.bitrate_for(fw, fh, target_fps));
                 enc.request_keyframe();
@@ -1959,12 +2729,14 @@ async fn run_quic_video_pump(
                 encoder = Some((fw, fh, enc));
                 let info_msg = serde_json::json!({
                     "t": "rc:video-info",
-                    "codec": "h264",
+                    "codec": active_codec,
+                    "chroma": active_chroma,
                     "width": fw,
                     "height": fh,
                     "fps": target_fps,
                     "encoder": enc_name,
                     "monitor": cur_mon,
+                    "stream_gen": cur_gen,
                     "transport": "quic",
                 });
                 if let Ok(bytes) = serde_json::to_vec(&info_msg) {
@@ -1972,19 +2744,21 @@ async fn run_quic_video_pump(
                         .send_channel_frame(QuicChannelId::Control, STREAM_FRAME_TEXT, &bytes)
                         .await;
                 }
-            } else if cur_mon != last_monitor {
+            } else {
                 let enc_name = encoder
                     .as_ref()
                     .map(|(_, _, e)| e.name())
                     .unwrap_or("unknown");
                 let info_msg = serde_json::json!({
                     "t": "rc:video-info",
-                    "codec": "h264",
+                    "codec": active_codec,
+                    "chroma": active_chroma,
                     "width": fw,
                     "height": fh,
                     "fps": target_fps,
                     "encoder": enc_name,
                     "monitor": cur_mon,
+                    "stream_gen": cur_gen,
                     "transport": "quic",
                 });
                 if let Ok(bytes) = serde_json::to_vec(&info_msg) {
@@ -1994,6 +2768,7 @@ async fn run_quic_video_pump(
                 }
             }
             last_monitor = cur_mon;
+            last_emitted_gen = cur_gen;
         }
 
         let Some((ew, eh, ref mut enc)) = encoder else {
@@ -3443,6 +4218,527 @@ mod tests {
         );
         drop(host_sess2);
         assert_eq!(ctrl.active_session_count(), 0);
+
+        client_ep.close(0u32.into(), b"test complete");
+        handle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn track_v1_quic_transactional_monitor_switch_codec_audio_and_privacy_channel() {
+        struct MonitorCapture {
+            monitor: u8,
+            width: u32,
+            height: u32,
+            emitted: u64,
+        }
+        #[async_trait::async_trait]
+        impl crate::capture::ScreenCapture for MonitorCapture {
+            async fn next_frame(&mut self) -> Result<Option<crate::capture::Frame>> {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                self.emitted += 1;
+                Ok(Some(crate::capture::Frame {
+                    width: self.width,
+                    height: self.height,
+                    stride: self.width * 4,
+                    pixel_format: crate::capture::PixelFormat::Bgra,
+                    data: vec![0x33u8.wrapping_add(self.monitor); (self.width * self.height * 4) as usize],
+                    monotonic_us: self.emitted * 16_000,
+                    monitor: self.monitor,
+                    damage: crate::capture::Damage::Unknown,
+                    source: None,
+                    move_rects: Vec::new(),
+                    gpu_surface: None,
+                }))
+            }
+            fn monitor_count(&self) -> u8 {
+                2
+            }
+        }
+
+        struct MultiCodecStubEncoder {
+            name: &'static str,
+            tag: u8,
+            force_kf: bool,
+        }
+        #[async_trait::async_trait]
+        impl crate::encode::VideoEncoder for MultiCodecStubEncoder {
+            async fn encode(
+                &mut self,
+                frame: Arc<crate::capture::Frame>,
+            ) -> Result<Vec<crate::encode::EncodedPacket>> {
+                let is_kf = self.force_kf;
+                self.force_kf = false;
+                Ok(vec![crate::encode::EncodedPacket {
+                    data: vec![0, 0, 0, 1, self.tag, frame.monitor],
+                    is_keyframe: is_kf,
+                    duration_us: 16_000,
+                    qp: None,
+                }])
+            }
+            fn request_keyframe(&mut self) {
+                self.force_kf = true;
+            }
+            fn set_bitrate(&mut self, _bps: u32) {}
+            fn name(&self) -> &'static str {
+                self.name
+            }
+        }
+
+        struct SyntheticOpusSource {
+            seq: u64,
+        }
+        #[async_trait::async_trait]
+        impl QuicOpusAudioSource for SyntheticOpusSource {
+            async fn next_opus_packet(&mut self) -> Result<Option<(u64, Vec<u8>)>> {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                self.seq += 1;
+                Ok(Some((self.seq * 10_000, vec![0xFC, 0xAA, (self.seq & 0xFF) as u8])))
+            }
+        }
+
+        struct RecordingCurtain {
+            calls: Arc<Mutex<Vec<bool>>>,
+        }
+        impl crate::privacy::CurtainHost for RecordingCurtain {
+            fn set_curtain(&self, _session: ObjectId, on: bool, _controller: &str) -> bool {
+                self.calls.lock().unwrap().push(on);
+                on
+            }
+        }
+
+        struct FakeSpeakers(Mutex<Option<bool>>);
+        impl crate::host_mute::Speakers for FakeSpeakers {
+            fn muted(&self) -> Option<bool> {
+                *self.0.lock().unwrap()
+            }
+            fn set_muted(&self, mute: bool) -> bool {
+                let mut g = self.0.lock().unwrap();
+                if g.is_some() {
+                    *g = Some(mute);
+                }
+                true
+            }
+        }
+
+        let (endpoint_addr, cert_sha256, mut handle) =
+            RcQuicHostListener::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let ctrl = handle.control();
+        let (sig_tx, _sig_rx) = mpsc::channel::<ClientMsg>(16);
+        let sid = ObjectId::new();
+        let grant = ctrl.register_live_rc_session_with_context(RcQuicSessionBridgeContext {
+            session_id: sid,
+            permissions: Permissions::VIEW
+                | Permissions::INPUT
+                | Permissions::AUDIO
+                | Permissions::PRIVACY,
+            controller_name: "TrackV1Viewer".into(),
+            input_mode: Some(crate::input::arbiter::Mode::Free),
+            silent_monitor: false,
+            tenant_id: "tenant-v1".into(),
+            encoder_preference: crate::encode::EncoderPreference::Auto,
+            signaling_outbound: Some(sig_tx.clone()),
+        });
+
+        let curtain_calls = Arc::new(Mutex::new(Vec::new()));
+        let speakers = Arc::new(FakeSpeakers(Mutex::new(Some(false))));
+        let privacy_ctx = crate::privacy::PrivacyCtx {
+            session_id: sid,
+            controller_name: "TrackV1Viewer".into(),
+            host: Arc::new(RecordingCurtain {
+                calls: Arc::clone(&curtain_calls),
+            }),
+            possible: || true,
+            report: crate::privacy::Reporter {
+                outbound: sig_tx,
+                tenant_id: "tenant-v1".into(),
+                ledger: Arc::new(crate::privacy::Ledger::at(
+                    std::env::temp_dir().join(format!("mh-quic-privacy-{}.json", sid.to_hex())),
+                )),
+            },
+            mute: Arc::new(crate::host_mute::HostMute::new(speakers, None)),
+        };
+
+        let carrier_cfg = build_rc_media_quic_config();
+        let client_ep = QuicV2EndpointBuilder::client_over_udp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &carrier_cfg,
+            &cert_sha256,
+        )
+        .unwrap();
+
+        let viewer_conn = client_ep
+            .connect(endpoint_addr, DEFAULT_QUIC_SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut ctrl_s, mut ctrl_r) = viewer_conn.open_bi().await.unwrap();
+        write_channel_header(&mut ctrl_s, QuicChannelId::Control)
+            .await
+            .unwrap();
+        let auth_msg = serde_json::json!({
+            "t": "quic:auth",
+            "session_id": sid.to_hex(),
+            "auth_token": grant.quic_auth_token,
+        });
+        write_stream_frame(
+            &mut ctrl_s,
+            STREAM_FRAME_TEXT,
+            &serde_json::to_vec(&auth_msg).unwrap(),
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+        .unwrap();
+        let (_, auth_ok_raw) = read_stream_frame(&mut ctrl_r, MAX_QUIC_CONTROL_MSG_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let auth_ok: serde_json::Value = serde_json::from_slice(&auth_ok_raw).unwrap();
+        assert_eq!(auth_ok["t"], "quic:auth-ok");
+
+        let (mut priv_s, mut priv_r) = viewer_conn.open_bi().await.unwrap();
+        write_channel_header(&mut priv_s, QuicChannelId::Privacy)
+            .await
+            .unwrap();
+
+        let host_sess = tokio::time::timeout(Duration::from_secs(3), handle.accept_session())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let hooks = QuicSessionHooks {
+            media_factory: Box::new(|_fps, _pref| {
+                let cap: Box<dyn crate::capture::ScreenCapture> = Box::new(MonitorCapture {
+                    monitor: 0,
+                    width: 320,
+                    height: 180,
+                    emitted: 0,
+                });
+                let opener: QuicEncoderOpener = Box::new(|codec, chroma, _w, _h, _fps| match codec {
+                    "vp9" => (
+                        Box::new(MultiCodecStubEncoder {
+                            name: "stub-vp9",
+                            tag: 0x99,
+                            force_kf: true,
+                        }),
+                        "vp9",
+                        if chroma == Some("yuv420") { "yuv420" } else { "yuv444" },
+                    ),
+                    "h265" | "hevc" => (
+                        Box::new(MultiCodecStubEncoder {
+                            name: "stub-hevc",
+                            tag: 0x55,
+                            force_kf: true,
+                        }),
+                        "h265",
+                        "yuv420",
+                    ),
+                    _ => (
+                        Box::new(MultiCodecStubEncoder {
+                            name: "stub-h264",
+                            tag: 0x65,
+                            force_kf: true,
+                        }),
+                        "h264",
+                        "yuv420",
+                    ),
+                });
+                (cap, opener)
+            }),
+            monitor_opener: Arc::new(|mon, _fps, _downscale| {
+                Box::pin(async move {
+                    match mon {
+                        0 => Ok(Box::new(MonitorCapture {
+                            monitor: 0,
+                            width: 320,
+                            height: 180,
+                            emitted: 0,
+                        }) as Box<dyn crate::capture::ScreenCapture>),
+                        1 => Ok(Box::new(MonitorCapture {
+                            monitor: 1,
+                            width: 640,
+                            height: 360,
+                            emitted: 0,
+                        }) as Box<dyn crate::capture::ScreenCapture>),
+                        other => bail!("monitor {other} out of range (2 available)"),
+                    }
+                })
+            }),
+            display_lister: Arc::new(|| {
+                vec![
+                    crate::capture::DisplayInfo {
+                        index: 0,
+                        name: "Primary".into(),
+                        width: 320,
+                        height: 180,
+                        primary: true,
+                    },
+                    crate::capture::DisplayInfo {
+                        index: 1,
+                        name: "Secondary".into(),
+                        width: 640,
+                        height: 360,
+                        primary: false,
+                    },
+                ]
+            }),
+            audio_source_factory: Some(Box::new(|| {
+                Ok(Box::new(SyntheticOpusSource { seq: 0 }) as Box<dyn QuicOpusAudioSource>)
+            })),
+            privacy_ctx_override: Some(privacy_ctx),
+        };
+
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let bridge_task = tokio::spawn(run_live_rc_quic_session_with_hooks(
+            host_sess,
+            ctrl.clone(),
+            sd_rx,
+            hooks,
+        ));
+
+        // 1. Verify BOTH VideoBytes and OpusAudio datagrams flow concurrently.
+        let mut saw_video_m0 = false;
+        let mut saw_audio = false;
+        for _ in 0..40 {
+            let d = tokio::time::timeout(Duration::from_secs(2), viewer_conn.read_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            let (hdr, body) = QuicMediaDatagramHeader::decode(&d).unwrap();
+            match hdr.kind {
+                QuicMediaKind::VideoBytes => {
+                    let dec = parse_video_bytes_with_mht1(body).unwrap();
+                    if dec.payload.get(5) == Some(&0) {
+                        saw_video_m0 = true;
+                    }
+                }
+                QuicMediaKind::OpusAudio => {
+                    assert_eq!(body.first(), Some(&0xFC));
+                    saw_audio = true;
+                }
+                _ => {}
+            }
+            if saw_video_m0 && saw_audio {
+                break;
+            }
+        }
+        assert!(saw_video_m0 && saw_audio, "must stream video and Opus audio over QUIC");
+
+        // 2. Request `rc:displays.list` and verify exact descriptors.
+        write_stream_frame(
+            &mut ctrl_s,
+            STREAM_FRAME_TEXT,
+            br#"{"t":"rc:displays.list"}"#,
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+        .unwrap();
+        let mut saw_displays = false;
+        for _ in 0..6 {
+            let (_, raw) = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_stream_frame(&mut ctrl_r, MAX_QUIC_CONTROL_MSG_BYTES),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            if v["t"] == "rc:displays" {
+                assert_eq!(v["active"], 0);
+                assert_eq!(v["displays"].as_array().unwrap().len(), 2);
+                saw_displays = true;
+                break;
+            }
+        }
+        assert!(saw_displays);
+
+        // 3. Failed transactional `rc:monitor` (index 9): MUST fail cleanly and keep monitor 0 alive!
+        write_stream_frame(
+            &mut ctrl_s,
+            STREAM_FRAME_TEXT,
+            br#"{"t":"rc:monitor","monitor":9}"#,
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+        .unwrap();
+        let mut saw_fail_mon = false;
+        for _ in 0..6 {
+            let (_, raw) = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_stream_frame(&mut ctrl_r, MAX_QUIC_CONTROL_MSG_BYTES),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            if v["t"] == "rc:monitor.state" && v["requested_monitor"] == 9 {
+                assert_eq!(v["ok"], false);
+                assert_eq!(v["monitor"], 0);
+                assert_eq!(v["stream_gen"], 1);
+                saw_fail_mon = true;
+                break;
+            }
+        }
+        assert!(saw_fail_mon);
+
+        // 4. Successful transactional `rc:monitor` (index 1): MUST bump stream_gen=2 & emit rc:video-info!
+        write_stream_frame(
+            &mut ctrl_s,
+            STREAM_FRAME_TEXT,
+            br#"{"t":"rc:monitor","monitor":1}"#,
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+        .unwrap();
+        let mut saw_ok_mon = false;
+        let mut saw_mon1_info = false;
+        for _ in 0..10 {
+            let (_, raw) = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_stream_frame(&mut ctrl_r, MAX_QUIC_CONTROL_MSG_BYTES),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            if v["t"] == "rc:monitor.state" && v["requested_monitor"] == 1 {
+                assert_eq!(v["ok"], true);
+                assert_eq!(v["monitor"], 1);
+                assert_eq!(v["stream_gen"], 2);
+                saw_ok_mon = true;
+            } else if v["t"] == "rc:video-info" && v["monitor"] == 1 {
+                assert_eq!(v["width"], 640);
+                assert_eq!(v["height"], 360);
+                assert_eq!(v["stream_gen"], 2);
+                saw_mon1_info = true;
+            }
+            if saw_ok_mon && saw_mon1_info {
+                break;
+            }
+        }
+        assert!(saw_ok_mon && saw_mon1_info);
+
+        // 5. Multi-codec switch (`rc:codec` -> vp9 yuv444, then short spelling `"420"` -> yuv420):
+        //    MUST bump stream_gen and normalize both `"420"` and `"yuv444"`!
+        write_stream_frame(
+            &mut ctrl_s,
+            STREAM_FRAME_TEXT,
+            br#"{"t":"rc:codec","codec":"vp9","chroma":"yuv444"}"#,
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+        .unwrap();
+        let mut saw_vp9_info = false;
+        for _ in 0..10 {
+            let (_, raw) = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_stream_frame(&mut ctrl_r, MAX_QUIC_CONTROL_MSG_BYTES),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            if v["t"] == "rc:video-info" && v["codec"] == "vp9" && v["chroma"] == "yuv444" {
+                assert_eq!(v["stream_gen"], 3);
+                saw_vp9_info = true;
+                break;
+            }
+        }
+        assert!(saw_vp9_info);
+
+        write_stream_frame(
+            &mut ctrl_s,
+            STREAM_FRAME_TEXT,
+            br#"{"t":"rc:codec","codec":"vp9","chroma":"420"}"#,
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+        .unwrap();
+        let mut saw_vp9_420_info = false;
+        for _ in 0..10 {
+            let (_, raw) = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_stream_frame(&mut ctrl_r, MAX_QUIC_CONTROL_MSG_BYTES),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            if v["t"] == "rc:video-info" && v["codec"] == "vp9" && v["chroma"] == "yuv420" {
+                assert_eq!(v["stream_gen"], 4);
+                saw_vp9_420_info = true;
+                break;
+            }
+        }
+        assert!(saw_vp9_420_info, "short chroma spelling \"420\" must normalize to \"yuv420\"");
+
+        // 6. Toggle audio off (`rc:audio.set { enabled: false }`) cleanly.
+        write_stream_frame(
+            &mut ctrl_s,
+            STREAM_FRAME_TEXT,
+            br#"{"t":"rc:audio.set","enabled":false}"#,
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+        .unwrap();
+
+        // 7. Privacy channel (`QuicChannelId::Privacy = 6`): enforce device_allowed gate & teardown.
+        crate::privacy::set_device_allowed(false);
+        write_stream_frame(
+            &mut priv_s,
+            STREAM_FRAME_TEXT,
+            br#"{"t":"rc:privacy.set","id":"p1","on":true}"#,
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+        .unwrap();
+        let (_, p1_raw) = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_stream_frame(&mut priv_r, MAX_QUIC_CONTROL_MSG_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let p1: serde_json::Value = serde_json::from_slice(&p1_raw).unwrap();
+        assert_eq!(p1["t"], "rc:privacy.state");
+        assert_eq!(p1["id"], "p1");
+        assert_eq!(p1["on"], false);
+        assert_eq!(p1["reason"], "disabled_on_device");
+
+        crate::privacy::set_device_allowed(true);
+        write_stream_frame(
+            &mut priv_s,
+            STREAM_FRAME_TEXT,
+            br#"{"t":"rc:privacy.set","id":"p2","on":true}"#,
+            MAX_QUIC_CONTROL_MSG_BYTES,
+        )
+        .await
+        .unwrap();
+        let (_, p2_raw) = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_stream_frame(&mut priv_r, MAX_QUIC_CONTROL_MSG_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let p2: serde_json::Value = serde_json::from_slice(&p2_raw).unwrap();
+        assert_eq!(p2["on"], true);
+        assert_eq!(p2["host_muted"], true);
+
+        // Close viewer -> bridge exits and MUST take down the active privacy curtain (`false`)!
+        viewer_conn.close(0u32.into(), b"done");
+        tokio::time::timeout(Duration::from_secs(2), bridge_task)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::privacy::set_device_allowed(false);
+        assert_eq!(*curtain_calls.lock().unwrap(), vec![true, false]);
 
         client_ep.close(0u32.into(), b"test complete");
         handle.stop().await;

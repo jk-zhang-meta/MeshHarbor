@@ -4,7 +4,7 @@ license = "MPL-2.0"
 publish = false
 version.workspace = true
 edition.workspace = true
-description = "Clean-room MPL-2.0 native remote-desktop viewer engine for MeshHarbor (WebRTC signaling, RFC 6184 H.264 depacketizer, DataChannels, display-local decoder fallback with YUVJ full-range normalization, per-session clipboard isolation, and input state machine)."
+description = "Clean-room MPL-2.0 native remote-desktop viewer engine for MeshHarbor (WebRTC signaling, RFC 6184 H.264 depacketizer, DataChannels, multi-codec hardware/VP9-4:4:4 decode with zero-copy GPU surface export, Opus audio playback, per-session clipboard isolation, and input state machine)."
 
 [lib]
 name = "meshharbor_rc_viewer_core"
@@ -17,6 +17,14 @@ default = ["openh264-decode"]
 openh264-decode = ["dep:openh264"]
 # Optional OS clipboard bridge via arboard (disabled by default for headless CI).
 os-clipboard = ["dep:arboard"]
+# Optional Opus decoder (compiles bundled libopus from C via cmake; zero OS audio deps).
+opus-decode = ["dep:audiopus"]
+# Full low-latency Opus audio playback engine (audiopus + cpal OS audio output).
+audio-playback = ["opus-decode", "dep:cpal"]
+# Static VP9 4:4:4 software decoder linked via env-libvpx-sys.
+vp9-decode-static = ["dep:env-libvpx-sys"]
+# Dynamic VP9 4:4:4 software decoder via runtime dlopen (libvpx.so.9/8/7) with ABI check.
+vp9-decode-dlopen = ["dep:libloading"]
 
 [dependencies]
 meshharbor-id = { workspace = true }
@@ -58,6 +66,14 @@ openh264 = { workspace = true, optional = true }
 
 # Optional OS clipboard bridge.
 arboard = { workspace = true, optional = true }
+
+# Optional Opus audio decode + OS audio output (both already in workspace Cargo.lock).
+audiopus = { version = "0.3.0-rc.0", optional = true }
+cpal = { version = "0.15", optional = true }
+
+# Optional VP9 4:4:4 decoding (static env-libvpx-sys OR runtime dlopen via libloading).
+env-libvpx-sys = { version = "5.1", optional = true }
+libloading = { version = "0.8", optional = true }
 
 [dev-dependencies]
 tokio-test = { workspace = true }

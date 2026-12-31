@@ -1776,6 +1776,8 @@ impl AgentPeer {
             FileChildAuthorization::unavailable(session_id, permissions, session_end.clone()),
         ));
         let file_child_for_callback = file_child_authorization.clone();
+        let (monitor_hub, monitor_rx) = MonitorSwitchHub::channel();
+        let monitor_hub_for_callback = monitor_hub.clone();
         #[cfg(feature = "rc-latency-bench")]
         {
             pc.on_ice_connection_state_change(Box::new(move |s| {
@@ -1792,6 +1794,7 @@ impl AgentPeer {
         }
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let file_child_authorization = file_child_for_callback.clone();
+            let monitor_hub_for_dc = monitor_hub_for_callback.clone();
             let label = dc.label().to_string();
             info!(session = %session_id, %label, "data channel opened");
             #[cfg(feature = "rc-latency-bench")]
@@ -1900,6 +1903,7 @@ impl AgentPeer {
                             viewer_report_for_dc,
                             priority_for_dc,
                             file_child_authorization,
+                            monitor_hub_for_dc,
                             silent_monitor,
                         )
                     }
@@ -2327,6 +2331,8 @@ impl AgentPeer {
             connected_keyframe_pending,
             keyframe_wake,
             dc_wire_ctx,
+            monitor_hub,
+            monitor_rx,
         ));
 
         // FR-93 P5h — told when this computer goes to sleep.
@@ -3884,6 +3890,8 @@ async fn media_pump(
     connected_keyframe_pending: Arc<std::sync::atomic::AtomicBool>,
     keyframe_wake: Arc<tokio::sync::Notify>,
     wire_ctx: DcWireContext,
+    monitor_hub: MonitorSwitchHub,
+    mut monitor_rx: tokio::sync::mpsc::Receiver<MonitorSwitchReq>,
 ) {
     // `pc` is consumed only by the VP9-444 DC pump's per-session transport
     // detection (feature-gated); keep the signalling-only / non-vp9 build
@@ -3964,6 +3972,8 @@ async fn media_pump(
                     chunk_framing,
                     rc_sessions,
                     wire_ctx,
+                    monitor_hub,
+                    monitor_rx,
                 )
                 .await;
             }
@@ -4009,6 +4019,8 @@ async fn media_pump(
                     chunk_framing,
                     rc_sessions,
                     wire_ctx,
+                    monitor_hub,
+                    monitor_rx,
                 )
                 .await;
             }
@@ -4051,6 +4063,8 @@ async fn media_pump(
                     chunk_framing,
                     rc_sessions,
                     wire_ctx,
+                    monitor_hub,
+                    monitor_rx,
                 )
                 .await;
             }
@@ -4137,6 +4151,8 @@ async fn media_pump(
                         chunk_framing,
                         rc_sessions,
                         wire_ctx,
+                        monitor_hub,
+                        monitor_rx,
                     )
                     .await;
                 }
@@ -4165,6 +4181,8 @@ async fn media_pump(
                 chunk_framing,
                 rc_sessions,
                 wire_ctx,
+                monitor_hub,
+                monitor_rx,
             )
             .await;
         }
@@ -4245,6 +4263,7 @@ async fn media_pump(
     let mut reopen_backoff = capture::ReopenBackoff::new();
     let mut encoder: Option<Box<dyn encode::VideoEncoder>> = None;
     let mut encoder_dims: Option<(u32, u32)> = None;
+    let mut pending_monitor_video_info: Option<(u8, u64)> = None;
     // One-shot guard for the SW-HEVC-at-high-res auto-downscale
     // heuristic. Flips to true after the first encoder build so we
     // evaluate the policy once per session — a mid-session operator
@@ -4405,6 +4424,35 @@ async fn media_pump(
                 if let Some(wait_budget) = bench_wait {
                     tokio::select! {
                         biased;
+                        maybe_mon = monitor_rx.recv() => {
+                            if let Some(req) = maybe_mon {
+                                let (res, old_cap) = try_apply_monitor_switch(
+                                    &mut capturer,
+                                    &monitor_hub,
+                                    req.target,
+                                    req.deadline,
+                                    &req.state,
+                                    || req.reply.is_closed(),
+                                    |m| capture::open_monitor_async(m, target_fps, downscale),
+                                )
+                                .await;
+                                let old_enc = if let Ok((active, new_gen)) = res {
+                                    let old_enc = encoder.take();
+                                    encoder_dims = None;
+                                    last_good_frame = None;
+                                    pending_monitor_video_info = Some((active, new_gen));
+                                    keyframe_requested.store(true, std::sync::atomic::Ordering::Release);
+                                    keyframe_wake.notify_one();
+                                    old_enc
+                                } else {
+                                    None
+                                };
+                                let _ = req.reply.send(res);
+                                drop(old_enc);
+                                drop(old_cap);
+                            }
+                            continue;
+                        }
                         _ = keyframe_wake.notified() => {
                             let _ = connected_keyframe_pending.swap(false, std::sync::atomic::Ordering::Relaxed);
                             woke_for_keyframe = true;
@@ -4417,6 +4465,35 @@ async fn media_pump(
                 } else {
                     tokio::select! {
                         biased;
+                        maybe_mon = monitor_rx.recv() => {
+                            if let Some(req) = maybe_mon {
+                                let (res, old_cap) = try_apply_monitor_switch(
+                                    &mut capturer,
+                                    &monitor_hub,
+                                    req.target,
+                                    req.deadline,
+                                    &req.state,
+                                    || req.reply.is_closed(),
+                                    |m| capture::open_monitor_async(m, target_fps, downscale),
+                                )
+                                .await;
+                                let old_enc = if let Ok((active, new_gen)) = res {
+                                    let old_enc = encoder.take();
+                                    encoder_dims = None;
+                                    last_good_frame = None;
+                                    pending_monitor_video_info = Some((active, new_gen));
+                                    keyframe_requested.store(true, std::sync::atomic::Ordering::Release);
+                                    keyframe_wake.notify_one();
+                                    old_enc
+                                } else {
+                                    None
+                                };
+                                let _ = req.reply.send(res);
+                                drop(old_enc);
+                                drop(old_cap);
+                            }
+                            continue;
+                        }
                         _ = keyframe_wake.notified() => {
                             let _ = connected_keyframe_pending.swap(false, std::sync::atomic::Ordering::Relaxed);
                             woke_for_keyframe = true;
@@ -4427,7 +4504,38 @@ async fn media_pump(
                 }
             }
         } else {
-            capturer.next_frame().await
+            tokio::select! {
+                biased;
+                maybe_mon = monitor_rx.recv() => {
+                    if let Some(req) = maybe_mon {
+                        let (res, old_cap) = try_apply_monitor_switch(
+                            &mut capturer,
+                            &monitor_hub,
+                            req.target,
+                            req.deadline,
+                            &req.state,
+                            || req.reply.is_closed(),
+                            |m| capture::open_monitor_async(m, target_fps, downscale),
+                        )
+                        .await;
+                        let old_enc = if let Ok((active, new_gen)) = res {
+                            let old_enc = encoder.take();
+                            encoder_dims = None;
+                            pending_monitor_video_info = Some((active, new_gen));
+                            keyframe_requested.store(true, std::sync::atomic::Ordering::Release);
+                            keyframe_wake.notify_one();
+                            old_enc
+                        } else {
+                            None
+                        };
+                        let _ = req.reply.send(res);
+                        drop(old_enc);
+                        drop(old_cap);
+                    }
+                    continue;
+                }
+                res = capturer.next_frame() => res,
+            }
         };
         #[cfg(feature = "rc-latency-bench")]
         let frame_capture_agent_us: u64;
@@ -4470,6 +4578,20 @@ async fn media_pump(
                 capture_wait.on_frame();
                 let arc = std::sync::Arc::new(f);
                 last_good_frame = Some(arc.clone());
+                if let Some((active, new_gen)) = pending_monitor_video_info.take() {
+                    let (nw, nh) = arc.native_dims();
+                    let enc_name = encoder.as_ref().map(|e| e.name()).unwrap_or("pending");
+                    send_monitor_video_info(
+                        &control_dc,
+                        &chosen_codec,
+                        enc_name,
+                        active,
+                        new_gen,
+                        nw,
+                        nh,
+                    )
+                    .await;
+                }
                 // FR-101 P4b-2 — a real capture, never a keepalive: the idle limit's
                 // screen leg (free unless a live session has a limit).
                 crate::session_idle::note_frame(&arc);
@@ -4584,12 +4706,30 @@ async fn media_pump(
                 }
                 warn!(%session_id, %e, "capture error — rebuilding capturer");
                 tokio::time::sleep(reopen_backoff.delay()).await;
-                capturer = capture::open_default_async(
-                    target_fps,
-                    downscale,
-                    media_waiting_hook(session_id, control_dc.clone()),
-                )
-                .await;
+                let active_mon = monitor_hub.active_monitor();
+                capturer = if active_mon != 0 {
+                    match capture::open_monitor_async(active_mon, target_fps, downscale).await {
+                        Ok(c) => c,
+                        Err(_) => {
+                            monitor_hub
+                                .active_monitor
+                                .store(0, std::sync::atomic::Ordering::Release);
+                            capture::open_default_async(
+                                target_fps,
+                                downscale,
+                                media_waiting_hook(session_id, control_dc.clone()),
+                            )
+                            .await
+                        }
+                    }
+                } else {
+                    capture::open_default_async(
+                        target_fps,
+                        downscale,
+                        media_waiting_hook(session_id, control_dc.clone()),
+                    )
+                    .await
+                };
                 // Force the encoder to rebuild on the next frame — new
                 // capturer may come back at a different resolution (e.g.
                 // after a DPI change) and openh264 can't be resized
@@ -5777,6 +5917,8 @@ async fn run_ffmpeg_dc_session(
     // FR-93 P6c — see `media_pump`.
     rc_sessions: crate::rc_sessions::RcSessionRegistry,
     wire_ctx: DcWireContext,
+    monitor_hub: MonitorSwitchHub,
+    mut monitor_rx: tokio::sync::mpsc::Receiver<MonitorSwitchReq>,
 ) {
     // P7 — chroma-discriminated hard-profile label (HEVC only; every other
     // codec ignores the flag).
@@ -5800,7 +5942,18 @@ async fn run_ffmpeg_dc_session(
             sink,
             ffmpeg_target_fps(false),
         ) {
-            match guard.detached().await {
+            let reason = loop {
+                tokio::select! {
+                    biased;
+                    r = guard.detached() => break r,
+                    maybe_mon = monitor_rx.recv() => {
+                        if let Some(req) = maybe_mon {
+                            let _ = req.reply.send(Err("monitor switch unavailable while attached to shared pipeline".into()));
+                        }
+                    }
+                }
+            };
+            match reason {
                 crate::media_share::DetachReason::PipelineClosed => {
                     info!(%session_id, codec = codec.label(), "P5: shared pipeline closed — re-dispatching");
                     continue;
@@ -5828,6 +5981,8 @@ async fn run_ffmpeg_dc_session(
             chunk_framing,
             rc_sessions,
             wire_ctx,
+            monitor_hub,
+            monitor_rx,
         )
         .await;
     }
@@ -5861,6 +6016,8 @@ async fn run_vp9_444_dc_session(
     // FR-93 P6c — see `media_pump`.
     rc_sessions: crate::rc_sessions::RcSessionRegistry,
     wire_ctx: DcWireContext,
+    monitor_hub: MonitorSwitchHub,
+    mut monitor_rx: tokio::sync::mpsc::Receiver<MonitorSwitchReq>,
 ) {
     loop {
         let sink = crate::media_share::FollowerSink {
@@ -5883,7 +6040,18 @@ async fn run_vp9_444_dc_session(
             sink,
             vp9_444_target_fps_from_env(),
         ) {
-            match guard.detached().await {
+            let reason = loop {
+                tokio::select! {
+                    biased;
+                    r = guard.detached() => break r,
+                    maybe_mon = monitor_rx.recv() => {
+                        if let Some(req) = maybe_mon {
+                            let _ = req.reply.send(Err("monitor switch unavailable while attached to shared pipeline".into()));
+                        }
+                    }
+                }
+            };
+            match reason {
                 crate::media_share::DetachReason::PipelineClosed => {
                     info!(%session_id, "P5: shared VP9 pipeline closed — re-dispatching");
                     continue;
@@ -5910,6 +6078,8 @@ async fn run_vp9_444_dc_session(
             chunk_framing,
             rc_sessions,
             wire_ctx,
+            monitor_hub,
+            monitor_rx,
         )
         .await;
     }
@@ -5968,6 +6138,8 @@ async fn media_pump_vp9_444_dc(
     // FR-93 P6c — see `media_pump`.
     rc_sessions: crate::rc_sessions::RcSessionRegistry,
     wire_ctx: DcWireContext,
+    monitor_hub: MonitorSwitchHub,
+    mut monitor_rx: tokio::sync::mpsc::Receiver<MonitorSwitchReq>,
 ) {
     // See `media_pump`: tracks lock-state transitions so we can
     // request a keyframe on the lock/unlock boundary.
@@ -6034,6 +6206,7 @@ async fn media_pump_vp9_444_dc(
     let media_thread = crate::encode::media_thread_enabled();
     let mut encoder: Option<crate::encode::thread::EncoderHandle<Vp9Encoder>> = None;
     let mut encoder_dims: Option<(u32, u32)> = None;
+    let mut pending_monitor_video_info: Option<(u8, u64)> = None;
     let mut last_capture_at = std::time::Instant::now();
     let mut last_good_frame: Option<std::sync::Arc<crate::capture::Frame>> = None;
     // FR-93 P3e — a capture waiting on its host (a display switched off).
@@ -6581,7 +6754,39 @@ async fn media_pump_vp9_444_dc(
 
         // A local first, so `capturer`'s borrow ends before the idle arm asks
         // it what it waits for (FR-93 P3e).
-        let next_frame = capturer.next_frame().await;
+        let next_frame = tokio::select! {
+            biased;
+            maybe_mon = monitor_rx.recv() => {
+                if let Some(req) = maybe_mon {
+                    let (res, old_cap) = try_apply_monitor_switch(
+                        &mut capturer,
+                        &monitor_hub,
+                        req.target,
+                        req.deadline,
+                        &req.state,
+                        || req.reply.is_closed(),
+                        |m| capture::open_monitor_async(m, target_fps, downscale),
+                    )
+                    .await;
+                    let old_enc = if let Ok((active, new_gen)) = res {
+                        let old_enc = encoder.take();
+                        encoder_dims = None;
+                        last_good_frame = None;
+                        video_info_sent = false;
+                        pending_monitor_video_info = Some((active, new_gen));
+                        keyframe_requested.store(true, std::sync::atomic::Ordering::Release);
+                        old_enc
+                    } else {
+                        None
+                    };
+                    let _ = req.reply.send(res);
+                    drop(old_enc);
+                    drop(old_cap);
+                }
+                continue;
+            }
+            res = capturer.next_frame() => res,
+        };
         let mut is_real_frame = false;
         let mut is_polish_frame = false;
         let mut is_major_motion = false;
@@ -6593,6 +6798,19 @@ async fn media_pump_vp9_444_dc(
                 capture_wait.on_frame();
                 let arc = std::sync::Arc::new(f);
                 last_good_frame = Some(arc.clone());
+                if let Some((active, new_gen)) = pending_monitor_video_info.take() {
+                    let (nw, nh) = arc.native_dims();
+                    send_monitor_video_info(
+                        &control_dc,
+                        "vp9",
+                        "libvpx",
+                        active,
+                        new_gen,
+                        nw,
+                        nh,
+                    )
+                    .await;
+                }
                 // FR-101 P4b-2 — a real capture, never a keepalive: the idle limit's
                 // screen leg (free unless a live session has a limit).
                 crate::session_idle::note_frame(&arc);
@@ -8539,6 +8757,8 @@ async fn media_pump_ffmpeg_dc(
     // FR-93 P6c — see `media_pump`.
     rc_sessions: crate::rc_sessions::RcSessionRegistry,
     wire_ctx: DcWireContext,
+    monitor_hub: MonitorSwitchHub,
+    mut monitor_rx: tokio::sync::mpsc::Receiver<MonitorSwitchReq>,
 ) {
     use crate::encode::VideoEncoder;
 
@@ -8806,6 +9026,7 @@ async fn media_pump_ffmpeg_dc(
     let media_thread = crate::encode::media_thread_enabled();
     let mut encoder: Option<crate::encode::ffmpeg::EncoderHandle> = None;
     let mut encoder_dims: Option<(u32, u32)> = None;
+    let mut pending_monitor_video_info: Option<(u8, u64)> = None;
     // FR-70 M2 — the dims make-before-break. When the plan moves the
     // resolution, the replacement opens in the background at the NEW dims
     // (`open_rebuilt`, 0.4–2.9 s measured) while the current encoder keeps
@@ -10230,7 +10451,43 @@ async fn media_pump_ffmpeg_dc(
             ffmpeg_send_depth.saturating_sub(send_tx.capacity()),
             ffmpeg_send_depth,
         );
-        let next = capturer.next_frame().await;
+        let next = tokio::select! {
+            biased;
+            maybe_mon = monitor_rx.recv() => {
+                if let Some(req) = maybe_mon {
+                    let (res, old_cap) = try_apply_monitor_switch(
+                        &mut capturer,
+                        &monitor_hub,
+                        req.target,
+                        req.deadline,
+                        &req.state,
+                        || req.reply.is_closed(),
+                        |m| capture::open_monitor_async(m, target_fps, downscale),
+                    )
+                    .await;
+                    let old_enc = if let Ok((active, new_gen)) = res {
+                        let old_enc = encoder.take();
+                        encoder_dims = None;
+                        built_target = None;
+                        if let Some((h, ..)) = pending_dims_open.take() {
+                            h.abort();
+                        }
+                        last_good_frame = None;
+                        video_info_sent = false;
+                        pending_monitor_video_info = Some((active, new_gen));
+                        keyframe_requested.store(true, std::sync::atomic::Ordering::Release);
+                        old_enc
+                    } else {
+                        None
+                    };
+                    let _ = req.reply.send(res);
+                    drop(old_enc);
+                    drop(old_cap);
+                }
+                continue;
+            }
+            res = capturer.next_frame() => res,
+        };
         capture_us += capture_start.elapsed().as_micros() as u64;
         // P7c — set on the real-capture arm; the idle-refine BYTES leg is
         // fed AFTER encode (where the frame's wire cost is known), never
@@ -10251,6 +10508,20 @@ async fn media_pump_ffmpeg_dc(
             Ok(Some(f)) => {
                 let arc = std::sync::Arc::new(f);
                 last_good_frame = Some(arc.clone());
+                if let Some((active, new_gen)) = pending_monitor_video_info.take() {
+                    let (nw, nh) = arc.native_dims();
+                    let enc_name = encoder.as_ref().map(|e| e.name()).unwrap_or(codec_label);
+                    send_monitor_video_info(
+                        &control_dc,
+                        codec_label,
+                        enc_name,
+                        active,
+                        new_gen,
+                        nw,
+                        nh,
+                    )
+                    .await;
+                }
                 // FR-101 P4b-2 — a real capture, never a keepalive: the idle limit's
                 // screen leg (free unless a live session has a limit).
                 crate::session_idle::note_frame(&arc);
@@ -12999,6 +13270,142 @@ impl AnnotationRateLimiter {
     }
 }
 
+const MONITOR_SWITCH_PENDING: u8 = 0;
+const MONITOR_SWITCH_COMMITTED: u8 = 1;
+const MONITOR_SWITCH_ABORTED: u8 = 2;
+
+/// Transactional monitor-switch request sent from `attach_control_handler`
+/// (`rc:monitor`) to whichever video pump currently owns `ScreenCapture`.
+struct MonitorSwitchReq {
+    target: u8,
+    deadline: std::time::Instant,
+    /// Single-point linearizable CAS gate (`PENDING -> COMMITTED` by pump vs
+    /// `PENDING -> ABORTED` by caller on timeout) so host commit and viewer reply
+    /// can never disagree.
+    state: Arc<std::sync::atomic::AtomicU8>,
+    reply: tokio::sync::oneshot::Sender<Result<(u8, u64), String>>,
+}
+
+/// Per-session monitor switch hub shared between `attach_control_handler` and
+/// the session's active video pump (`media_pump` / DC pumps).
+#[derive(Clone)]
+struct MonitorSwitchHub {
+    tx: tokio::sync::mpsc::Sender<MonitorSwitchReq>,
+    active_monitor: Arc<std::sync::atomic::AtomicU8>,
+    stream_gen: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl MonitorSwitchHub {
+    fn channel() -> (Self, tokio::sync::mpsc::Receiver<MonitorSwitchReq>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        (
+            Self {
+                tx,
+                active_monitor: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                stream_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            },
+            rx,
+        )
+    }
+
+    fn active_monitor(&self) -> u8 {
+        self.active_monitor
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn stream_gen(&self) -> u64 {
+        self.stream_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Transactional monitor switch with linearizable atomic CAS commit:
+/// 1. Opens `target` FIRST via `opener`, bounded by `deadline`.
+/// 2. Atomically claims `PENDING -> COMMITTED` on `state`. If the caller timed out
+///    and flipped `PENDING -> ABORTED` (or dropped `reply`), drops `new_cap` and
+///    leaves `*capturer`, `active_monitor`, and `stream_gen` completely untouched.
+/// 3. Returns the displaced old capturer so the caller can send `req.reply` FIRST
+///    and drop old capture/encoder resources AFTER acknowledgement!
+async fn try_apply_monitor_switch<F, Fut, C>(
+    capturer: &mut Box<dyn crate::capture::ScreenCapture>,
+    hub: &MonitorSwitchHub,
+    target: u8,
+    deadline: std::time::Instant,
+    state: &std::sync::atomic::AtomicU8,
+    reply_closed: C,
+    opener: F,
+) -> (
+    Result<(u8, u64), String>,
+    Option<Box<dyn crate::capture::ScreenCapture>>,
+)
+where
+    F: FnOnce(u8) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Box<dyn crate::capture::ScreenCapture>>>,
+    C: Fn() -> bool,
+{
+    if state.load(std::sync::atomic::Ordering::Acquire) != MONITOR_SWITCH_PENDING
+        || reply_closed()
+        || std::time::Instant::now() >= deadline
+    {
+        return (Err("monitor_switch_timeout".into()), None);
+    }
+    let current = hub.active_monitor();
+    if target == current {
+        return (Ok((current, hub.stream_gen())), None);
+    }
+    match tokio::time::timeout_at(deadline.into(), opener(target)).await {
+        Ok(Ok(new_cap)) => {
+            if reply_closed()
+                || state
+                    .compare_exchange(
+                        MONITOR_SWITCH_PENDING,
+                        MONITOR_SWITCH_COMMITTED,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+            {
+                drop(new_cap);
+                return (Err("monitor_switch_timeout".into()), None);
+            }
+            let old_cap = std::mem::replace(capturer, new_cap);
+            hub.active_monitor
+                .store(target, std::sync::atomic::Ordering::Release);
+            let new_gen = hub
+                .stream_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            (Ok((target, new_gen)), Some(old_cap))
+        }
+        Ok(Err(err)) => (Err(format!("{err:#}")), None),
+        Err(_) => (Err("monitor_switch_timeout".into()), None),
+    }
+}
+
+async fn send_monitor_video_info(
+    control_dc: &Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+    codec: &str,
+    encoder: &str,
+    monitor: u8,
+    stream_gen: u64,
+    width: u32,
+    height: u32,
+) {
+    let payload = serde_json::json!({
+        "t": "rc:video-info",
+        "codec": codec,
+        "encoder": encoder,
+        "monitor": monitor,
+        "stream_gen": stream_gen,
+        "native_w": width,
+        "native_h": height,
+    });
+    if let Ok(text) = serde_json::to_string(&payload)
+        && let Some(dc) = control_dc.lock().await.clone()
+    {
+        let _ = dc.send_text(text).await;
+    }
+}
+
 /// `control` data-channel handler. Parses JSON `rc:*` envelopes and
 /// applies them. Today the only message is `rc:quality` (mutating the
 /// shared atomic that the media pump polls before each encode); future
@@ -13018,6 +13425,7 @@ fn attach_control_handler(
     // rc.199 — per-session Priority dial; the `rc:priority` match arm writes it.
     priority: Arc<std::sync::atomic::AtomicU8>,
     file_child_authorization: Arc<std::sync::Mutex<FileChildAuthorization>>,
+    monitor_hub: MonitorSwitchHub,
     silent_monitor: bool,
 ) {
     // A handle the on_message closure sends replies through (e.g.
@@ -13079,6 +13487,7 @@ fn attach_control_handler(
         let keyframe_pacer = keyframe_pacer.clone();
         let last_probe_rtt_ms = last_probe_rtt_ms.clone();
         let annotate_limiter = annotate_limiter.clone();
+        let monitor_hub = monitor_hub.clone();
         let dc_for_reply = dc_for_reply.clone();
         Box::pin(async move {
             // Trust-but-verify: a malformed message must never crash
@@ -13666,6 +14075,111 @@ fn attach_control_handler(
                             debug!(%session_id, reason, "control: rc:annotate rejected");
                         }
                     }
+                }
+                "rc:displays.list" => {
+                    let active = monitor_hub.active_monitor();
+                    let dc_weak = dc_for_reply.clone();
+                    tokio::spawn(async move {
+                        let displays = tokio::task::spawn_blocking(crate::capture::list_displays)
+                            .await
+                            .unwrap_or_default();
+                        let reply = serde_json::json!({
+                            "t": "rc:displays",
+                            "active": active,
+                            "displays": displays,
+                        });
+                        if let (Ok(text), Some(dc)) = (serde_json::to_string(&reply), dc_weak.upgrade()) {
+                            let _ = dc.send_text(text).await;
+                        }
+                    });
+                }
+                "rc:monitor" => {
+                    let Some(requested) = val
+                        .get("monitor")
+                        .or_else(|| val.get("index"))
+                        .and_then(|v| v.as_u64())
+                    else {
+                        debug!(%session_id, "control: rc:monitor missing monitor index — dropped");
+                        return;
+                    };
+                    let requested = requested.min(u8::MAX as u64) as u8;
+                    let hub = monitor_hub.clone();
+                    let dc_weak = dc_for_reply.clone();
+                    tokio::spawn(async move {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        let state = Arc::new(std::sync::atomic::AtomicU8::new(
+                            MONITOR_SWITCH_PENDING,
+                        ));
+                        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+                        let reply = if hub
+                            .tx
+                            .try_send(MonitorSwitchReq {
+                                target: requested,
+                                deadline,
+                                state: Arc::clone(&state),
+                                reply: reply_tx,
+                            })
+                            .is_ok()
+                        {
+                            let outcome = tokio::select! {
+                                biased;
+                                res = &mut reply_rx => match res {
+                                    Ok(r) => r,
+                                    Err(_) => Err("monitor_switch_aborted".into()),
+                                },
+                                _ = tokio::time::sleep_until(deadline.into()) => {
+                                    if state
+                                        .compare_exchange(
+                                            MONITOR_SWITCH_PENDING,
+                                            MONITOR_SWITCH_ABORTED,
+                                            std::sync::atomic::Ordering::AcqRel,
+                                            std::sync::atomic::Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                    {
+                                        Err("monitor_switch_timeout".into())
+                                    } else {
+                                        match reply_rx.await {
+                                            Ok(r) => r,
+                                            Err(_) => Err("monitor_switch_aborted".into()),
+                                        }
+                                    }
+                                }
+                            };
+                            match outcome {
+                                Ok((active, stream_gen)) => serde_json::json!({
+                                    "t": "rc:monitor.state",
+                                    "ok": true,
+                                    "supported": true,
+                                    "monitor": active,
+                                    "requested_monitor": requested,
+                                    "stream_gen": stream_gen,
+                                }),
+                                Err(err) => serde_json::json!({
+                                    "t": "rc:monitor.state",
+                                    "ok": false,
+                                    "supported": false,
+                                    "monitor": hub.active_monitor(),
+                                    "requested_monitor": requested,
+                                    "stream_gen": hub.stream_gen(),
+                                    "error": err,
+                                }),
+                            }
+                        } else {
+                            serde_json::json!({
+                                "t": "rc:monitor.state",
+                                "ok": false,
+                                "supported": false,
+                                "monitor": hub.active_monitor(),
+                                "requested_monitor": requested,
+                                "stream_gen": hub.stream_gen(),
+                                "error": "monitor_switch_busy",
+                            })
+                        };
+                        if let (Ok(text), Some(dc)) = (serde_json::to_string(&reply), dc_weak.upgrade()) {
+                            let _ = dc.send_text(text).await;
+                        }
+                    });
                 }
                 other => {
                     debug!(%session_id, t = other, "control: unknown message type");
@@ -23184,5 +23698,130 @@ mod stopped_at_screen_tests {
 
         let none = serde_json::json!({ "fps": 30 });
         assert!(super::extract_decodestat_loss_ratio(&none).is_none());
+    }
+
+    #[tokio::test]
+    async fn transactional_monitor_switch_preserves_old_capture_on_failure_and_bumps_stream_gen_on_success() {
+        struct StubCap {
+            monitor: u8,
+        }
+        #[async_trait::async_trait]
+        impl crate::capture::ScreenCapture for StubCap {
+            async fn next_frame(&mut self) -> anyhow::Result<Option<crate::capture::Frame>> {
+                Ok(Some(crate::capture::Frame {
+                    width: 320,
+                    height: 180,
+                    stride: 320 * 4,
+                    pixel_format: crate::capture::PixelFormat::Bgra,
+                    data: vec![0; 320 * 180 * 4],
+                    monotonic_us: 1,
+                    monitor: self.monitor,
+                    damage: crate::capture::Damage::Unknown,
+                    source: None,
+                    move_rects: Vec::new(),
+                    gpu_surface: None,
+                }))
+            }
+            fn monitor_count(&self) -> u8 {
+                2
+            }
+        }
+
+        let (hub, _rx) = super::MonitorSwitchHub::channel();
+        let mut cap: Box<dyn crate::capture::ScreenCapture> = Box::new(StubCap { monitor: 0 });
+        let future_deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+        // 1. Failing switch MUST keep monitor 0 capturer alive and leave stream_gen at 1.
+        let s1 = std::sync::atomic::AtomicU8::new(super::MONITOR_SWITCH_PENDING);
+        let (res1, old1) = super::try_apply_monitor_switch(
+            &mut cap,
+            &hub,
+            5,
+            future_deadline,
+            &s1,
+            || false,
+            |_| async { anyhow::bail!("monitor 5 does not exist") },
+        )
+        .await;
+        assert!(old1.is_none());
+        assert!(res1.unwrap_err().contains("monitor 5"));
+        assert_eq!(hub.active_monitor(), 0);
+        assert_eq!(hub.stream_gen(), 1);
+        assert_eq!(cap.next_frame().await.unwrap().unwrap().monitor, 0);
+
+        // 1b. Timed-out / CAS-aborted switch MUST NOT commit or swap capture!
+        let s_abort = std::sync::atomic::AtomicU8::new(super::MONITOR_SWITCH_PENDING);
+        let (res_timeout, old_timeout) = super::try_apply_monitor_switch(
+            &mut cap,
+            &hub,
+            1,
+            std::time::Instant::now() + Duration::from_millis(20),
+            &s_abort,
+            || false,
+            |m| async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(Box::new(StubCap { monitor: m }) as Box<dyn crate::capture::ScreenCapture>)
+            },
+        )
+        .await;
+        assert!(old_timeout.is_none());
+        assert_eq!(res_timeout.unwrap_err(), "monitor_switch_timeout");
+        assert_eq!(hub.active_monitor(), 0);
+        assert_eq!(hub.stream_gen(), 1);
+
+        let s_already_aborted = std::sync::atomic::AtomicU8::new(super::MONITOR_SWITCH_ABORTED);
+        let (res_aborted, old_aborted) = super::try_apply_monitor_switch(
+            &mut cap,
+            &hub,
+            1,
+            future_deadline,
+            &s_already_aborted,
+            || false,
+            |m| async move {
+                Ok(Box::new(StubCap { monitor: m }) as Box<dyn crate::capture::ScreenCapture>)
+            },
+        )
+        .await;
+        assert!(old_aborted.is_none());
+        assert_eq!(res_aborted.unwrap_err(), "monitor_switch_timeout");
+        assert_eq!(hub.active_monitor(), 0);
+        assert_eq!(hub.stream_gen(), 1);
+        assert_eq!(cap.next_frame().await.unwrap().unwrap().monitor, 0);
+
+        // 2. Same-monitor switch is a no-op preserving stream_gen.
+        let s2 = std::sync::atomic::AtomicU8::new(super::MONITOR_SWITCH_PENDING);
+        let (same, old2) = super::try_apply_monitor_switch(
+            &mut cap,
+            &hub,
+            0,
+            future_deadline,
+            &s2,
+            || false,
+            |_| async { anyhow::bail!("opener must not be called for already-active monitor") },
+        )
+        .await;
+        assert!(old2.is_none());
+        assert_eq!(same.unwrap(), (0, 1));
+
+        // 3. Valid switch opens monitor 1 first, atomically commits CAS, swaps capturer, and bumps stream_gen to 2.
+        let s3 = std::sync::atomic::AtomicU8::new(super::MONITOR_SWITCH_PENDING);
+        let (ok, old3) = super::try_apply_monitor_switch(
+            &mut cap,
+            &hub,
+            1,
+            future_deadline,
+            &s3,
+            || false,
+            |m| async move {
+                Ok(Box::new(StubCap { monitor: m }) as Box<dyn crate::capture::ScreenCapture>)
+            },
+        )
+        .await;
+        assert!(old3.is_some());
+        assert_eq!(s3.load(std::sync::atomic::Ordering::Acquire), super::MONITOR_SWITCH_COMMITTED);
+        assert_eq!(ok.unwrap(), (1, 2));
+        assert_eq!(hub.active_monitor(), 1);
+        assert_eq!(hub.stream_gen(), 2);
+        assert_eq!(cap.next_frame().await.unwrap().unwrap().monitor, 1);
     }
 }
