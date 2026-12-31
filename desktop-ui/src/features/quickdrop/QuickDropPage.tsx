@@ -13,11 +13,13 @@ import {
   Send,
   ShieldCheck,
   Upload,
+  User,
   Users,
   X,
 } from 'lucide-react'
 import {
   desktopApi,
+  getAccountEpoch,
   queryKeys,
   useAccountEpoch,
   useDocumentVisible,
@@ -30,6 +32,10 @@ import {
 import { formatBytes, formatRelativeTime } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/cn'
+import {
+  formatCrossTenantOwnerLabel,
+  formatCrossTenantOwnerTooltip,
+} from '@/features/devices/DeviceInspectorDrawer'
 import {
   AlertBanner,
   Badge,
@@ -140,6 +146,7 @@ export function QuickDropPage() {
   const [targetMode, setTargetMode] = useState<TargetMode>('own')
   const [payloadMode, setPayloadMode] = useState<PayloadMode>('file')
   const [selectedOwnDeviceId, setSelectedOwnDeviceId] = useState<string>('')
+  const [selectedOwnWasCrossTenant, setSelectedOwnWasCrossTenant] = useState(false)
 
   const [recipientQuery, setRecipientQuery] = useState('')
   const [resolvedRecipient, setResolvedRecipient] =
@@ -158,6 +165,7 @@ export function QuickDropPage() {
     if (epochRef.current !== epoch) {
       epochRef.current = epoch
       setSelectedOwnDeviceId('')
+      setSelectedOwnWasCrossTenant(false)
       setRecipientQuery('')
       setResolvedRecipient(null)
       setSelectedCrossDeviceId('')
@@ -189,8 +197,21 @@ export function QuickDropPage() {
   })
 
   const onlineOwnDevices = useMemo(
-    () => (devicesQuery.data ?? []).filter((d) => !d.is_self && Boolean(d.is_online)),
+    () =>
+      (devicesQuery.data ?? [])
+        .filter((d) => !d.is_self && Boolean(d.is_online))
+        .sort((a, b) => {
+          const crossA = Boolean(a.is_cross_tenant)
+          const crossB = Boolean(b.is_cross_tenant)
+          if (crossA !== crossB) return crossA ? 1 : -1
+          return (a.display_name || a.name).localeCompare(b.display_name || b.name)
+        }),
     [devicesQuery.data],
+  )
+
+  const hasCrossTenantOnline = useMemo(
+    () => onlineOwnDevices.some((d) => Boolean(d.is_cross_tenant)),
+    [onlineOwnDevices],
   )
 
   const offlineOwnCount = useMemo(
@@ -198,17 +219,26 @@ export function QuickDropPage() {
     [devicesQuery.data],
   )
 
-  // Keep own device selection valid when device list updates.
+  // Keep selection valid when device list updates; NEVER auto-select a cross-account device
+  // or retain a selection whose account ownership flipped during refresh.
   useEffect(() => {
+    const defaultOwn = onlineOwnDevices.find((d) => !d.is_cross_tenant)
     if (onlineOwnDevices.length === 0) {
-      if (selectedOwnDeviceId) setSelectedOwnDeviceId('')
+      if (selectedOwnDeviceId) {
+        setSelectedOwnDeviceId('')
+        setSelectedOwnWasCrossTenant(false)
+      }
       return
     }
-    const stillValid = onlineOwnDevices.some((d) => d.id === selectedOwnDeviceId)
-    if (!stillValid) {
-      setSelectedOwnDeviceId(onlineOwnDevices[0]!.id)
+    const matched = onlineOwnDevices.find((d) => d.id === selectedOwnDeviceId)
+    const ownershipFlippedToForeign = Boolean(
+      matched && matched.is_cross_tenant && !selectedOwnWasCrossTenant,
+    )
+    if (!matched || ownershipFlippedToForeign) {
+      setSelectedOwnDeviceId(defaultOwn?.id ?? '')
+      setSelectedOwnWasCrossTenant(false)
     }
-  }, [onlineOwnDevices, selectedOwnDeviceId])
+  }, [onlineOwnDevices, selectedOwnDeviceId, selectedOwnWasCrossTenant])
 
   const resolvedOnlineDevices = useMemo<QuickDropRecipientDevice[]>(
     () => (resolvedRecipient?.devices ?? []).filter((d) => d.online),
@@ -223,7 +253,7 @@ export function QuickDropPage() {
         id: dev.id,
         name: dev.display_name || dev.name,
         os: dev.os ?? null,
-        crossAccount: false,
+        crossAccount: Boolean(dev.is_cross_tenant),
       }
     }
     const dev = resolvedOnlineDevices.find((d) => d.device_id === selectedCrossDeviceId)
@@ -253,15 +283,17 @@ export function QuickDropPage() {
 
   useEffect(() => {
     if (!visible || activeTransferIds.length === 0) return
+    const startEpoch = getAccountEpoch()
     let cancelled = false
     const timer = window.setInterval(() => {
+      if (cancelled || getAccountEpoch() !== startEpoch) return
       void Promise.all(
         activeTransferIds.map(async (id) => {
           const st = await desktopApi.quickDrop.getStatus(id)
           return { id, st }
         }),
       ).then((results) => {
-        if (cancelled) return
+        if (cancelled || getAccountEpoch() !== startEpoch) return
         setTransfers((prev) =>
           prev.map((item) => {
             const match = results.find((r) => r.id === item.transfer_id)?.st
@@ -319,8 +351,20 @@ export function QuickDropPage() {
   })
 
   const resolveMutation = useMutation({
-    mutationFn: (account: string) => desktopApi.quickDrop.resolveRecipient(account),
-    onSuccess: (res) => {
+    mutationFn: async (account: string) => {
+      const startEpoch = getAccountEpoch()
+      try {
+        const res = await desktopApi.quickDrop.resolveRecipient(account)
+        return { res, startEpoch, stale: getAccountEpoch() !== startEpoch }
+      } catch (err) {
+        if (getAccountEpoch() !== startEpoch) {
+          return { res: null, startEpoch, stale: true }
+        }
+        throw err
+      }
+    },
+    onSuccess: ({ res, startEpoch, stale }) => {
+      if (stale || !res || getAccountEpoch() !== startEpoch) return
       setResolvedRecipient(res)
       const firstOnline = res.devices.find((d) => d.online)
       setSelectedCrossDeviceId(firstOnline?.device_id ?? '')
@@ -343,6 +387,7 @@ export function QuickDropPage() {
 
   const sendMutation = useMutation({
     mutationFn: async () => {
+      const startEpoch = getAccountEpoch()
       if (!activeTarget) {
         throw new Error(tr('请先选择目标设备', 'Select a target device first'))
       }
@@ -350,39 +395,58 @@ export function QuickDropPage() {
         if (!selectedFile) {
           throw new Error(tr('请先选择要发送的文件', 'Select a file to send'))
         }
-        const res = await desktopApi.quickDrop.send({
-          target_device_id: activeTarget.id,
-          kind: 'file',
-          file_path: selectedFile.path,
-          file: selectedFile.file,
-          file_name: selectedFile.name,
-          bytes_total: selectedFile.size,
-        })
-        return {
-          res,
-          target: activeTarget,
-          kind: 'file' as const,
-          label: selectedFile.name,
+        try {
+          const res = await desktopApi.quickDrop.send({
+            target_device_id: activeTarget.id,
+            kind: 'file',
+            file_path: selectedFile.path,
+            file: selectedFile.file,
+            file_name: selectedFile.name,
+            bytes_total: selectedFile.size,
+          })
+          return {
+            res,
+            target: activeTarget,
+            kind: 'file' as const,
+            label: selectedFile.name,
+            startEpoch,
+            stale: getAccountEpoch() !== startEpoch,
+          }
+        } catch (err) {
+          if (getAccountEpoch() !== startEpoch) {
+            return { res: null, target: activeTarget, kind: 'file' as const, label: '', startEpoch, stale: true }
+          }
+          throw err
         }
       }
       const trimmed = textPayload.trim()
       if (!trimmed) {
         throw new Error(tr('请输入要发送的文本内容', 'Enter text to send'))
       }
-      const res = await desktopApi.quickDrop.send({
-        target_device_id: activeTarget.id,
-        kind: 'text',
-        text: trimmed,
-        text_preview: trimmed.slice(0, 120),
-      })
-      return {
-        res,
-        target: activeTarget,
-        kind: 'text' as const,
-        label: trimmed.length > 72 ? `${trimmed.slice(0, 72)}…` : trimmed,
+      try {
+        const res = await desktopApi.quickDrop.send({
+          target_device_id: activeTarget.id,
+          kind: 'text',
+          text: trimmed,
+          text_preview: trimmed.slice(0, 120),
+        })
+        return {
+          res,
+          target: activeTarget,
+          kind: 'text' as const,
+          label: trimmed.length > 72 ? `${trimmed.slice(0, 72)}…` : trimmed,
+          startEpoch,
+          stale: getAccountEpoch() !== startEpoch,
+        }
+      } catch (err) {
+        if (getAccountEpoch() !== startEpoch) {
+          return { res: null, target: activeTarget, kind: 'text' as const, label: '', startEpoch, stale: true }
+        }
+        throw err
       }
     },
-    onSuccess: ({ res, target, kind, label }) => {
+    onSuccess: ({ res, target, kind, label, startEpoch, stale }) => {
+      if (stale || !res || getAccountEpoch() !== startEpoch) return
       const entry: OutgoingTransferEntry = {
         transfer_id: res.transfer_id || `local-${Date.now()}`,
         target_device_id: target.id,
@@ -406,7 +470,7 @@ export function QuickDropPage() {
       }
       if (kind === 'file') setSelectedFile(null)
       else setTextPayload('')
-      void queryClient.invalidateQueries({ queryKey: queryKeys.quickDrop.config(epoch) })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.quickDrop.config(startEpoch) })
       toast.success(
         res.status === 'awaiting_accept'
           ? tr('已发送请求，等待对方确认', 'Request sent — awaiting recipient confirmation')
@@ -463,23 +527,35 @@ export function QuickDropPage() {
 
   const cancelMutation = useMutation({
     mutationFn: async (entry: OutgoingTransferEntry) => {
-      const res = await desktopApi.quickDrop.cancel(
-        entry.transfer_id,
-        entry.target_device_id,
-        entry.kind,
-      )
-      if (!res || res.ok === false) {
-        throw new Error(res?.error || tr('取消传输失败，传输可能仍在继续', 'Cancel failed — transfer may still be active'))
+      const startEpoch = getAccountEpoch()
+      try {
+        const res = await desktopApi.quickDrop.cancel(
+          entry.transfer_id,
+          entry.target_device_id,
+          entry.kind,
+        )
+        if (getAccountEpoch() !== startEpoch) {
+          return { res: null, startEpoch, stale: true }
+        }
+        if (!res || res.ok === false) {
+          throw new Error(res?.error || tr('取消传输失败，传输可能仍在继续', 'Cancel failed — transfer may still be active'))
+        }
+        return { res, startEpoch, stale: false }
+      } catch (err) {
+        if (getAccountEpoch() !== startEpoch) {
+          return { res: null, startEpoch, stale: true }
+        }
+        throw err
       }
-      return res
     },
-    onSuccess: (_res, entry) => {
+    onSuccess: ({ startEpoch, stale }, entry) => {
+      if (stale || getAccountEpoch() !== startEpoch) return
       setTransfers((prev) =>
         prev.map((item) =>
           item.transfer_id === entry.transfer_id ? { ...item, status: 'cancelled' } : item,
         ),
       )
-      void queryClient.invalidateQueries({ queryKey: queryKeys.quickDrop.config(epoch) })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.quickDrop.config(startEpoch) })
       toast.info(tr('传输已取消', 'Transfer cancelled'))
     },
     onError: (err) => {
@@ -490,15 +566,17 @@ export function QuickDropPage() {
   })
 
   const handlePickFile = async () => {
+    const startEpoch = getAccountEpoch()
     try {
       const picked = await desktopApi.quickDrop.pickLocalFile()
-      if (!picked) return
+      if (!picked || getAccountEpoch() !== startEpoch) return
       setSelectedFile({
         name: picked.name,
         path: picked.path,
         size: picked.size,
       })
     } catch (err) {
+      if (getAccountEpoch() !== startEpoch) return
       toast.error(
         err instanceof Error ? err.message : tr('选择文件失败', 'Failed to pick file'),
       )
@@ -739,7 +817,9 @@ export function QuickDropPage() {
               options={[
                 {
                   value: 'own',
-                  label: tr('我的设备', 'My Devices'),
+                  label: hasCrossTenantOnline
+                    ? tr('在线设备', 'Online Devices')
+                    : tr('我的设备', 'My Devices'),
                   testId: 'quickdrop-mode-own',
                 },
                 {
@@ -771,13 +851,19 @@ export function QuickDropPage() {
                     {onlineOwnDevices.map((dev) => {
                       const selected = dev.id === selectedOwnDeviceId
                       const label = dev.display_name || dev.name
+                      const isCrossTenant = Boolean(dev.is_cross_tenant)
+                      const ownerLabel = formatCrossTenantOwnerLabel(dev)
+                      const ownerTooltip = formatCrossTenantOwnerTooltip(dev, tr)
                       return (
                         <button
                           key={dev.id}
                           type="button"
                           data-testid={`quickdrop-own-device-${dev.id}`}
                           aria-pressed={selected}
-                          onClick={() => setSelectedOwnDeviceId(dev.id)}
+                          onClick={() => {
+                            setSelectedOwnDeviceId(dev.id)
+                            setSelectedOwnWasCrossTenant(isCrossTenant)
+                          }}
                           className={cn(
                             'flex min-w-0 items-center gap-2.5 rounded-[11px] border px-3 py-2.5 text-left transition-all duration-150',
                             selected
@@ -799,12 +885,26 @@ export function QuickDropPage() {
                             <div className="truncate text-[13px] font-medium [color:var(--mh-ink)]">
                               {label}
                             </div>
-                            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] [color:var(--mh-ink-muted)]">
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] [color:var(--mh-ink-muted)]">
                               <span
                                 aria-hidden="true"
                                 className="h-[6px] w-[6px] shrink-0 rounded-full [background:var(--mh-success)]"
                               />
                               <span>{tr('在线', 'Online')}</span>
+                              {isCrossTenant && (
+                                <Badge
+                                  tone="warning"
+                                  size="xs"
+                                  className="max-w-[120px]"
+                                  title={ownerTooltip}
+                                  data-testid={`quickdrop-own-owner-${dev.id}`}
+                                >
+                                  <User className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                                  <span className="min-w-0 truncate">
+                                    {ownerLabel ?? tr('其他账号', 'Other account')}
+                                  </span>
+                                </Badge>
+                              )}
                             </div>
                           </div>
                           {selected && (

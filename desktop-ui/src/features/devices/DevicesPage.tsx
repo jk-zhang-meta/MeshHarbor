@@ -17,7 +17,7 @@ import {
   useState,
   useTransition,
 } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
   Check,
@@ -32,10 +32,12 @@ import {
   RefreshCw,
   Terminal,
   TerminalSquare,
+  User,
   Zap,
 } from 'lucide-react'
 import {
   desktopApi,
+  getAccountEpoch,
   isTauriRuntime,
   queryKeys,
   useAccountEpoch,
@@ -71,6 +73,8 @@ import {
   DeviceInspectorDrawer,
   extractDevicePingTarget,
   formatCarrierLabel,
+  formatCrossTenantOwnerLabel,
+  formatCrossTenantOwnerTooltip,
   formatDeviceLocation,
   formatPresenceLabel,
   isDeviceOnline,
@@ -80,6 +84,7 @@ import {
 } from './DeviceInspectorDrawer'
 
 type DevicesStatusFilter = 'all' | 'online' | 'offline'
+type DevicesScopeFilter = 'all' | 'own'
 type DevicesViewMode = 'list' | 'map'
 
 const PING_CONCURRENCY = 4
@@ -88,6 +93,7 @@ export function DevicesPage() {
   const { tr, locale, isZh } = useI18n()
   const { theme } = useTheme()
   const toast = useToast()
+  const queryClient = useQueryClient()
   const { params, setRouteParams, navigate } = useDesktopRouter()
   const epoch = useAccountEpoch()
   const visible = useDocumentVisible()
@@ -95,6 +101,8 @@ export function DevicesPage() {
   const [searchQuery, setSearchQuery] = useState('')
   const deferredSearch = useDeferredValue(searchQuery)
   const [statusFilter, setStatusFilter] = useState<DevicesStatusFilter>('all')
+  const [scopeFilter, setScopeFilter] = useState<DevicesScopeFilter>('all')
+  const [knownSuperadminDevice, setKnownSuperadminDevice] = useState<boolean | null>(null)
   const [viewMode, setViewMode] = useState<DevicesViewMode>(
     params.view === 'map' ? 'map' : 'list',
   )
@@ -122,7 +130,12 @@ export function DevicesPage() {
   // Reset transient per-account state on epoch change.
   useEffect(() => {
     setLivePings({})
+    setPingAllRunning(false)
     setInspectedDeviceId(null)
+    setSearchQuery('')
+    setStatusFilter('all')
+    setScopeFilter('all')
+    setKnownSuperadminDevice(null)
     handledSelectParamRef.current = null
   }, [epoch])
 
@@ -148,9 +161,19 @@ export function DevicesPage() {
     refetchInterval: visible ? 8_000 : false,
   })
 
+  const requestedScope = scopeFilter === 'own' ? 'own' : undefined
+
   const devicesQuery = useQuery({
-    queryKey: queryKeys.daemon.devices(epoch),
-    queryFn: () => desktopApi.daemon.getDevices(1, 100),
+    queryKey: queryKeys.daemon.devicesPage(epoch, 1, 100, requestedScope),
+    queryFn: async ({ signal }) => {
+      const res = await desktopApi.daemon.getDevicesPage(1, 100, requestedScope)
+      if (signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      return res
+    },
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey?.[1] === epoch ? prev : undefined,
     refetchInterval: visible ? 12_000 : false,
   })
 
@@ -179,7 +202,55 @@ export function DevicesPage() {
 
   const status = statusQuery.data ?? null
   const deviceView = deviceViewQuery.data ?? null
-  const devices = devicesQuery.data ?? []
+  const devicesPage = devicesQuery.data ?? null
+  const rawDevices = devicesPage?.items ?? []
+
+  useEffect(() => {
+    if (!devicesPage) return
+    if (typeof devicesPage.superadmin_device === 'boolean') {
+      setKnownSuperadminDevice(devicesPage.superadmin_device)
+      if (!devicesPage.superadmin_device) {
+        const defaultKey = queryKeys.daemon.devicesPage(epoch, 1, 100, undefined)
+        if (scopeFilter !== 'all') {
+          // Cancel any in-flight default-scope request first, then overwrite stale cached
+          // superadmin page before resetting scope so downgrading from `own` scope can
+          // never resurrect stale foreign rows even if an older `all` request resolves later.
+          void queryClient.cancelQueries({ queryKey: defaultKey }).then(() => {
+            if (getAccountEpoch() !== epoch) return
+            queryClient.setQueryData(defaultKey, {
+              ...devicesPage,
+              items: devicesPage.items.filter((d) => !d.is_cross_tenant),
+              superadmin_device: false,
+            })
+            void queryClient.invalidateQueries({ queryKey: defaultKey })
+          })
+          queryClient.setQueryData(defaultKey, {
+            ...devicesPage,
+            items: devicesPage.items.filter((d) => !d.is_cross_tenant),
+            superadmin_device: false,
+          })
+          setScopeFilter('all')
+        }
+      }
+    } else if (rawDevices.some((d) => Boolean(d.is_cross_tenant))) {
+      setKnownSuperadminDevice(true)
+    }
+  }, [devicesPage, epoch, queryClient, rawDevices, scopeFilter])
+
+  const isSuperadminDevice =
+    typeof devicesPage?.superadmin_device === 'boolean'
+      ? devicesPage.superadmin_device
+      : knownSuperadminDevice !== null
+        ? knownSuperadminDevice
+        : rawDevices.some((d) => Boolean(d.is_cross_tenant))
+
+  const devices = useMemo(() => {
+    if (scopeFilter === 'own' || !isSuperadminDevice) {
+      return rawDevices.filter((d) => !d.is_cross_tenant)
+    }
+    return rawDevices
+  }, [isSuperadminDevice, rawDevices, scopeFilter])
+
   const mesh = meshQuery.data ?? null
 
   const peerLookup = useMemo(
@@ -214,11 +285,16 @@ export function DevicesPage() {
   const counts = useMemo(() => {
     let online = 0
     let offline = 0
+    let pingableOnline = 0
     for (const d of devices) {
-      if (isDeviceOnline(d, peerLookup.get(d))) online += 1
-      else offline += 1
+      if (isDeviceOnline(d, peerLookup.get(d))) {
+        online += 1
+        if (!d.is_self && !d.is_cross_tenant) pingableOnline += 1
+      } else {
+        offline += 1
+      }
     }
-    return { all: devices.length, online, offline }
+    return { all: devices.length, online, offline, pingableOnline }
   }, [devices, peerLookup])
 
   const filteredDevices = useMemo(() => {
@@ -240,6 +316,9 @@ export function DevicesPage() {
           dev.region,
           dev.country,
           dev.country_code,
+          dev.owner_username,
+          dev.owner_display_name,
+          dev.tenant_name,
           ...(dev.tags ?? []),
         ]
           .filter(Boolean)
@@ -252,6 +331,9 @@ export function DevicesPage() {
         const onA = isDeviceOnline(a, peerLookup.get(a))
         const onB = isDeviceOnline(b, peerLookup.get(b))
         if (onA !== onB) return onA ? -1 : 1
+        const crossA = Boolean(a.is_cross_tenant)
+        const crossB = Boolean(b.is_cross_tenant)
+        if (crossA !== crossB) return crossA ? 1 : -1
         return (a.display_name || a.name).localeCompare(b.display_name || b.name)
       })
   }, [devices, deferredSearch, statusFilter, peerLookup])
@@ -302,8 +384,14 @@ export function DevicesPage() {
   }, [statusQuery, deviceViewQuery, devicesQuery, meshQuery])
 
   const pingSingle = useCallback(
-    async (device: DesktopDeviceItem, peer?: DesktopDevicePeer | null): Promise<boolean> => {
-      if (device.is_self) return false
+    async (
+      device: DesktopDeviceItem,
+      peer?: DesktopDevicePeer | null,
+      expectedEpoch?: number,
+    ): Promise<boolean> => {
+      if (device.is_self || device.is_cross_tenant) return false
+      const startEpoch = expectedEpoch ?? getAccountEpoch()
+      if (getAccountEpoch() !== startEpoch) return false
       const target = extractDevicePingTarget(device, peer)
       setLivePings((prev) => ({
         ...prev,
@@ -315,7 +403,7 @@ export function DevicesPage() {
       }))
       try {
         const res = await desktopApi.daemon.ping(target, 4000)
-        if (!mountedRef.current) return false
+        if (!mountedRef.current || getAccountEpoch() !== startEpoch) return false
         setLivePings((prev) => ({
           ...prev,
           [device.id]: {
@@ -327,7 +415,7 @@ export function DevicesPage() {
         }))
         return true
       } catch (err) {
-        if (!mountedRef.current) return false
+        if (!mountedRef.current || getAccountEpoch() !== startEpoch) return false
         const msg = err instanceof Error ? err.message : String(err)
         setLivePings((prev) => ({
           ...prev,
@@ -346,8 +434,9 @@ export function DevicesPage() {
   )
 
   const handlePingAll = useCallback(async () => {
+    const startEpoch = getAccountEpoch()
     const targets = devices.filter(
-      (d) => !d.is_self && isDeviceOnline(d, peerLookup.get(d)),
+      (d) => !d.is_self && !d.is_cross_tenant && isDeviceOnline(d, peerLookup.get(d)),
     )
     if (targets.length === 0) {
       toast.info(tr('当前没有可测速的在线远端设备', 'No online remote devices to ping'))
@@ -358,11 +447,12 @@ export function DevicesPage() {
     let cursor = 0
 
     const worker = async () => {
-      while (mountedRef.current && cursor < targets.length) {
+      while (mountedRef.current && getAccountEpoch() === startEpoch && cursor < targets.length) {
         const idx = cursor++
         const dev = targets[idx]
         if (!dev) break
-        const ok = await pingSingle(dev, peerLookup.get(dev))
+        const ok = await pingSingle(dev, peerLookup.get(dev), startEpoch)
+        if (getAccountEpoch() !== startEpoch) break
         if (ok) okCount += 1
       }
     }
@@ -370,7 +460,7 @@ export function DevicesPage() {
     try {
       const workerCount = Math.min(PING_CONCURRENCY, targets.length)
       await Promise.all(Array.from({ length: workerCount }, () => worker()))
-      if (mountedRef.current) {
+      if (mountedRef.current && getAccountEpoch() === startEpoch) {
         toast.success(
           tr(
             `测速完成：${okCount}/${targets.length} 台设备响应`,
@@ -379,7 +469,7 @@ export function DevicesPage() {
         )
       }
     } finally {
-      if (mountedRef.current) setPingAllRunning(false)
+      if (mountedRef.current && getAccountEpoch() === startEpoch) setPingAllRunning(false)
     }
   }, [devices, peerLookup, pingSingle, toast, tr])
 
@@ -405,7 +495,7 @@ export function DevicesPage() {
     async (device: DesktopDeviceItem) => {
       setOpeningRemoteId(device.id)
       try {
-        await desktopApi.daemon.openRemote(device.id)
+        await desktopApi.daemon.openRemote(device.id, undefined, device.tenant_id ?? undefined)
         toast.success(
           tr(
             `正在打开 ${device.display_name || device.name} 的远程会话…`,
@@ -475,6 +565,22 @@ export function DevicesPage() {
     [counts.all, counts.offline, counts.online, tr],
   )
 
+  const scopeOptions = useMemo(
+    () => [
+      {
+        value: 'all' as const,
+        label: tr('全部设备', 'All Devices'),
+        testId: 'devices-scope-all',
+      },
+      {
+        value: 'own' as const,
+        label: tr('本账号设备', 'My Account'),
+        testId: 'devices-scope-own',
+      },
+    ],
+    [tr],
+  )
+
   const viewOptions = useMemo(
     () => [
       {
@@ -535,7 +641,7 @@ export function DevicesPage() {
               variant="secondary"
               size="sm"
               loading={pingAllRunning}
-              disabled={counts.online === 0}
+              disabled={counts.pingableOnline === 0}
               icon={<Activity className="h-3.5 w-3.5" aria-hidden="true" />}
               onClick={() => void handlePingAll()}
               data-testid="devices-ping-all-btn"
@@ -561,10 +667,17 @@ export function DevicesPage() {
         <SearchInput
           value={searchQuery}
           onChange={setSearchQuery}
-          placeholder={tr(
-            '搜索设备名、IP、标签、系统或地区…',
-            'Search name, IP, tag, OS, or region…',
-          )}
+          placeholder={
+            isSuperadminDevice
+              ? tr(
+                  '搜索设备名、账号、IP、标签或地区…',
+                  'Search name, account, IP, tag, or region…',
+                )
+              : tr(
+                  '搜索设备名、IP、标签、系统或地区…',
+                  'Search name, IP, tag, OS, or region…',
+                )
+          }
           clearLabel={tr('清除搜索', 'Clear search')}
           size="sm"
           className="w-full sm:w-[270px] md:w-[310px]"
@@ -572,6 +685,16 @@ export function DevicesPage() {
         />
 
         <div className="flex flex-wrap items-center gap-2">
+          {isSuperadminDevice && (
+            <SegmentedControl
+              value={scopeFilter}
+              onChange={setScopeFilter}
+              options={scopeOptions}
+              size="sm"
+              ariaLabel={tr('按账号范围筛选', 'Filter by account scope')}
+              testId="devices-scope-filter"
+            />
+          )}
           <SegmentedControl
             value={statusFilter}
             onChange={setStatusFilter}
@@ -639,13 +762,14 @@ export function DevicesPage() {
                     )
               }
               action={
-                devices.length > 0 ? (
+                devices.length > 0 || scopeFilter !== 'all' ? (
                   <Button
                     variant="secondary"
                     size="sm"
                     onClick={() => {
                       setSearchQuery('')
                       setStatusFilter('all')
+                      setScopeFilter('all')
                     }}
                   >
                     {tr('重置筛选', 'Reset Filters')}
@@ -657,7 +781,7 @@ export function DevicesPage() {
         ) : (
           <Card padding="none" className="overflow-hidden" data-testid="devices-list-card">
             {/* Desktop Column Header */}
-            <div className="hidden items-center gap-2 border-b [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)] px-4 py-2 text-[11.5px] font-semibold [color:var(--mh-ink-muted)] md:grid md:grid-cols-[minmax(0,1.4fr)_82px_118px_102px_198px] xl:grid-cols-[minmax(0,1.45fr)_98px_138px_126px_72px_228px] xl:gap-3">
+            <div className="hidden items-center gap-2 border-b [border-color:var(--mh-hairline)] [background:var(--mh-surface-subtle)] px-4 py-2 text-[11.5px] font-semibold [color:var(--mh-ink-muted)] md:grid md:grid-cols-[minmax(0,1.25fr)_80px_114px_114px_198px] xl:grid-cols-[minmax(0,1.45fr)_98px_138px_126px_72px_228px] xl:gap-3">
               <span>{tr('设备', 'Device')}</span>
               <span>{tr('状态', 'Status')}</span>
               <span>{tr('组网 IP', 'Mesh IP')}</span>
@@ -672,14 +796,20 @@ export function DevicesPage() {
                 const online = isDeviceOnline(dev, peer)
                 const presence = resolveDevicePresence(dev, peer, daemonConnected)
                 const isSelf = Boolean(dev.is_self)
-                const ping = livePings[dev.id]
+                const isCrossTenant = Boolean(dev.is_cross_tenant)
+                const ownerLabel = formatCrossTenantOwnerLabel(dev)
+                const ownerTooltip = formatCrossTenantOwnerTooltip(dev, tr)
+                const ping = isCrossTenant ? undefined : livePings[dev.id]
                 const effectiveRtt =
-                  ping && !ping.failed && typeof ping.rttMs === 'number'
+                  !isCrossTenant && ping && !ping.failed && typeof ping.rttMs === 'number'
                     ? ping.rttMs
-                    : peer?.rtt_ms ?? null
-                const carrier = isSelf
-                  ? null
-                  : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
+                    : !isCrossTenant
+                      ? (peer?.rtt_ms ?? null)
+                      : null
+                const carrier =
+                  isSelf || isCrossTenant
+                    ? null
+                    : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
                 const carrierLabel = formatCarrierLabel(carrier, tr)
                 const versionText = formatDisplayVersion(dev.agent_version || dev.version)
                 const locationText = formatDeviceLocation(dev, locale)
@@ -695,7 +825,7 @@ export function DevicesPage() {
                     onClick={() => setInspectedDeviceId(dev.id)}
                     className={cn(
                       'grid cursor-pointer grid-cols-1 items-center gap-2 px-4 py-3 transition-colors duration-100',
-                      'md:grid-cols-[minmax(0,1.4fr)_82px_118px_102px_198px] md:gap-2',
+                      'md:grid-cols-[minmax(0,1.25fr)_80px_114px_114px_198px] md:gap-2',
                       'xl:grid-cols-[minmax(0,1.45fr)_98px_138px_126px_72px_228px] xl:gap-3',
                       inspectedDeviceId === dev.id
                         ? '[background:var(--mh-tonal-primary)]'
@@ -725,6 +855,20 @@ export function DevicesPage() {
                           {isSelf && (
                             <Badge tone="primary" size="xs">
                               {tr('本机', 'This device')}
+                            </Badge>
+                          )}
+                          {isCrossTenant && (
+                            <Badge
+                              tone="warning"
+                              size="xs"
+                              className="max-w-[160px]"
+                              title={ownerTooltip}
+                              data-testid={`device-owner-badge-${dev.id}`}
+                            >
+                              <User className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              <span className="min-w-0 truncate">
+                                {ownerLabel ?? tr('其他账号', 'Other account')}
+                              </span>
                             </Badge>
                           )}
                           {dev.is_relay && (
@@ -797,11 +941,8 @@ export function DevicesPage() {
                     </div>
 
                     {/* Col 3: Mesh IP + Copy */}
-                    <div
-                      className="flex min-w-0 items-center gap-1"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {dev.overlay_ip ? (
+                    <div className="flex min-w-0 items-center gap-1">
+                      {!isCrossTenant && dev.overlay_ip ? (
                         <>
                           <span
                             title={dev.overlay_ip}
@@ -813,7 +954,10 @@ export function DevicesPage() {
                             type="button"
                             aria-label={tr(`复制 ${dev.overlay_ip}`, `Copy ${dev.overlay_ip}`)}
                             title={tr('复制组网 IP', 'Copy Mesh IP')}
-                            onClick={() => void handleCopyIp(dev.id, dev.overlay_ip!)}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void handleCopyIp(dev.id, dev.overlay_ip!)
+                            }}
                             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] [color:var(--mh-ink-muted)] transition-colors hover:[background:var(--mh-tonal-neutral)] hover:[color:var(--mh-ink)]"
                           >
                             {copiedDeviceId === dev.id ? (
@@ -824,18 +968,35 @@ export function DevicesPage() {
                           </button>
                         </>
                       ) : (
-                        <span className="text-[12px] [color:var(--mh-ink-muted)]">—</span>
+                        <span
+                          className="mh-mono text-[12px] [color:var(--mh-ink-muted)]"
+                          data-testid={`device-ip-empty-${dev.id}`}
+                        >
+                          —
+                        </span>
                       )}
                     </div>
 
                     {/* Col 4: Click-to-Ping Latency */}
                     <div
                       className="flex items-center"
-                      onClick={(e) => e.stopPropagation()}
+                      onClick={!isSelf && !isCrossTenant && online ? (e) => e.stopPropagation() : undefined}
                     >
                       {isSelf ? (
                         <Badge tone="neutral" size="xs">
                           {tr('本机', 'Local')}
+                        </Badge>
+                      ) : isCrossTenant ? (
+                        <Badge
+                          tone="neutral"
+                          size="xs"
+                          title={tr(
+                            '不同账号设备不支持本机组网测速',
+                            'Overlay ping is only available for same-account devices',
+                          )}
+                          data-testid={`device-cross-account-conn-${dev.id}`}
+                        >
+                          {tr('跨账号', 'Cross-account')}
                         </Badge>
                       ) : (
                         <LatencyPill

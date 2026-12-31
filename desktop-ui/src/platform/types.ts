@@ -234,7 +234,27 @@ export interface DesktopDeviceItem {
   gpu_count?: number
   role?: string
   is_guest?: boolean
+  is_cross_tenant?: boolean
   tenant_id?: string | null
+  tenant_name?: string | null
+  owner_username?: string | null
+  owner_display_name?: string | null
+}
+
+export type DesktopDevicesScope = 'all' | 'own' | 'tenant'
+
+export interface DesktopDevicesPage {
+  org?: string
+  items: DesktopDeviceItem[]
+  total: number
+  page: number
+  per_page: number
+  total_pages: number
+  overlay?: string
+  acl_mode?: string
+  self_node_id?: string | null
+  org_name?: string | null
+  superadmin_device?: boolean
 }
 
 export interface DesktopDevicePeer {

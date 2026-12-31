@@ -72,6 +72,8 @@ import type {
   DesktopConfigEntry,
   DesktopCreateShareInput,
   DesktopDeviceItem,
+  DesktopDevicesPage,
+  DesktopDevicesScope,
   DesktopDeviceView,
   DesktopFilesDirChange,
   DesktopFilesDirView,
@@ -526,10 +528,19 @@ export interface DesktopApi {
     getStatus(): Promise<DesktopStatusReport>
     getAccountState(): Promise<DesktopAccountState>
     getDeviceView(): Promise<DesktopDeviceView>
-    getDevices(page?: number, perPage?: number): Promise<DesktopDeviceItem[]>
+    getDevices(
+      page?: number,
+      perPage?: number,
+      scope?: DesktopDevicesScope,
+    ): Promise<DesktopDeviceItem[]>
+    getDevicesPage(
+      page?: number,
+      perPage?: number,
+      scope?: DesktopDevicesScope,
+    ): Promise<DesktopDevicesPage>
     getMesh(): Promise<DesktopMeshView>
     ping(target: string, timeoutMs?: number): Promise<DesktopPingResult>
-    openRemote(agentId: string, org?: string): Promise<unknown>
+    openRemote(agentId: string, org?: string, tenantId?: string): Promise<unknown>
     openSharedRemote(shareId: string): Promise<unknown>
     openWebConsole(): Promise<void>
     openGpuWeb(): Promise<void>
@@ -895,6 +906,12 @@ function classifyHarborFabric(view: DesktopDeviceView | null): {
   return { state: 'inactive', directPeers, relayPeers, overlayIp }
 }
 
+function normalizeOptionalString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
 function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
   if (!raw || typeof raw !== 'object') return []
   const rec = raw as Record<string, unknown>
@@ -913,6 +930,7 @@ function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
     if (!id) continue
     const name = String(d.display_name || d.name || id)
     const presence = String(d.presence ?? d.status ?? '').toLowerCase()
+    const isCrossTenant = Boolean(d.is_cross_tenant)
     const rawGeoLevel = typeof d.geo_level === 'string' ? d.geo_level : null
     const geoLevel =
       rawGeoLevel === 'coords' ||
@@ -937,15 +955,19 @@ function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
       status: typeof d.status === 'string' ? d.status : presence || undefined,
       presence: presence || undefined,
       is_online: typeof d.is_online === 'boolean' ? d.is_online : presence === 'online',
-      reachable: typeof d.reachable === 'boolean' ? d.reachable : undefined,
+      reachable: isCrossTenant
+        ? false
+        : typeof d.reachable === 'boolean'
+          ? d.reachable
+          : undefined,
       is_self: Boolean(d.is_self),
       is_relay: Boolean(d.is_relay),
       is_outdated: Boolean(d.is_outdated),
       vpn_role: typeof d.vpn_role === 'string' ? d.vpn_role : null,
       last_seen_at: typeof d.last_seen_at === 'string' ? d.last_seen_at : null,
-      overlay_ip: typeof d.overlay_ip === 'string' ? d.overlay_ip : null,
-      overlay_node_id: typeof d.overlay_node_id === 'string' ? d.overlay_node_id : null,
-      magic_dns_name: typeof d.magic_dns_name === 'string' ? d.magic_dns_name : null,
+      overlay_ip: isCrossTenant ? null : normalizeOptionalString(d.overlay_ip),
+      overlay_node_id: isCrossTenant ? null : normalizeOptionalString(d.overlay_node_id),
+      magic_dns_name: isCrossTenant ? null : normalizeOptionalString(d.magic_dns_name),
       public_ip: typeof d.public_ip === 'string' ? d.public_ip : null,
       physical_public_ip: typeof d.physical_public_ip === 'string' ? d.physical_public_ip : null,
       country_code: typeof d.country_code === 'string' ? d.country_code : null,
@@ -968,10 +990,55 @@ function normalizeDevices(raw: unknown): DesktopDeviceItem[] {
       gpu_count: typeof d.gpu_count === 'number' ? d.gpu_count : undefined,
       role: typeof d.role === 'string' ? d.role : undefined,
       is_guest: Boolean(d.is_guest),
-      tenant_id: typeof d.tenant_id === 'string' ? d.tenant_id : null,
+      is_cross_tenant: isCrossTenant,
+      tenant_id: normalizeOptionalString(d.tenant_id),
+      tenant_name: normalizeOptionalString(d.tenant_name),
+      owner_username: normalizeOptionalString(d.owner_username),
+      owner_display_name: normalizeOptionalString(d.owner_display_name),
     })
   }
   return out
+}
+
+function normalizeDevicesPage(
+  raw: unknown,
+  fallbackPage: number,
+  fallbackPerPage: number,
+): DesktopDevicesPage {
+  const items = normalizeDevices(raw)
+  const rec = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null
+  const pageNum =
+    typeof rec?.page === 'number' && Number.isFinite(rec.page) && rec.page > 0
+      ? Math.trunc(rec.page)
+      : fallbackPage
+  const perPageNum =
+    typeof rec?.per_page === 'number' && Number.isFinite(rec.per_page) && rec.per_page > 0
+      ? Math.trunc(rec.per_page)
+      : fallbackPerPage
+  const total =
+    typeof rec?.total === 'number' && Number.isFinite(rec.total) && rec.total >= 0
+      ? Math.trunc(rec.total)
+      : items.length
+  const totalPages =
+    typeof rec?.total_pages === 'number' && Number.isFinite(rec.total_pages) && rec.total_pages > 0
+      ? Math.trunc(rec.total_pages)
+      : Math.max(1, Math.ceil(total / Math.max(1, perPageNum)))
+  return {
+    org: typeof rec?.org === 'string' ? rec.org : undefined,
+    items,
+    total,
+    page: pageNum,
+    per_page: perPageNum,
+    total_pages: totalPages,
+    overlay: typeof rec?.overlay === 'string' ? rec.overlay : undefined,
+    acl_mode: typeof rec?.acl_mode === 'string' ? rec.acl_mode : undefined,
+    self_node_id: normalizeOptionalString(rec?.self_node_id),
+    org_name: normalizeOptionalString(rec?.org_name),
+    superadmin_device:
+      typeof rec?.superadmin_device === 'boolean' ? rec.superadmin_device : undefined,
+  }
 }
 
 function normalizeGroupType(rawType: unknown): LocalVpnProxyGroup['type'] {
@@ -1407,44 +1474,76 @@ function createTauriDesktopApi(): DesktopApi {
       async getDeviceView(): Promise<DesktopDeviceView> {
         return invokeTauri<DesktopDeviceView>('cmd_device_view')
       },
-      async getDevices(page = 1, perPage = 100): Promise<DesktopDeviceItem[]> {
+      async getDevicesPage(
+        page = 1,
+        perPage = 100,
+        scope?: DesktopDevicesScope,
+      ): Promise<DesktopDevicesPage> {
         const startEpoch = getAccountEpoch()
-        let list: DesktopDeviceItem[] = []
+        let result: DesktopDevicesPage | null = null
+        let cmdDevicesSucceeded = false
         try {
-          const res = await invokeTauri<unknown>('cmd_devices', { page, perPage })
-          if (getAccountEpoch() !== startEpoch) return []
-          list = normalizeDevices(res)
+          const args: Record<string, unknown> = { page, perPage }
+          if (scope) {
+            args.scope = scope
+          }
+          const res = await invokeTauri<unknown>('cmd_devices', args)
+          if (getAccountEpoch() !== startEpoch) {
+            return { items: [], total: 0, page, per_page: perPage, total_pages: 1 }
+          }
+          result = normalizeDevicesPage(res, page, perPage)
+          cmdDevicesSucceeded = true
         } catch {
-          if (getAccountEpoch() !== startEpoch) return []
-        }
-        if (list.length === 0) {
-          try {
-            const owned = await invokeTauri<unknown>('cmd_owned_account_devices')
-            if (getAccountEpoch() !== startEpoch) return []
-            list = normalizeDevices(owned)
-          } catch {
-            if (getAccountEpoch() !== startEpoch) return []
+          if (getAccountEpoch() !== startEpoch) {
+            return { items: [], total: 0, page, per_page: perPage, total_pages: 1 }
           }
         }
-        if (list.length === 0) {
+        const allowFallback =
+          !cmdDevicesSucceeded ||
+          (page === 1 && !scope && result !== null && result.items.length === 0 && result.overlay !== 'ok')
+        if (allowFallback && (!result || result.items.length === 0)) {
+          try {
+            const owned = await invokeTauri<unknown>('cmd_owned_account_devices')
+            if (getAccountEpoch() !== startEpoch) {
+              return { items: [], total: 0, page, per_page: perPage, total_pages: 1 }
+            }
+            const ownedItems = normalizeDevices(owned)
+            if (ownedItems.length > 0) {
+              result = {
+                ...(result ?? { page, per_page: perPage, total_pages: 1 }),
+                items: ownedItems,
+                total: ownedItems.length,
+              }
+            }
+          } catch {
+            if (getAccountEpoch() !== startEpoch) {
+              return { items: [], total: 0, page, per_page: perPage, total_pages: 1 }
+            }
+          }
+        }
+        if (allowFallback && (!result || result.items.length === 0)) {
           // Preserve cached `os`, geo coordinates, display_name, tags, and GPU metadata
           // when falling back to local `deviceView.peers` during transient cloud outages!
+          // Exclude cross-tenant cached rows so local overlay peers never match foreign devices.
           try {
             const view = await invokeTauri<DesktopDeviceView>('cmd_device_view')
-            if (getAccountEpoch() !== startEpoch) return []
+            if (getAccountEpoch() !== startEpoch) {
+              return { items: [], total: 0, page, per_page: perPage, total_pages: 1 }
+            }
             if (view?.peers?.length) {
-              const prevById = new Map(cachedDevicesForFallback.map((d) => [d.id, d]))
+              const ownCached = cachedDevicesForFallback.filter((d) => !d.is_cross_tenant)
+              const prevById = new Map(ownCached.map((d) => [d.id, d]))
               const prevByNode = new Map(
-                cachedDevicesForFallback
+                ownCached
                   .filter((d) => Boolean(d.overlay_node_id))
                   .map((d) => [d.overlay_node_id!, d]),
               )
               const prevByIp = new Map(
-                cachedDevicesForFallback
+                ownCached
                   .filter((d) => Boolean(d.overlay_ip))
                   .map((d) => [d.overlay_ip!, d]),
               )
-              list = view.peers
+              const peerItems = view.peers
                 .filter((p) => p.node_id || p.name)
                 .map((p, idx) => {
                   const cached =
@@ -1470,15 +1569,37 @@ function createTauriDesktopApi(): DesktopApi {
                     overlay_node_id: p.node_id ?? null,
                   }
                 })
+              result = {
+                ...(result ?? { page, per_page: perPage, total_pages: 1 }),
+                items: peerItems,
+                total: peerItems.length,
+              }
             }
           } catch {
-            if (getAccountEpoch() !== startEpoch) return []
+            if (getAccountEpoch() !== startEpoch) {
+              return { items: [], total: 0, page, per_page: perPage, total_pages: 1 }
+            }
           }
         }
-        if (getAccountEpoch() === startEpoch && list.length > 0) {
-          cachedDevicesForFallback = list
+        const finalPage: DesktopDevicesPage = result ?? {
+          items: [],
+          total: 0,
+          page,
+          per_page: perPage,
+          total_pages: 1,
         }
-        return list
+        if (getAccountEpoch() === startEpoch && finalPage.items.length > 0) {
+          cachedDevicesForFallback = finalPage.items
+        }
+        return finalPage
+      },
+      async getDevices(
+        page = 1,
+        perPage = 100,
+        scope?: DesktopDevicesScope,
+      ): Promise<DesktopDeviceItem[]> {
+        const res = await this.getDevicesPage(page, perPage, scope)
+        return res.items
       },
       async getMesh(): Promise<DesktopMeshView> {
         return invokeTauri<DesktopMeshView>('cmd_mesh', { org: null })
@@ -1490,8 +1611,13 @@ function createTauriDesktopApi(): DesktopApi {
           preferV6: null,
         })
       },
-      async openRemote(agentId: string, org?: string) {
-        return invokeTauri('cmd_open_remote', { agentId, org: org ?? null })
+      async openRemote(agentId: string, org?: string, tenantId?: string) {
+        const normalizedTenantId = normalizeOptionalString(tenantId)
+        return invokeTauri('cmd_open_remote', {
+          agentId,
+          org: org ?? null,
+          tenantId: normalizedTenantId,
+        })
       },
       async openSharedRemote(shareId: string) {
         return invokeTauri('cmd_open_shared_remote', { shareId })
@@ -2108,6 +2234,7 @@ function createTauriDesktopApi(): DesktopApi {
         const raw = await invokeTauri<Record<string, unknown>>('cmd_quick_drop_send', {
           req: payload,
         })
+        assertEpochActive()
         return normalizeQuickDropSendResponse(raw, Number(payload.bytes_total ?? 0))
       },
       async getStatus(id) {

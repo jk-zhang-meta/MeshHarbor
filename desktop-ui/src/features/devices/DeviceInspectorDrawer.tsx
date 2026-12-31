@@ -23,12 +23,13 @@ import {
   Radio,
   RotateCw,
   Tag,
+  User,
   X,
   Zap,
 } from 'lucide-react'
 import {
   desktopApi,
-  useAccountEpoch,
+  getAccountEpoch,
   type DesktopDeviceItem,
   type DesktopDevicePeer,
   type DesktopDeviceView,
@@ -94,6 +95,9 @@ export function createPeerLookup(
 
   return {
     get(device: DesktopDeviceItem): DesktopDevicePeer | null {
+      // Cross-account devices never participate in this org's WireGuard netmap;
+      // bail out early so identically named foreign devices never alias a local peer.
+      if (device.is_cross_tenant) return null
       if (device.id) {
         const hit = byAgentId.get(device.id)
         if (hit) return hit
@@ -209,6 +213,48 @@ export function formatPresenceLabel(
   }
 }
 
+export function formatCrossTenantOwnerLabel(device: DesktopDeviceItem): string | null {
+  if (!device.is_cross_tenant) return null
+  const username = device.owner_username?.trim()
+  if (username) return username.startsWith('@') ? username : `@${username}`
+  const displayName = device.owner_display_name?.trim()
+  if (displayName) return displayName
+  const tenantName = device.tenant_name?.trim()
+  if (tenantName) return tenantName
+  return null
+}
+
+export function formatCrossTenantOwnerTooltip(
+  device: DesktopDeviceItem,
+  tr: (zh: string, en: string) => string,
+): string | undefined {
+  if (!device.is_cross_tenant) return undefined
+  const parts: string[] = []
+  const displayName = device.owner_display_name?.trim()
+  const username = device.owner_username?.trim()
+  const handle = username ? (username.startsWith('@') ? username : `@${username}`) : ''
+  const tenantName = device.tenant_name?.trim()
+
+  if (displayName && handle && displayName.toLowerCase() !== username?.toLowerCase()) {
+    parts.push(`${displayName} (${handle})`)
+  } else if (handle) {
+    parts.push(handle)
+  } else if (displayName) {
+    parts.push(displayName)
+  }
+
+  if (
+    tenantName &&
+    tenantName.toLowerCase() !== displayName?.toLowerCase() &&
+    tenantName.toLowerCase() !== username?.toLowerCase()
+  ) {
+    parts.push(tenantName)
+  }
+
+  const detail = parts.join(' · ')
+  return detail ? tr(`所属账号：${detail}`, `Account: ${detail}`) : tr('其他账号设备', 'Other account device')
+}
+
 export function extractDevicePingTarget(
   device: DesktopDeviceItem,
   peer?: DesktopDevicePeer | null,
@@ -252,41 +298,51 @@ export function buildGlobeTopology(params: {
   const peerLookup = createPeerLookup(deviceView?.peers)
 
   const selfDevice =
-    devices.find((d) => d.is_self) ??
+    devices.find((d) => !d.is_cross_tenant && d.is_self) ??
     devices.find(
       (d) =>
+        !d.is_cross_tenant &&
         Boolean(deviceView?.status?.node_id) &&
         d.overlay_node_id === deviceView?.status?.node_id,
     ) ??
     devices.find(
       (d) =>
+        !d.is_cross_tenant &&
         Boolean(deviceView?.status?.overlay_ip) &&
         d.overlay_ip === deviceView?.status?.overlay_ip,
     ) ??
     null
 
   const nodeIdToDeviceId = new Map<string, string>()
+  const validOverlayIds = new Set<string>()
   const nodes: GlobeNode[] = devices.map((dev) => {
     const peer = peerLookup.get(dev)
-    const isSelf = Boolean(dev.is_self || (selfDevice && dev.id === selfDevice.id))
+    const isCrossTenant = Boolean(dev.is_cross_tenant)
+    const isSelf = Boolean(!isCrossTenant && (dev.is_self || (selfDevice && dev.id === selfDevice.id)))
     const presence: GlobePresence = resolveDevicePresence(dev, peer, daemonConnected)
     const online = presence !== 'offline'
-    const carrier = isSelf
-      ? null
-      : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
-    const ping = livePings?.[dev.id]
+    const carrier =
+      isSelf || isCrossTenant
+        ? null
+        : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
+    const ping = isCrossTenant ? undefined : livePings?.[dev.id]
     const latencyMs =
-      ping && typeof ping.rttMs === 'number' && !ping.failed
-        ? ping.rttMs
-        : typeof peer?.rtt_ms === 'number'
-          ? peer.rtt_ms
-          : null
+      isCrossTenant
+        ? null
+        : ping && typeof ping.rttMs === 'number' && !ping.failed
+          ? ping.rttMs
+          : typeof peer?.rtt_ms === 'number'
+            ? peer.rtt_ms
+            : null
 
-    nodeIdToDeviceId.set(dev.id, dev.id)
-    if (dev.overlay_node_id) nodeIdToDeviceId.set(dev.overlay_node_id, dev.id)
-    if (peer?.node_id) nodeIdToDeviceId.set(peer.node_id, dev.id)
-    if (dev.overlay_ip) nodeIdToDeviceId.set(dev.overlay_ip, dev.id)
-    if (dev.name) nodeIdToDeviceId.set(dev.name.toLowerCase(), dev.id)
+    if (!isCrossTenant) {
+      validOverlayIds.add(dev.id)
+      nodeIdToDeviceId.set(dev.id, dev.id)
+      if (dev.overlay_node_id) nodeIdToDeviceId.set(dev.overlay_node_id, dev.id)
+      if (peer?.node_id) nodeIdToDeviceId.set(peer.node_id, dev.id)
+      if (dev.overlay_ip) nodeIdToDeviceId.set(dev.overlay_ip, dev.id)
+      if (dev.name) nodeIdToDeviceId.set(dev.name.toLowerCase(), dev.id)
+    }
 
     return {
       id: dev.id,
@@ -297,7 +353,7 @@ export function buildGlobeTopology(params: {
       isSelf,
       isManagement: Boolean(dev.is_relay),
       os: dev.os ?? null,
-      ip: dev.overlay_ip ?? peer?.overlay_ip ?? null,
+      ip: isCrossTenant ? null : (dev.overlay_ip ?? peer?.overlay_ip ?? null),
       city: dev.city ?? null,
       countryCode: dev.country_code ?? null,
       region: dev.region ?? dev.country ?? null,
@@ -306,7 +362,7 @@ export function buildGlobeTopology(params: {
     }
   })
 
-  // Also index mesh.nodes aliases -> canonical device ID
+  // Also index mesh.nodes aliases -> canonical same-org device ID only
   if (mesh?.nodes) {
     for (const mn of mesh.nodes) {
       const targetId =
@@ -314,13 +370,12 @@ export function buildGlobeTopology(params: {
         (mn.overlay_ip && nodeIdToDeviceId.get(mn.overlay_ip)) ||
         (mn.name && nodeIdToDeviceId.get(mn.name.toLowerCase())) ||
         nodeIdToDeviceId.get(mn.id)
-      if (targetId) {
+      if (targetId && validOverlayIds.has(targetId)) {
         nodeIdToDeviceId.set(mn.id, targetId)
       }
     }
   }
 
-  const validIds = new Set(nodes.map((n) => n.id))
   const seenArcs = new Set<string>()
   const arcs: GlobeArc[] = []
 
@@ -328,7 +383,13 @@ export function buildGlobeTopology(params: {
     mesh.edges.forEach((edge, idx) => {
       const sourceId = nodeIdToDeviceId.get(edge.from) ?? edge.from
       const targetId = nodeIdToDeviceId.get(edge.to) ?? edge.to
-      if (!validIds.has(sourceId) || !validIds.has(targetId) || sourceId === targetId) return
+      if (
+        !validOverlayIds.has(sourceId) ||
+        !validOverlayIds.has(targetId) ||
+        sourceId === targetId
+      ) {
+        return
+      }
       const dedupeKey =
         sourceId < targetId ? `${sourceId}::${targetId}` : `${targetId}::${sourceId}`
       if (seenArcs.has(dedupeKey)) return
@@ -356,10 +417,10 @@ export function buildGlobeTopology(params: {
     })
   }
 
-  // Fallback: synthesize arcs from self device to online peers when mesh edges are absent
-  if (arcs.length === 0 && selfDevice && validIds.has(selfDevice.id)) {
+  // Fallback: synthesize arcs from self device to online same-org peers when mesh edges are absent
+  if (arcs.length === 0 && selfDevice && validOverlayIds.has(selfDevice.id)) {
     for (const dev of devices) {
-      if (dev.id === selfDevice.id) continue
+      if (dev.id === selfDevice.id || dev.is_cross_tenant || !validOverlayIds.has(dev.id)) continue
       const peer = peerLookup.get(dev)
       if (!isDeviceOnline(dev, peer)) continue
       const dedupeKey =
@@ -490,7 +551,6 @@ export function DeviceInspectorDrawer({
   const { tr, locale } = useI18n()
   const toast = useToast()
   const queryClient = useQueryClient()
-  const epoch = useAccountEpoch()
 
   const [localTags, setLocalTags] = useState<string[]>([])
   const [tagDraft, setTagDraft] = useState('')
@@ -501,6 +561,14 @@ export function DeviceInspectorDrawer({
   const [sendingPower, setSendingPower] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const mountedRef = useRef(true)
+  const activeDeviceRef = useRef<{ id: string | null; tenantId: string }>({
+    id: device?.id ?? null,
+    tenantId: device?.tenant_id ?? tenantId ?? '',
+  })
+  activeDeviceRef.current = {
+    id: device?.id ?? null,
+    tenantId: device?.tenant_id ?? tenantId ?? '',
+  }
 
   useEffect(() => {
     mountedRef.current = true
@@ -550,7 +618,7 @@ export function DeviceInspectorDrawer({
     if (!device) return
     setOpeningRemote(true)
     try {
-      await desktopApi.daemon.openRemote(device.id)
+      await desktopApi.daemon.openRemote(device.id, undefined, device.tenant_id ?? undefined)
       toast.success(
         tr(
           `正在打开 ${device.display_name || device.name} 的远程会话…`,
@@ -568,24 +636,49 @@ export function DeviceInspectorDrawer({
   const persistTags = useCallback(
     async (nextTags: string[]) => {
       if (!device) return
+      const startEpoch = getAccountEpoch()
+      const targetDeviceId = device.id
+      const targetTenantId = effectiveTenantId
       setSavingTags(true)
       try {
         const res = await desktopApi.daemon.updateDeviceTags(
-          effectiveTenantId,
-          device.id,
+          targetTenantId,
+          targetDeviceId,
           nextTags,
         )
+        if (
+          !mountedRef.current ||
+          getAccountEpoch() !== startEpoch ||
+          activeDeviceRef.current.id !== targetDeviceId ||
+          activeDeviceRef.current.tenantId !== targetTenantId
+        ) {
+          return
+        }
         setLocalTags(Array.isArray(res?.tags) ? res.tags : nextTags)
-        await queryClient.invalidateQueries({ queryKey: ['daemon', epoch, 'devices'] })
+        await queryClient.invalidateQueries({ queryKey: ['daemon', startEpoch, 'devices'] })
         toast.success(tr('设备标签已更新', 'Device tags updated'))
       } catch (err) {
+        if (
+          !mountedRef.current ||
+          getAccountEpoch() !== startEpoch ||
+          activeDeviceRef.current.id !== targetDeviceId ||
+          activeDeviceRef.current.tenantId !== targetTenantId
+        ) {
+          return
+        }
         const msg = err instanceof Error ? err.message : String(err)
         toast.error(tr(`更新标签失败：${msg}`, `Failed to update tags: ${msg}`))
       } finally {
-        setSavingTags(false)
+        if (
+          mountedRef.current &&
+          getAccountEpoch() === startEpoch &&
+          activeDeviceRef.current.id === targetDeviceId
+        ) {
+          setSavingTags(false)
+        }
       }
     },
-    [device, effectiveTenantId, epoch, queryClient, toast, tr],
+    [device, effectiveTenantId, queryClient, toast, tr],
   )
 
   const handleAddTag = useCallback(
@@ -673,22 +766,28 @@ export function DeviceInspectorDrawer({
   }, [device, effectiveTenantId, pendingPowerAction, toast, tr])
 
   const displayName = device ? device.display_name?.trim() || device.name : ''
+  const isCrossTenant = Boolean(device?.is_cross_tenant)
+  const ownerLabel = device ? formatCrossTenantOwnerLabel(device) : null
+  const ownerTooltip = device ? formatCrossTenantOwnerTooltip(device, tr) : undefined
   const presence: PresenceStatus = device
     ? resolveDevicePresence(device, peer)
     : 'offline'
   const online = device ? isDeviceOnline(device, peer) : false
-  const carrier = device
-    ? normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
-    : null
+  const carrier =
+    device && !isCrossTenant
+      ? normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
+      : null
   const carrierLabel = formatCarrierLabel(carrier, tr)
-  const overlayIp = device?.overlay_ip ?? peer?.overlay_ip ?? null
+  const overlayIp = isCrossTenant ? null : (device?.overlay_ip ?? peer?.overlay_ip ?? null)
   const publicIp = device?.public_ip ?? device?.physical_public_ip ?? null
   const locationText = device ? formatDeviceLocation(device, locale) : ''
   const versionText = formatDisplayVersion(device?.agent_version || device?.version)
   const effectiveRtt =
-    pingSample && !pingSample.failed && typeof pingSample.rttMs === 'number'
+    !isCrossTenant && pingSample && !pingSample.failed && typeof pingSample.rttMs === 'number'
       ? pingSample.rttMs
-      : peer?.rtt_ms ?? null
+      : !isCrossTenant
+        ? (peer?.rtt_ms ?? null)
+        : null
 
   const powerDialogCopy = useMemo(() => {
     if (!pendingPowerAction || !device) return null
@@ -775,6 +874,20 @@ export function DeviceInspectorDrawer({
                         {tr('本机', 'This device')}
                       </Badge>
                     )}
+                    {isCrossTenant && (
+                      <Badge
+                        tone="warning"
+                        size="xs"
+                        className="max-w-[180px]"
+                        title={ownerTooltip}
+                        data-testid="inspector-owner-badge"
+                      >
+                        <User className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                        <span className="min-w-0 truncate">
+                          {ownerLabel ?? tr('其他账号', 'Other account')}
+                        </span>
+                      </Badge>
+                    )}
                     {device.is_relay && (
                       <Badge tone="warning" size="xs">
                         <Radio className="h-2.5 w-2.5" aria-hidden="true" />
@@ -820,6 +933,37 @@ export function DeviceInspectorDrawer({
             <section>
               <SectionTitle>{tr('网络与连通性', 'Network & Reachability')}</SectionTitle>
               <InsetGroup>
+                {isCrossTenant && (
+                  <InsetRow
+                    icon={<User className="h-3.5 w-3.5" aria-hidden="true" />}
+                    title={tr('所属账号', 'Owner Account')}
+                    description={
+                      device.tenant_name &&
+                      device.tenant_name !== ownerLabel &&
+                      device.tenant_name !== device.owner_display_name
+                        ? device.tenant_name
+                        : undefined
+                    }
+                    data-testid="inspector-owner-row"
+                  >
+                    <div className="flex min-w-0 flex-col items-end text-right">
+                      <span className="max-w-[220px] truncate text-[12.5px] font-medium [color:var(--mh-ink)]">
+                        {device.owner_display_name?.trim() ||
+                          ownerLabel ||
+                          tr('其他账号', 'Other account')}
+                      </span>
+                      {device.owner_username?.trim() &&
+                        device.owner_display_name?.trim() &&
+                        device.owner_display_name.trim().toLowerCase() !==
+                          device.owner_username.trim().toLowerCase() && (
+                          <span className="max-w-[220px] truncate mh-mono text-[11px] [color:var(--mh-ink-muted)]">
+                            {`@${device.owner_username.trim().replace(/^@/, '')}`}
+                          </span>
+                        )}
+                    </div>
+                  </InsetRow>
+                )}
+
                 <InsetRow
                   icon={<Network className="h-3.5 w-3.5" aria-hidden="true" />}
                   title={tr('组网 IP', 'Mesh IP')}
@@ -929,7 +1073,7 @@ export function DeviceInspectorDrawer({
                   icon={<Radio className="h-3.5 w-3.5" aria-hidden="true" />}
                   title={tr('连接路径', 'Connection Path')}
                   description={
-                    peer?.relay_server || device.relay_home
+                    !isCrossTenant && (peer?.relay_server || device.relay_home)
                       ? tr(
                           `归属中继：${peer?.relay_server || device.relay_home}`,
                           `Home relay: ${peer?.relay_server || device.relay_home}`,
@@ -939,6 +1083,10 @@ export function DeviceInspectorDrawer({
                 >
                   {device.is_self ? (
                     <Badge tone="primary">{tr('本地回环', 'Local')}</Badge>
+                  ) : isCrossTenant ? (
+                    <Badge tone="neutral" data-testid="inspector-cross-account-path">
+                      {tr('跨账号', 'Cross-account')}
+                    </Badge>
                   ) : carrierLabel ? (
                     <Badge
                       tone={
@@ -960,7 +1108,7 @@ export function DeviceInspectorDrawer({
                   icon={<Activity className="h-3.5 w-3.5" aria-hidden="true" />}
                   title={tr('实时延迟', 'Live Latency')}
                   description={
-                    pingSample?.updatedAtMs
+                    !isCrossTenant && pingSample?.updatedAtMs
                       ? tr(
                           `测速于 ${formatRelativeTime(pingSample.updatedAtMs, locale)}`,
                           `Probed ${formatRelativeTime(pingSample.updatedAtMs, locale)}`,
@@ -978,6 +1126,13 @@ export function DeviceInspectorDrawer({
                       <Badge tone="neutral" data-testid="inspector-latency-pill">
                         {tr('本机', 'This device')}
                       </Badge>
+                    ) : isCrossTenant ? (
+                      <span
+                        className="text-[12px] [color:var(--mh-ink-muted)]"
+                        data-testid="inspector-latency-na"
+                      >
+                        {tr('仅同账号组网支持', 'Same-account mesh only')}
+                      </span>
                     ) : (
                       <LatencyPill
                         mode="mesh"
@@ -989,7 +1144,7 @@ export function DeviceInspectorDrawer({
                         testId="inspector-latency-pill"
                       />
                     )}
-                    {!device.is_self && onPing && (
+                    {!device.is_self && !isCrossTenant && onPing && (
                       <Button
                         variant="secondary"
                         size="xs"

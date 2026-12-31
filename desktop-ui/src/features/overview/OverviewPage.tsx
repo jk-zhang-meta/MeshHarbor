@@ -23,10 +23,12 @@ import {
   Server,
   Shield,
   ShieldAlert,
+  User,
 } from 'lucide-react'
 import {
   desktopApi,
   detectRuntimeOs,
+  getAccountEpoch,
   isTauriRuntime,
   queryKeys,
   useAccountEpoch,
@@ -62,6 +64,8 @@ import {
   DeviceInspectorDrawer,
   extractDevicePingTarget,
   formatCarrierLabel,
+  formatCrossTenantOwnerLabel,
+  formatCrossTenantOwnerTooltip,
   formatDeviceLocation,
   isDeviceOnline,
   normalizeCarrierKind,
@@ -305,6 +309,9 @@ export function OverviewPage() {
         const onA = isDeviceOnline(a, peerA)
         const onB = isDeviceOnline(b, peerB)
         if (onA !== onB) return onA ? -1 : 1
+        const crossA = Boolean(a.is_cross_tenant)
+        const crossB = Boolean(b.is_cross_tenant)
+        if (crossA !== crossB) return crossA ? 1 : -1
         const rttA = livePings[a.id]?.rttMs ?? peerA?.rtt_ms ?? Number.POSITIVE_INFINITY
         const rttB = livePings[b.id]?.rttMs ?? peerB?.rtt_ms ?? Number.POSITIVE_INFINITY
         if (rttA !== rttB) return rttA - rttB
@@ -362,7 +369,8 @@ export function OverviewPage() {
 
   const pingSingle = useCallback(
     async (device: DesktopDeviceItem, peer?: DesktopDevicePeer | null) => {
-      if (device.is_self) return
+      if (device.is_self || device.is_cross_tenant) return
+      const startEpoch = getAccountEpoch()
       const target = extractDevicePingTarget(device, peer)
       setLivePings((prev) => ({
         ...prev,
@@ -374,7 +382,7 @@ export function OverviewPage() {
       }))
       try {
         const res = await desktopApi.daemon.ping(target, 4000)
-        if (!mountedRef.current) return
+        if (!mountedRef.current || getAccountEpoch() !== startEpoch) return
         setLivePings((prev) => ({
           ...prev,
           [device.id]: {
@@ -385,7 +393,7 @@ export function OverviewPage() {
           },
         }))
       } catch (err) {
-        if (!mountedRef.current) return
+        if (!mountedRef.current || getAccountEpoch() !== startEpoch) return
         const msg = err instanceof Error ? err.message : String(err)
         setLivePings((prev) => ({
           ...prev,
@@ -406,7 +414,7 @@ export function OverviewPage() {
     async (device: DesktopDeviceItem) => {
       setOpeningRemoteId(device.id)
       try {
-        await desktopApi.daemon.openRemote(device.id)
+        await desktopApi.daemon.openRemote(device.id, undefined, device.tenant_id ?? undefined)
         toast.success(
           tr(
             `正在打开 ${device.display_name || device.name} 的远程会话…`,
@@ -937,15 +945,21 @@ export function OverviewPage() {
               {frequentDevices.map((dev) => {
                 const peer = peerLookup.get(dev)
                 const online = isDeviceOnline(dev, peer)
-                const isSelf = Boolean(dev.is_self || (selfDevice && dev.id === selfDevice.id))
-                const ping = livePings[dev.id]
+                const isCrossTenant = Boolean(dev.is_cross_tenant)
+                const isSelf = Boolean(!isCrossTenant && (dev.is_self || (selfDevice && dev.id === selfDevice.id)))
+                const ownerLabel = formatCrossTenantOwnerLabel(dev)
+                const ownerTooltip = formatCrossTenantOwnerTooltip(dev, tr)
+                const ping = isCrossTenant ? undefined : livePings[dev.id]
                 const effectiveRtt =
-                  ping && !ping.failed && typeof ping.rttMs === 'number'
+                  !isCrossTenant && ping && !ping.failed && typeof ping.rttMs === 'number'
                     ? ping.rttMs
-                    : peer?.rtt_ms ?? null
-                const carrier = isSelf
-                  ? null
-                  : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
+                    : !isCrossTenant
+                      ? (peer?.rtt_ms ?? null)
+                      : null
+                const carrier =
+                  isSelf || isCrossTenant
+                    ? null
+                    : normalizeCarrierKind(peer?.connection, peer?.relay_kind, online)
                 const carrierLabel = formatCarrierLabel(carrier, tr)
                 const loc = formatDeviceLocation(dev, locale)
 
@@ -987,9 +1001,25 @@ export function OverviewPage() {
                               {tr('本机', 'This device')}
                             </Badge>
                           )}
+                          {isCrossTenant && (
+                            <Badge
+                              tone="warning"
+                              size="xs"
+                              className="max-w-[128px] shrink-0"
+                              title={ownerTooltip}
+                              data-testid={`overview-device-owner-${dev.id}`}
+                            >
+                              <User className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              <span className="min-w-0 truncate">
+                                {ownerLabel ?? tr('其他账号', 'Other account')}
+                              </span>
+                            </Badge>
+                          )}
                         </div>
                         <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] [color:var(--mh-ink-muted)]">
-                          <span className="shrink-0 mh-mono">{dev.overlay_ip || '—'}</span>
+                          <span className="shrink-0 mh-mono">
+                            {!isCrossTenant && dev.overlay_ip ? dev.overlay_ip : '—'}
+                          </span>
                           {loc && (
                             <span title={loc} className="min-w-0 truncate">
                               · {loc}
@@ -1003,7 +1033,7 @@ export function OverviewPage() {
                       className="flex shrink-0 items-center gap-1.5"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {!isSelf && (
+                      {!isSelf && !isCrossTenant && (
                         <LatencyPill
                           mode="mesh"
                           ms={online ? effectiveRtt : null}
@@ -1018,6 +1048,7 @@ export function OverviewPage() {
                               ? tr('点击重新测速', 'Click to probe latency')
                               : tr('设备离线', 'Device offline')
                           }
+                          testId={`overview-latency-${dev.id}`}
                         />
                       )}
                       {online && !isSelf && (

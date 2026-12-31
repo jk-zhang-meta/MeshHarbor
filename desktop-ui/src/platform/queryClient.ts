@@ -12,7 +12,7 @@
  */
 import { useSyncExternalStore } from 'react'
 import { QueryClient } from '@tanstack/react-query'
-import type { GpuRange } from './types'
+import type { DesktopDevicesScope, GpuRange } from './types'
 
 export function createDesktopQueryClient(): QueryClient {
   return new QueryClient({
@@ -39,8 +39,12 @@ export const queryKeys = {
     status: (epoch: number) => ['daemon', epoch, 'status'] as const,
     accountState: (epoch: number) => ['daemon', epoch, 'accountState'] as const,
     deviceView: (epoch: number) => ['daemon', epoch, 'deviceView'] as const,
-    devices: (epoch: number, page = 1, perPage = 100) =>
-      ['daemon', epoch, 'devices', page, perPage] as const,
+    devices: (epoch: number, page = 1, perPage = 100, scope?: DesktopDevicesScope) =>
+      scope
+        ? (['daemon', epoch, 'devices', page, perPage, scope] as const)
+        : (['daemon', epoch, 'devices', page, perPage] as const),
+    devicesPage: (epoch: number, page = 1, perPage = 100, scope?: DesktopDevicesScope) =>
+      ['daemon', epoch, 'devices', 'page', page, perPage, scope ?? 'default'] as const,
     mesh: (epoch: number) => ['daemon', epoch, 'mesh'] as const,
     updateStatus: (epoch: number) => ['daemon', epoch, 'updateStatus'] as const,
     pendingConsents: (epoch: number) => ['daemon', epoch, 'pendingConsents'] as const,
