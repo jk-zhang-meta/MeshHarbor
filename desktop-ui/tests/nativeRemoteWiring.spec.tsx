@@ -10,6 +10,7 @@ import { RouterProvider } from '@/app/RouterContext'
 import { useDesktopBridge } from '@/app/useDesktopBridge'
 import { DevicesPage } from '@/features/devices/DevicesPage'
 import { DeviceInspectorDrawer } from '@/features/devices/DeviceInspectorDrawer'
+import { SuperadminPage } from '@/features/superadmin/SuperadminPage'
 import {
   bumpAccountEpoch,
   desktopApi,
@@ -328,6 +329,81 @@ describe('Native Remote Control Desktop Wiring (Track V4)', () => {
       expect(openRemoteSpy).toHaveBeenCalledWith(CROSS_MAC_ID, undefined, FOREIGN_TENANT_ID)
     })
     expect(launchSpy).not.toHaveBeenCalled()
+  })
+
+  it('SuperadminPage launches cmd_launch_native_viewer with tenantId on cross-account and Guest rows and falls back to browser only on spawn error', async () => {
+    const GUEST_TENANT_ID = '6b21248300000000000000f1'
+    const GUEST_ID = '6b2127850c89c89734166901'
+    const GUEST_PEER: DesktopDeviceItem = {
+      id: GUEST_ID,
+      name: 'kiosk-lobby-win11',
+      display_name: 'Kiosk Lobby Win11',
+      os: 'Windows 11 Enterprise',
+      version: '9.6.0',
+      agent_version: '9.6.0',
+      status: 'online',
+      presence: 'online',
+      is_online: true,
+      reachable: false,
+      is_self: false,
+      overlay_ip: null,
+      tenant_id: GUEST_TENANT_ID,
+      is_guest: true,
+      is_cross_tenant: true,
+    }
+
+    vi.spyOn(mockDesktopApi.daemon, 'getDevicesPage').mockImplementation(async (_p, _pp, scope) => ({
+      org: 'primary',
+      items: scope === 'all' ? [ONLINE_PEER, CROSS_PEER, GUEST_PEER] : [ONLINE_PEER],
+      total: scope === 'all' ? 3 : 1,
+      page: 1,
+      per_page: 100,
+      total_pages: 1,
+      superadmin_device: true,
+    }))
+
+    const launchSpy = vi
+      .spyOn(mockDesktopApi.daemon, 'launchNativeViewer')
+      .mockResolvedValueOnce({
+        session_key: `${FOREIGN_TENANT_ID}:${CROSS_MAC_ID}`,
+        launch_gen: 1,
+        viewer_path: 'mock://meshharbor-viewer',
+      })
+      .mockRejectedValueOnce(new Error('Failed to spawn native viewer: ENOENT'))
+
+    const openRemoteSpy = vi
+      .spyOn(mockDesktopApi.daemon, 'openRemote')
+      .mockResolvedValue({ surface: 'browser' })
+
+    renderWithProviders(<SuperadminPage />, 'en')
+    await waitFor(() => {
+      expect(screen.getByTestId(`superadmin-remote-${CROSS_MAC_ID}`)).toBeInTheDocument()
+      expect(screen.getByTestId(`superadmin-remote-${GUEST_ID}`)).toBeInTheDocument()
+    })
+
+    // Cross-account row launches native viewer cleanly with tenantId
+    fireEvent.click(screen.getByTestId(`superadmin-remote-${CROSS_MAC_ID}`))
+    await waitFor(() => {
+      expect(launchSpy).toHaveBeenCalledWith({
+        agentId: CROSS_MAC_ID,
+        agentName: 'Chentao Mac mini',
+        tenantId: FOREIGN_TENANT_ID,
+        audioEnabled: true,
+      })
+    })
+    expect(openRemoteSpy).not.toHaveBeenCalled()
+
+    // Guest row falls back to browser remote with tenantId on spawn error
+    fireEvent.click(screen.getByTestId(`superadmin-remote-${GUEST_ID}`))
+    await waitFor(() => {
+      expect(launchSpy).toHaveBeenCalledWith({
+        agentId: GUEST_ID,
+        agentName: 'Kiosk Lobby Win11',
+        tenantId: GUEST_TENANT_ID,
+        audioEnabled: true,
+      })
+      expect(openRemoteSpy).toHaveBeenCalledWith(GUEST_ID, undefined, GUEST_TENANT_ID)
+    })
   })
 
   it('useDesktopBridge surfaces concise rc-state toasts, drops stale launch_gen, and skips refetch churn on 1 Hz stats', async () => {

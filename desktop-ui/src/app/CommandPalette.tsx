@@ -19,7 +19,6 @@ import {
   Search,
   Sun,
   TerminalSquare,
-  User,
 } from 'lucide-react'
 import {
   desktopApi,
@@ -32,11 +31,7 @@ import {
 import { useI18n } from '@/lib/i18n'
 import { useTheme } from '@/lib/theme'
 import { cn } from '@/lib/cn'
-import { Badge, OsIcon, useToast } from '@/design-system'
-import {
-  formatCrossTenantOwnerLabel,
-  formatCrossTenantOwnerTooltip,
-} from '@/features/devices/DeviceInspectorDrawer'
+import { OsIcon, useToast } from '@/design-system'
 import { getVisibleDesktopRoutes } from './routes'
 import { useDesktopRouter } from './RouterContext'
 
@@ -49,8 +44,6 @@ interface PaletteItem {
   id: string
   group: 'pages' | 'devices' | 'actions'
   label: string
-  ownerBadge?: string
-  ownerTooltip?: string
   subtitle?: string
   keywords: string
   iconNode: React.ReactNode
@@ -61,7 +54,7 @@ interface PaletteItem {
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const { tr, locale, setLocale } = useI18n()
   const { isDark, toggleTheme } = useTheme()
-  const { navigate, gameBoostSupported, safeBrowserSupported } = useDesktopRouter()
+  const { navigate, gameBoostSupported, safeBrowserSupported, superadminDevice } = useDesktopRouter()
   const toast = useToast()
   const epoch = useAccountEpoch()
 
@@ -78,17 +71,21 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   }
   wasOpenRef.current = open
 
-  // Read cached devices without forcing extra network traffic when closed.
+  // Read shared own-devices cache without forcing extra network traffic when closed.
   const devicesQuery = useQuery({
-    queryKey: queryKeys.daemon.devices(epoch),
-    queryFn: () => desktopApi.daemon.getDevices(),
+    queryKey: queryKeys.daemon.devicesPage(epoch, 1, 100, 'own'),
+    queryFn: () => desktopApi.daemon.getDevicesPage(1, 100, 'own'),
     enabled: open,
     staleTime: 15_000,
   })
 
   const items = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = []
-    const routes = getVisibleDesktopRoutes(gameBoostSupported, safeBrowserSupported)
+    const routes = getVisibleDesktopRoutes(
+      gameBoostSupported,
+      safeBrowserSupported,
+      superadminDevice,
+    )
 
     for (const r of routes) {
       const Icon = r.icon
@@ -107,43 +104,26 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
       })
     }
 
-    const devices: DesktopDeviceItem[] = devicesQuery.data ?? []
+    // Default Command Palette device search is strictly own non-guest devices ONLY.
+    const devices: DesktopDeviceItem[] = (devicesQuery.data?.items ?? []).filter(
+      (d) => !d.is_cross_tenant && !d.is_guest,
+    )
     for (const dev of devices) {
       const displayName = dev.display_name || dev.name || dev.id
       const isOnline = dev.is_online !== false && dev.status !== 'offline'
-      const isCrossTenant = Boolean(dev.is_cross_tenant)
-      const ownerLabel = isCrossTenant
-        ? (formatCrossTenantOwnerLabel(dev) ?? tr('其他账号', 'Other account'))
-        : undefined
-      const ownerTooltip = isCrossTenant ? formatCrossTenantOwnerTooltip(dev, tr) : undefined
-      const ownerKeywords = [
-        dev.owner_username ?? '',
-        dev.owner_display_name ?? '',
-        dev.tenant_name ?? '',
-      ].join(' ')
-      const tenantSubtitle =
-        isCrossTenant &&
-        dev.tenant_name &&
-        dev.tenant_name !== ownerLabel &&
-        dev.tenant_name !== dev.owner_username
-          ? dev.tenant_name
-          : null
 
       out.push({
         id: `device:${dev.id}`,
         group: 'devices',
         label: displayName,
-        ownerBadge: ownerLabel,
-        ownerTooltip,
         subtitle: [
-          !isCrossTenant ? dev.overlay_ip : null,
-          tenantSubtitle,
+          dev.overlay_ip,
           dev.city || dev.country_code,
           isOnline ? tr('在线', 'Online') : tr('离线', 'Offline'),
         ]
           .filter(Boolean)
           .join(' · '),
-        keywords: `${displayName} ${dev.name} ${dev.overlay_ip ?? ''} ${dev.os ?? ''} ${ownerKeywords} ${(dev.tags ?? []).join(' ')}`.toLowerCase(),
+        keywords: `${displayName} ${dev.name} ${dev.overlay_ip ?? ''} ${dev.os ?? ''} ${(dev.tags ?? []).join(' ')}`.toLowerCase(),
         iconNode: <OsIcon os={dev.os} size={16} className="shrink-0 text-[var(--mh-ink-secondary)]" />,
         onSelect: () => {
           navigate('devices', { select: dev.id })
@@ -155,14 +135,8 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           id: `remote:${dev.id}`,
           group: 'devices',
           label: tr(`远程控制 · ${displayName}`, `Remote Control · ${displayName}`),
-          ownerBadge: ownerLabel,
-          ownerTooltip,
-          subtitle: isCrossTenant
-            ? [tenantSubtitle, dev.city || dev.country_code, tr('跨账号远控', 'Cross-account remote')]
-                .filter(Boolean)
-                .join(' · ')
-            : (dev.overlay_ip ?? dev.id),
-          keywords: `remote control 远程 远控 ${displayName} ${dev.name} ${dev.overlay_ip ?? ''} ${ownerKeywords}`.toLowerCase(),
+          subtitle: dev.overlay_ip ?? dev.id,
+          keywords: `remote control 远程 远控 ${displayName} ${dev.name} ${dev.overlay_ip ?? ''}`.toLowerCase(),
           iconNode: <Monitor className="h-4 w-4 shrink-0 text-[var(--mh-primary-ink)]" strokeWidth={1.75} />,
           onSelect: () => {
             onOpenChange(false)
@@ -283,6 +257,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     devicesQuery.data,
     gameBoostSupported,
     safeBrowserSupported,
+    superadminDevice,
     isDark,
     locale,
     navigate,
@@ -433,18 +408,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5">
                               <span className="min-w-0 truncate font-medium">{item.label}</span>
-                              {item.ownerBadge && (
-                                <Badge
-                                  tone="warning"
-                                  size="xs"
-                                  className="max-w-[136px] shrink-0"
-                                  title={item.ownerTooltip}
-                                  data-testid={`palette-owner-badge-${item.id}`}
-                                >
-                                  <User className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                                  <span className="min-w-0 truncate">{item.ownerBadge}</span>
-                                </Badge>
-                              )}
                             </div>
                             {item.subtitle ? (
                               <div className="truncate text-[11.5px] text-[var(--mh-ink-muted)]">

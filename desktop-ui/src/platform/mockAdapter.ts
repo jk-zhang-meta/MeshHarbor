@@ -260,6 +260,8 @@ function buildMockDevices(mockOs: MockOsKind): DesktopDeviceItem[] {
       relay_home: 'isvoro-hk',
       tags: ['personal', 'apple-silicon'],
       has_gpu: false,
+      is_management_device: true,
+      device_tier: 'management',
       tenant_id: TENANT_ID,
     },
     {
@@ -293,6 +295,8 @@ function buildMockDevices(mockOs: MockOsKind): DesktopDeviceItem[] {
       has_gpu: true,
       gpu_server: false,
       gpu_count: 1,
+      is_management_device: true,
+      device_tier: 'management',
       tenant_id: TENANT_ID,
     },
     {
@@ -324,6 +328,7 @@ function buildMockDevices(mockOs: MockOsKind): DesktopDeviceItem[] {
       relay_home: 'isvoro-hk',
       tags: ['portable', 'windows'],
       has_gpu: false,
+      device_tier: 'invited',
       tenant_id: TENANT_ID,
     },
     {
@@ -551,6 +556,261 @@ function buildMockDevices(mockOs: MockOsKind): DesktopDeviceItem[] {
       tags: ['exit', 'us'],
       has_gpu: false,
       tenant_id: TENANT_ID,
+    },
+    // Cross-account devices (visible ONLY via scope='all' on Superadmin page)
+    {
+      id: '676000000000000000000101',
+      name: 'Chentaos-Mac-mini.local',
+      display_name: 'Chentao Mac mini',
+      os: 'macOS 15.4 (darwin arm64)',
+      version: '9.6.0',
+      agent_version: '9.6.0',
+      status: 'online',
+      presence: 'online',
+      is_online: true,
+      reachable: false,
+      is_self: false,
+      is_relay: false,
+      is_outdated: false,
+      last_seen_at: nowIso,
+      overlay_ip: null,
+      overlay_node_id: null,
+      magic_dns_name: null,
+      public_ip: '120.236.44.19',
+      country_code: 'CN',
+      country: 'China',
+      region: 'Guangdong',
+      city: 'Guangzhou',
+      lat: 23.1291,
+      lon: 113.2644,
+      geo_level: 'city',
+      tags: ['macos', 'studio'],
+      has_gpu: false,
+      is_management_device: true,
+      device_tier: 'management',
+      is_guest: false,
+      is_cross_tenant: true,
+      tenant_id: '6760000000000000000000bb',
+      tenant_name: 'Chentao Lab',
+      owner_username: 'chentaocao',
+      owner_display_name: 'Chentao Cao',
+    },
+    {
+      id: '676000000000000000000102',
+      name: 'lab-rtx4090',
+      display_name: 'Lab RTX 4090 · 2×GPU',
+      os: 'Ubuntu 24.04.2 LTS (Linux x86_64)',
+      version: '9.6.0',
+      agent_version: '9.6.0',
+      status: 'online',
+      presence: 'online',
+      is_online: true,
+      reachable: false,
+      is_self: false,
+      is_relay: false,
+      is_outdated: false,
+      last_seen_at: nowIso,
+      overlay_ip: null,
+      overlay_node_id: null,
+      magic_dns_name: null,
+      public_ip: '120.236.44.22',
+      country_code: 'CN',
+      country: 'China',
+      region: 'Guangdong',
+      city: 'Guangzhou',
+      lat: 23.1298,
+      lon: 113.2651,
+      geo_level: 'city',
+      tags: ['gpu', 'training'],
+      has_gpu: true,
+      gpu_server: true,
+      gpu_count: 2,
+      device_tier: 'standard',
+      is_guest: false,
+      is_cross_tenant: true,
+      tenant_id: '6760000000000000000000bb',
+      tenant_name: 'Chentao Lab',
+      owner_username: 'chentaocao',
+      owner_display_name: 'Chentao Cao',
+    },
+    {
+      id: '676000000000000000000103',
+      name: 'elena-studio-pc',
+      display_name: 'Elena Studio PC',
+      os: 'Windows 11 Pro 24H2 (x86_64)',
+      version: '9.6.0',
+      agent_version: '9.6.0',
+      status: 'online',
+      presence: 'online',
+      is_online: true,
+      reachable: false,
+      is_self: false,
+      is_relay: false,
+      is_outdated: false,
+      last_seen_at: nowIso,
+      overlay_ip: null,
+      overlay_node_id: null,
+      magic_dns_name: null,
+      public_ip: '101.88.19.74',
+      country_code: 'CN',
+      country: 'China',
+      region: 'Shanghai',
+      city: 'Shanghai',
+      lat: 31.2304,
+      lon: 121.4737,
+      geo_level: 'city',
+      tags: ['design', 'windows'],
+      has_gpu: true,
+      gpu_count: 1,
+      device_tier: 'standard',
+      is_guest: false,
+      is_cross_tenant: true,
+      tenant_id: '6760000000000000000000cc',
+      tenant_name: 'Design Studio',
+      owner_username: 'elena',
+      owner_display_name: 'Elena Lin',
+    },
+    {
+      id: '676000000000000000000104',
+      name: 'elena-macbook-air',
+      display_name: 'Elena MacBook Air',
+      os: 'macOS 15.3 (darwin arm64)',
+      version: '9.5.0',
+      agent_version: '9.5.0',
+      status: 'offline',
+      presence: 'offline',
+      is_online: false,
+      reachable: false,
+      is_self: false,
+      is_relay: false,
+      is_outdated: true,
+      last_seen_at: twoHoursAgo,
+      overlay_ip: null,
+      overlay_node_id: null,
+      magic_dns_name: null,
+      public_ip: '154.17.24.91',
+      country_code: 'JP',
+      country: 'Japan',
+      region: 'Tokyo',
+      city: 'Tokyo',
+      lat: 35.6762,
+      lon: 139.6503,
+      geo_level: 'city',
+      tags: ['portable'],
+      has_gpu: false,
+      device_tier: 'standard',
+      is_guest: false,
+      is_cross_tenant: true,
+      tenant_id: '6760000000000000000000cc',
+      tenant_name: 'Design Studio',
+      owner_username: 'elena',
+      owner_display_name: 'Elena Lin',
+    },
+    // Unauthenticated live Guest devices (visible ONLY via scope='all' on Superadmin page)
+    {
+      id: '676000000000000000000201',
+      name: 'kiosk-lobby-win11',
+      display_name: 'Kiosk Lobby Win11',
+      os: 'Windows 11 Enterprise 24H2 (x86_64)',
+      version: '9.6.0',
+      agent_version: '9.6.0',
+      status: 'online',
+      presence: 'online',
+      is_online: true,
+      reachable: false,
+      is_self: false,
+      is_relay: false,
+      is_outdated: false,
+      last_seen_at: nowIso,
+      overlay_ip: null,
+      overlay_node_id: null,
+      magic_dns_name: null,
+      public_ip: '113.87.15.201',
+      country_code: 'CN',
+      country: 'China',
+      region: 'Guangdong',
+      city: 'Shenzhen',
+      lat: 22.5431,
+      lon: 114.0579,
+      geo_level: 'city',
+      tags: ['kiosk'],
+      has_gpu: false,
+      is_guest: true,
+      is_cross_tenant: true,
+      tenant_id: '6760000000000000000000f1',
+      tenant_name: null,
+      owner_username: null,
+      owner_display_name: null,
+    },
+    {
+      id: '676000000000000000000202',
+      name: 'field-support-mac',
+      display_name: 'Field Support MacBook',
+      os: 'macOS 15.4 (darwin arm64)',
+      version: '9.6.0',
+      agent_version: '9.6.0',
+      status: 'online',
+      presence: 'online',
+      is_online: true,
+      reachable: false,
+      is_self: false,
+      is_relay: false,
+      is_outdated: false,
+      last_seen_at: tenMinsAgo,
+      overlay_ip: null,
+      overlay_node_id: null,
+      magic_dns_name: null,
+      public_ip: '103.214.168.77',
+      country_code: 'HK',
+      country: 'Hong Kong',
+      region: 'Hong Kong',
+      city: 'Hong Kong',
+      lat: 22.3193,
+      lon: 114.1694,
+      geo_level: 'city',
+      tags: ['support'],
+      has_gpu: false,
+      is_guest: true,
+      is_cross_tenant: true,
+      tenant_id: '6760000000000000000000f2',
+      tenant_name: null,
+      owner_username: null,
+      owner_display_name: null,
+    },
+    {
+      id: '676000000000000000000203',
+      name: 'staging-box-guest',
+      display_name: 'Staging Box (Guest)',
+      os: 'Ubuntu 24.04 LTS (Linux x86_64)',
+      version: '9.5.0',
+      agent_version: '9.5.0',
+      status: 'offline',
+      presence: 'offline',
+      is_online: false,
+      reachable: false,
+      is_self: false,
+      is_relay: false,
+      is_outdated: false,
+      last_seen_at: twoHoursAgo,
+      overlay_ip: null,
+      overlay_node_id: null,
+      magic_dns_name: null,
+      public_ip: '45.149.206.99',
+      country_code: 'SG',
+      country: 'Singapore',
+      region: 'Singapore',
+      city: 'Singapore',
+      lat: 1.3521,
+      lon: 103.8198,
+      geo_level: 'city',
+      tags: [],
+      has_gpu: false,
+      is_guest: true,
+      is_cross_tenant: true,
+      tenant_id: '6760000000000000000000f3',
+      tenant_name: null,
+      owner_username: null,
+      owner_display_name: null,
     },
   ]
 
@@ -1723,7 +1983,8 @@ function emitMockTopic(state: MockInternalState, topic: EventHubTopic, payload: 
 }
 
 function buildMockStatus(state: MockInternalState): DesktopStatusReport {
-  const selfDevice = state.devices.find((d) => d.is_self) ?? state.devices[0]
+  const ownDevices = state.devices.filter((d) => !d.is_cross_tenant && !d.is_guest)
+  const selfDevice = ownDevices.find((d) => d.is_self) ?? ownDevices[0] ?? state.devices[0]
   return {
     enrolled: state.signedIn,
     personal_enrolled: state.signedIn,
@@ -1780,7 +2041,8 @@ function buildMockAccountState(state: MockInternalState): DesktopAccountState {
 }
 
 function buildMockDeviceView(state: MockInternalState): DesktopDeviceView {
-  const selfDevice = state.devices.find((d) => d.is_self) ?? state.devices[0]
+  const ownDevices = state.devices.filter((d) => !d.is_cross_tenant && !d.is_guest)
+  const selfDevice = ownDevices.find((d) => d.is_self) ?? ownDevices[0] ?? state.devices[0]
   const rttByName: Record<string, { rtt: number | null; conn: string; relay?: string }> = {
     macbook: { rtt: 3, conn: 'direct' },
     Algorithm: { rtt: 2, conn: 'direct' },
@@ -1808,7 +2070,7 @@ function buildMockDeviceView(state: MockInternalState): DesktopDeviceView {
       direct_socks: [{ rx_pkts: 48_920 }],
       warm_relay: { state: 'live' },
     },
-    peers: state.devices
+    peers: ownDevices
       .filter((d) => !d.is_self)
       .map((d) => {
         const meta = rttByName[d.name] ?? { rtt: 28, conn: 'direct' }
@@ -1829,7 +2091,8 @@ function buildMockDeviceView(state: MockInternalState): DesktopDeviceView {
 }
 
 function buildMockMesh(state: MockInternalState): DesktopMeshView {
-  const selfDevice = state.devices.find((d) => d.is_self) ?? state.devices[0]
+  const ownDevices = state.devices.filter((d) => !d.is_cross_tenant && !d.is_guest)
+  const selfDevice = ownDevices.find((d) => d.is_self) ?? ownDevices[0] ?? state.devices[0]
   const selfId = selfDevice.overlay_node_id ?? 'node-self'
   const view = buildMockDeviceView(state)
   return {
@@ -1839,7 +2102,7 @@ function buildMockMesh(state: MockInternalState): DesktopMeshView {
     self_node_id: selfId,
     overlay: '100.64.0.0/10',
     acl_mode: 'allow_all',
-    nodes: state.devices.map((d) => ({
+    nodes: ownDevices.map((d) => ({
       id: d.overlay_node_id ?? `node-${d.name}`,
       label: d.display_name || d.name,
       name: d.name,
@@ -1848,7 +2111,7 @@ function buildMockMesh(state: MockInternalState): DesktopMeshView {
       relay_home: d.relay_home ?? null,
       status: d.is_online ? 'online' : 'offline',
     })),
-    agents: state.devices.map((d) => ({
+    agents: ownDevices.map((d) => ({
       id: d.id,
       name: d.name,
       display_name: d.display_name ?? null,
@@ -1890,9 +2153,9 @@ export function createMockDesktopApi(): DesktopApi {
       ): Promise<DesktopDevicesPage> {
         const all = getState().devices
         const filtered =
-          scope === 'own' || scope === 'tenant'
-            ? all.filter((d) => !d.is_cross_tenant)
-            : all
+          scope === 'all'
+            ? all
+            : all.filter((d) => !d.is_cross_tenant && !d.is_guest)
         const start = Math.max(0, (page - 1) * perPage)
         const items = filtered
           .slice(start, start + perPage)
@@ -1906,7 +2169,7 @@ export function createMockDesktopApi(): DesktopApi {
           total_pages: Math.max(1, Math.ceil(filtered.length / Math.max(1, perPage))),
           overlay: 'ok',
           acl_mode: 'off',
-          superadmin_device: all.some((d) => Boolean(d.is_cross_tenant)),
+          superadmin_device: all.some((d) => Boolean(d.is_cross_tenant || d.is_guest)),
         }
       },
       async getDevices(page = 1, perPage = 100, scope?: DesktopDevicesScope) {
@@ -2718,6 +2981,8 @@ export function createMockDesktopApi(): DesktopApi {
       async send(req) {
         const st = getState()
         const tid = `qd-${++st.nextId}`
+        const target = st.devices.find((d) => d.id === req.target_device_id)
+        const isExternal = Boolean(target?.is_cross_tenant || target?.is_guest)
         const bytesTotal =
           req.kind === 'text'
             ? new TextEncoder().encode(req.text ?? '').byteLength
@@ -2728,7 +2993,10 @@ export function createMockDesktopApi(): DesktopApi {
           bytes_total: bytesTotal,
           bytes_sent: bytesTotal,
           ok: true,
-          target_online: true,
+          target_online: target ? Boolean(target.is_online) : true,
+          cross_account: isExternal,
+          superadmin_auto_accept: isExternal,
+          requires_receiver_consent: false,
           error: null,
         }
         st.quickDropTransfers[tid] = resp

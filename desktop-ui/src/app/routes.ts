@@ -13,6 +13,7 @@ import {
   Gamepad2,
   GlobeLock,
   Laptop,
+  Layers,
   LayoutGrid,
   Send,
   Settings,
@@ -36,6 +37,7 @@ export type DesktopRouteId =
   | 'sharing'
   | 'gpu'
   | 'alerts'
+  | 'superadmin'
   | 'account'
   | 'settings'
 
@@ -52,6 +54,7 @@ export interface DesktopRouteMeta {
   readonly shortcutDigit?: string
   readonly windowsOnly?: boolean
   readonly desktopSafeBrowserOnly?: boolean
+  readonly superadminOnly?: boolean
 }
 
 export const DESKTOP_ROUTES: readonly DesktopRouteMeta[] = [
@@ -175,6 +178,28 @@ export const DESKTOP_ROUTES: readonly DesktopRouteMeta[] = [
     keywords: ['alerts', 'rules', 'events', 'monitor', '告警', '通知', '监控'],
   },
   {
+    id: 'superadmin',
+    path: '/superadmin',
+    section: 'operations',
+    icon: Layers,
+    titleZh: '超管',
+    titleEn: 'Superadmin',
+    keywords: [
+      'superadmin',
+      'global',
+      'fleet',
+      'accounts',
+      'guest',
+      'tenants',
+      '超管',
+      '全局',
+      '其他账号',
+      '访客',
+      '跨账号',
+    ],
+    superadminOnly: true,
+  },
+  {
     id: 'account',
     path: '/account',
     section: 'footer',
@@ -197,11 +222,13 @@ export const DESKTOP_ROUTES: readonly DesktopRouteMeta[] = [
 export function getVisibleDesktopRoutes(
   gameBoostSupported: boolean = isDesktopGameBoostSupported(),
   safeBrowserSupported: boolean = isDesktopSafeBrowserSupported(),
+  superadminSupported: boolean = false,
 ): readonly DesktopRouteMeta[] {
   return DESKTOP_ROUTES.filter(
     (r) =>
       (!r.windowsOnly || gameBoostSupported) &&
-      (!r.desktopSafeBrowserOnly || safeBrowserSupported),
+      (!r.desktopSafeBrowserOnly || safeBrowserSupported) &&
+      (!r.superadminOnly || superadminSupported),
   )
 }
 
@@ -239,6 +266,8 @@ const ROUTE_ALIASES: Record<string, { route: DesktopRouteId; defaultParams?: Rec
   sharing: { route: 'sharing' },
   gpu: { route: 'gpu' },
   alerts: { route: 'alerts' },
+  superadmin: { route: 'superadmin' },
+  'super-admin': { route: 'superadmin' },
   account: { route: 'account' },
   onboarding: { route: 'account' },
   welcome: { route: 'account' },
@@ -249,6 +278,7 @@ export function parseRouteInput(
   rawInput: string | null | undefined,
   gameBoostSupported: boolean = isDesktopGameBoostSupported(),
   safeBrowserSupported: boolean = isDesktopSafeBrowserSupported(),
+  superadminSupported: boolean = false,
 ): ParsedRouteLocation {
   const cleaned = (rawInput ?? '').trim().replace(/^#/, '')
   const [rawPath = '', rawQuery = ''] = cleaned.split('?')
@@ -261,6 +291,9 @@ export function parseRouteInput(
   }
   if (route === 'safe-browser' && !safeBrowserSupported) {
     route = 'overview'
+  }
+  if (route === 'superadmin' && !superadminSupported) {
+    route = 'devices'
   }
 
   const params: Record<string, string> = { ...(matched.defaultParams ?? {}) }

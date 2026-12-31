@@ -24,6 +24,12 @@ describe('Desktop routes & Rust tray intent normalization', () => {
     expect(parseRouteInput('/game-boost', false, true).route).toBe('overview')
     expect(parseRouteInput('/safe-browser', false, false).route).toBe('overview')
     expect(parseRouteInput('/game-boost', true, true).route).toBe('game-boost')
+
+    // Superadmin route is strictly gated on superadminSupported === true
+    expect(getVisibleDesktopRoutes(true, true, false).some((r) => r.id === 'superadmin')).toBe(false)
+    expect(getVisibleDesktopRoutes(true, true, true).some((r) => r.id === 'superadmin')).toBe(true)
+    expect(parseRouteInput('/superadmin', true, true, false).route).toBe('devices')
+    expect(parseRouteInput('/superadmin', true, true, true).route).toBe('superadmin')
   })
 
   it('maps Rust tray intents & query strings accurately', () => {

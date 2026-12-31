@@ -11,7 +11,7 @@
  * - SnippetParamFormDialog (typed {{param}} form with Secret Redaction badge)
  * - PeekPreviewDialog (on-demand preview card without attaching)
  */
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Check,
   Code2,
@@ -86,6 +86,7 @@ export interface NewSessionDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   devices: DesktopDeviceItem[]
+  extraTargetDevice?: DesktopDeviceItem
   defaultAgentId?: string
   onSubmit: (input: OpenSessionInput) => Promise<void>
 }
@@ -94,15 +95,25 @@ export function NewSessionDialog({
   open,
   onOpenChange,
   devices,
+  extraTargetDevice,
   defaultAgentId,
   onSubmit,
 }: NewSessionDialogProps) {
   const { tr } = useI18n()
-  const onlineDevices = useMemo(
-    () => devices.filter((d) => d.is_online !== false && d.status !== 'offline'),
-    [devices],
+  const allDevices = useMemo(
+    () =>
+      extraTargetDevice && !devices.some((d) => d.id === extraTargetDevice.id)
+        ? [extraTargetDevice, ...devices]
+        : devices,
+    [devices, extraTargetDevice],
   )
-  const [agentId, setAgentId] = useState(defaultAgentId || onlineDevices[0]?.id || devices[0]?.id || '')
+  const onlineDevices = useMemo(
+    () => allDevices.filter((d) => d.is_online !== false && d.status !== 'offline'),
+    [allDevices],
+  )
+  const [agentId, setAgentId] = useState(
+    defaultAgentId || onlineDevices[0]?.id || allDevices[0]?.id || '',
+  )
   const [remoteUser, setRemoteUser] = useState('ops')
   const [name, setName] = useState('')
   const [command, setCommand] = useState('')
@@ -112,36 +123,60 @@ export function NewSessionDialog({
   const [notifyOnNonzero, setNotifyOnNonzero] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
+  const initializedOpenRef = useRef(false)
+  const hadSelectedAgentRef = useRef(false)
 
   useEffect(() => {
     if (!open) {
+      initializedOpenRef.current = false
+      hadSelectedAgentRef.current = false
       setSubmitError(null)
       return
     }
-    setSubmitError(null)
-    if (defaultAgentId) {
-      setAgentId(defaultAgentId)
-    } else if (!agentId && (onlineDevices[0]?.id || devices[0]?.id)) {
-      setAgentId(onlineDevices[0]?.id || devices[0]?.id || '')
+    if (!initializedOpenRef.current) {
+      initializedOpenRef.current = true
+      setSubmitError(null)
+      const initial = defaultAgentId || onlineDevices[0]?.id || allDevices[0]?.id || ''
+      hadSelectedAgentRef.current = Boolean(initial)
+      setAgentId(initial)
+      return
     }
-  }, [open, defaultAgentId, agentId, onlineDevices, devices])
+    setAgentId((prev) => {
+      if (prev) {
+        // Fail closed: if a chosen target disappears during refresh, clear selection
+        // rather than silently redirecting the typed command onto another host.
+        return allDevices.some((d) => d.id === prev) ? prev : ''
+      }
+      if (hadSelectedAgentRef.current) {
+        return ''
+      }
+      const seeded = defaultAgentId || onlineDevices[0]?.id || allDevices[0]?.id || ''
+      if (seeded) hadSelectedAgentRef.current = true
+      return seeded
+    })
+  }, [open, defaultAgentId, onlineDevices, allDevices])
 
   const selectedDevice = useMemo(
-    () => devices.find((d) => d.id === agentId) ?? null,
-    [devices, agentId],
+    () => allDevices.find((d) => d.id === agentId) ?? null,
+    [allDevices, agentId],
   )
   const selectedDeviceOffline = Boolean(
     selectedDevice && (selectedDevice.is_online === false || selectedDevice.status === 'offline'),
   )
 
-  const deviceOptions = useMemo(
-    () =>
-      devices.map((d) => ({
-        value: d.id,
-        label: `${d.display_name || d.name} (${d.overlay_ip || d.id.slice(-6)})${d.is_online === false ? ' · Offline' : ''}`,
-      })),
-    [devices],
-  )
+  const deviceOptions = useMemo(() => {
+    const opts = allDevices.map((d) => ({
+      value: d.id,
+      label: `${d.display_name || d.name} (${d.overlay_ip || d.id.slice(-6)})${d.is_online === false ? ' · Offline' : ''}`,
+    }))
+    if (!agentId) {
+      return [
+        { value: '', label: tr('请选择目标主机…', 'Select a target device…'), disabled: true },
+        ...opts,
+      ]
+    }
+    return opts
+  }, [agentId, allDevices, tr])
 
   const formatCreateError = (err: unknown): string => {
     const raw = err instanceof Error ? err.message : String(err ?? '')
@@ -250,7 +285,9 @@ export function NewSessionDialog({
           <Select
             value={agentId}
             onChange={(e) => {
-              setAgentId(e.target.value)
+              const nextId = e.target.value
+              hadSelectedAgentRef.current = Boolean(nextId)
+              setAgentId(nextId)
               setSubmitError(null)
             }}
             options={deviceOptions}
