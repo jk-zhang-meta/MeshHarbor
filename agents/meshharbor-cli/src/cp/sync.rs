@@ -1466,9 +1466,11 @@ fn reconcile_or_create_journal_record(
     src_device: Option<String>,
     src_resolved_node: Option<String>,
     src_host_pubkey: Option<String>,
+    src_transport: Option<String>,
     dst_device: Option<String>,
     dst_resolved_node: Option<String>,
     dst_host_pubkey: Option<String>,
+    dst_transport: Option<String>,
     planned_items: &[PlannedTransferItem],
     resume_job: Option<JobRecord>,
 ) -> JobRecord {
@@ -1540,9 +1542,11 @@ fn reconcile_or_create_journal_record(
         src_device,
         src_resolved_node,
         src_host_pubkey,
+        src_transport,
         dst_device,
         dst_resolved_node,
         dst_host_pubkey,
+        dst_transport,
         recursive: args.effective_recursive(),
         preserve: args.effective_preserve(),
         links: args.effective_links(),
@@ -1688,6 +1692,7 @@ async fn run_local_to_remote(
             args.session_secs,
             rec.dst_resolved_node.clone(),
             rec.dst_host_pubkey.clone(),
+            rec.dst_transport.as_deref(),
         )?
     } else {
         MeshHarborSftpConnector::new(device.to_string(), args.session_secs)
@@ -2112,9 +2117,11 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
         None,
         None,
         None,
+        None,
         Some(connector.target_scope().to_string()),
         connector.pinned_node_id().map(str::to_string),
         connector.pinned_host_pubkey_openssh(),
+        connector.pinned_transport_name().map(str::to_string),
         &planned_items,
         resume_job,
     );
@@ -2700,6 +2707,7 @@ async fn run_remote_to_local(
             args.session_secs,
             rec.src_resolved_node.clone(),
             rec.src_host_pubkey.clone(),
+            rec.src_transport.as_deref(),
         )?
     } else {
         MeshHarborSftpConnector::new(first_rem.device.clone(), args.session_secs)
@@ -3087,6 +3095,8 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
         Some(connector.target_scope().to_string()),
         connector.pinned_node_id().map(str::to_string),
         connector.pinned_host_pubkey_openssh(),
+        connector.pinned_transport_name().map(str::to_string),
+        None,
         None,
         None,
         None,
@@ -4179,12 +4189,14 @@ async fn run_remote_to_remote(
                 args.session_secs,
                 rec.src_resolved_node.clone(),
                 rec.src_host_pubkey.clone(),
+                rec.src_transport.as_deref(),
             )?,
             MeshHarborSftpConnector::with_pinned(
                 dst_device.to_string(),
                 args.session_secs,
                 rec.dst_resolved_node.clone(),
                 rec.dst_host_pubkey.clone(),
+                rec.dst_transport.as_deref(),
             )?,
         )
     } else {
@@ -4621,9 +4633,11 @@ pub(crate) async fn run_remote_to_remote_with_store<C1: SftpConnector, C2: SftpC
         Some(src_conn.target_scope().to_string()),
         src_conn.pinned_node_id().map(str::to_string),
         src_conn.pinned_host_pubkey_openssh(),
+        src_conn.pinned_transport_name().map(str::to_string),
         Some(dst_conn.target_scope().to_string()),
         dst_conn.pinned_node_id().map(str::to_string),
         dst_conn.pinned_host_pubkey_openssh(),
+        dst_conn.pinned_transport_name().map(str::to_string),
         &planned_items,
         resume_job,
     );

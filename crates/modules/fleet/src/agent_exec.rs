@@ -515,12 +515,18 @@ async fn authorize_target(
                 ),
                 Err(_) if is_padmin => match state.agents.find_by_id(origin).await {
                     Ok(a) => {
-                        let cross_ok = a.owner_user_id == caller.user_id
-                            || state
-                                .tenants
-                                .find_by_id(a.tenant_id)
-                                .await
-                                .is_ok_and(|t| t.deleted_at.is_none() && !t.is_archived);
+                        let cross_ok = a.deleted_at.is_none()
+                            && a.owner_user_id == caller.user_id
+                            && matches!(
+                                grants::platform::superadmin_management_device_checked(
+                                    &state.core,
+                                    caller.user_id,
+                                    a.tenant_id,
+                                    origin,
+                                )
+                                .await,
+                                Ok(Some(_))
+                            );
                         (
                             a.external_contained,
                             a.deleted_at.is_none(),
@@ -759,6 +765,29 @@ pub async fn dispatch_with_request_id(
             // in the frame. The hub refuses the push to a connection without
             // the word.
             let as_person = run_as == ExecRunAs::ConsoleUser && !via_service;
+            let superadmin_override = if !is_padmin {
+                false
+            } else if let Some(origin_id) = caller.origin_agent_id {
+                match state.agents.find_by_id(origin_id).await {
+                    Ok(origin) if origin.deleted_at.is_none() && origin.owner_user_id == caller.user_id => {
+                        matches!(
+                            grants::platform::superadmin_management_device_checked(
+                                &state.core,
+                                caller.user_id,
+                                origin.tenant_id,
+                                origin_id,
+                            )
+                            .await,
+                            Ok(Some(_))
+                        )
+                    }
+                    _ => false,
+                }
+            } else {
+                grants::platform::trusted_superadmin_home(&state.core, caller.user_id)
+                    .await
+                    .is_some()
+            };
             let msg = ServerMsg::RpcExec {
                 two_factor_code: body.two_factor_code.clone(),
                 request_id: request_id.clone(),
@@ -777,6 +806,7 @@ pub async fn dispatch_with_request_id(
                 env_bindings: None,
                 issued_at_unix_ms: None,
                 expires_at_unix_ms: None,
+                superadmin_override,
             };
             // An attended device spends up to the prompt window waiting for a
             // human BEFORE the command's own budget starts, so the two are
@@ -1337,34 +1367,58 @@ pub async fn cancel_for_origin(
 }
 
 /// Authorize a device-originated `rc:rpc.cancel` against the origin device's
-/// `owner_user_id`, `can_originate` policy, `EXEC_DEVICE` permission, and
-/// target `Capability::Exec` grant before dispatching cancellation.
+/// `owner_user_id`, `can_originate` policy, containment, `EXEC_DEVICE`
+/// permission (or verified superadmin management-device authority), and target
+/// `Capability::Exec` grant before dispatching cancellation.
 pub async fn authorize_and_cancel_from_origin(
     state: &FleetState,
     origin: &meshharbor_remote_control::models::Agent,
     target: &meshharbor_remote_control::models::Agent,
     request_id: &str,
 ) -> Result<bool, String> {
-    if !origin.exec_policy.can_originate {
+    if !origin.exec_policy.can_originate || origin.external_contained {
+        return Err("origin device is not authorized to originate Fleet RPCs".to_string());
+    }
+    let Some(origin_id) = origin.id else {
+        return Err("origin agent missing id".to_string());
+    };
+    if !matches!(
+        meshharbor_core::containment::is_agent_contained(
+            &state.core,
+            origin_id,
+            now_ms_truncated()
+        )
+        .await,
+        Ok(false)
+    ) {
         return Err("origin device is not authorized to originate Fleet RPCs".to_string());
     }
     let Some(target_id) = target.id else {
         return Err("target agent missing id".to_string());
     };
-    require_permission(
+    let is_padmin = crate::management_consent::operator(
         state,
-        target.tenant_id,
+        target_id,
         origin.owner_user_id,
-        permissions::EXEC_DEVICE,
-        "EXEC_DEVICE",
+        Some(origin_id),
     )
-    .await
-    .map_err(|e| format!("{e:?}"))?;
+    .await;
+    if !is_padmin {
+        require_permission(
+            state,
+            target.tenant_id,
+            origin.owner_user_id,
+            permissions::EXEC_DEVICE,
+            "EXEC_DEVICE",
+        )
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    }
     if !grants::access(
         &state.core,
         target.tenant_id,
         origin.owner_user_id,
-        origin.id,
+        Some(origin_id),
         target_id,
     )
     .await

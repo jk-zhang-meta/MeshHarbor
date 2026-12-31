@@ -1482,6 +1482,7 @@ async fn request_unified_shared_ssh_with_cap(
                 session_secs,
                 two_factor_code: None,
                 supports_shared_bridge,
+                requested_account: None,
             },
         )
         .await;

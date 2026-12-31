@@ -175,6 +175,8 @@ pub struct TrackedQuickDropTransfer {
     pub target_device_id: ObjectId,
     pub target_owner_user_id: ObjectId,
     pub sender_user_id: ObjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_device_id: Option<ObjectId>,
     #[serde(default)]
     pub cross_account: bool,
     #[serde(default)]
@@ -535,16 +537,49 @@ impl QuickDropTransferTracker {
         self.entries.get(transfer_id).cloned()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn can_access(
         rec: &TrackedQuickDropTransfer,
         caller_user_id: ObjectId,
         caller_device_id: Option<ObjectId>,
         is_superadmin: bool,
     ) -> bool {
-        is_superadmin
-            || rec.sender_user_id == caller_user_id
-            || rec.target_owner_user_id == caller_user_id
-            || caller_device_id == Some(rec.target_device_id)
+        Self::can_access_checked(
+            rec,
+            caller_user_id,
+            caller_device_id,
+            false,
+            is_superadmin,
+            false,
+        )
+    }
+
+    pub(crate) fn can_access_checked(
+        rec: &TrackedQuickDropTransfer,
+        caller_user_id: ObjectId,
+        caller_device_id: Option<ObjectId>,
+        is_agent_token: bool,
+        is_platform_admin_user: bool,
+        is_superadmin_device: bool,
+    ) -> bool {
+        if is_platform_admin_user {
+            return true;
+        }
+        if caller_device_id == Some(rec.target_device_id) {
+            return true;
+        }
+        if is_agent_token {
+            if rec.sender_user_id == caller_user_id {
+                let origin_ok = match rec.origin_device_id {
+                    Some(origin) => caller_device_id == Some(origin),
+                    None => !rec.superadmin_auto_accept,
+                };
+                let superadmin_ok = !rec.superadmin_auto_accept || is_superadmin_device;
+                return origin_ok && superadmin_ok;
+            }
+            return false;
+        }
+        rec.sender_user_id == caller_user_id || rec.target_owner_user_id == caller_user_id
     }
 }
 
@@ -1003,6 +1038,7 @@ pub(crate) fn apply_quick_drop_transition(
                 target_device_id: *target_device_id,
                 target_owner_user_id: *target_owner_user_id,
                 sender_user_id: *sender_user_id,
+                origin_device_id: None,
                 cross_account,
                 superadmin_auto_accept,
                 sender_label: None,
@@ -1124,6 +1160,7 @@ pub(crate) fn apply_quick_drop_transition(
                 target_device_id: *target_device_id,
                 target_owner_user_id: *target_owner_user_id,
                 sender_user_id: *sender_user_id,
+                origin_device_id: None,
                 cross_account: *sender_user_id != *target_owner_user_id,
                 superadmin_auto_accept: false,
                 sender_label: None,
@@ -1175,6 +1212,7 @@ pub(crate) fn apply_quick_drop_transition(
                 target_device_id: *target_device_id,
                 target_owner_user_id: *target_owner_user_id,
                 sender_user_id: *sender_user_id,
+                origin_device_id: None,
                 cross_account: *sender_user_id != *target_owner_user_id,
                 superadmin_auto_accept: false,
                 sender_label: None,
@@ -1378,6 +1416,7 @@ fn reserve_quick_drop_transition(
                 target_device_id: *target_device_id,
                 target_owner_user_id: *target_owner_user_id,
                 sender_user_id: *sender_user_id,
+                origin_device_id: None,
                 cross_account,
                 superadmin_auto_accept,
                 sender_label: None,
@@ -1629,6 +1668,14 @@ pub async fn ensure_quick_drop_table(pool: &PgPool) -> Result<(), ApiError> {
     .map_err(map_pg_err)?;
 
     sqlx::query(
+        "ALTER TABLE quick_drop_transfers
+         ADD COLUMN IF NOT EXISTS origin_device_id TEXT NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_pg_err)?;
+
+    sqlx::query(
         "CREATE TABLE IF NOT EXISTS account_quick_drop_settings (
             user_id TEXT PRIMARY KEY,
             accept_cross_account_from TEXT NOT NULL DEFAULT 'anyone_with_confirm',
@@ -1729,12 +1776,22 @@ fn decode_quick_drop_row(row: &sqlx::postgres::PgRow) -> Result<TrackedQuickDrop
         .unwrap_or(sender_user_id != target_owner_user_id);
     let superadmin_auto_accept: bool = row.try_get("superadmin_auto_accept").unwrap_or(false);
     let sender_label: Option<String> = row.try_get("sender_label").unwrap_or(None);
+    let origin_device_id = row
+        .try_get::<Option<String>, _>("origin_device_id")
+        .unwrap_or(None)
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ObjectId::parse_str)
+        .transpose()
+        .map_err(|_| ApiError::Internal("corrupt quick_drop origin_device_id".into()))?;
     Ok(TrackedQuickDropTransfer {
         transfer_id: row.try_get("transfer_id").map_err(map_pg_err)?,
         target_device_id: ObjectId::parse_str(&target_device_str)
             .map_err(|_| ApiError::Internal("corrupt quick_drop target_device_id".into()))?,
         target_owner_user_id,
         sender_user_id,
+        origin_device_id,
         cross_account,
         superadmin_auto_accept,
         sender_label,
@@ -1759,7 +1816,7 @@ async fn fetch_quick_drop_row_for_update(
 ) -> Result<Option<TrackedQuickDropTransfer>, ApiError> {
     let row = sqlx::query(
         "SELECT transfer_id, target_device_id, target_owner_user_id, sender_user_id,
-                cross_account, superadmin_auto_accept, sender_label,
+                origin_device_id, cross_account, superadmin_auto_accept, sender_label,
                 kind, payload_mode, status, bytes_sent, bytes_total, received_chunks,
                 pending_chunks, generation, version, error, updated_at_ms
          FROM quick_drop_transfers
@@ -1793,14 +1850,15 @@ async fn persist_quick_drop_insert(
     let row = sqlx::query(
         "INSERT INTO quick_drop_transfers
          (transfer_id, target_device_id, target_owner_user_id, sender_user_id,
-          cross_account, superadmin_auto_accept, sender_label,
+          origin_device_id, cross_account, superadmin_auto_accept, sender_label,
           kind, payload_mode, status, bytes_sent, bytes_total, received_chunks, pending_chunks,
           generation, version, error, updated_at_ms, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,nextval('quick_drop_transfer_gen_seq'),$15,$16,$17,$18)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,nextval('quick_drop_transfer_gen_seq'),$16,$17,$18,$19)
          ON CONFLICT (transfer_id) DO UPDATE SET
            target_device_id = EXCLUDED.target_device_id,
            target_owner_user_id = EXCLUDED.target_owner_user_id,
            sender_user_id = EXCLUDED.sender_user_id,
+           origin_device_id = EXCLUDED.origin_device_id,
            cross_account = EXCLUDED.cross_account,
            superadmin_auto_accept = EXCLUDED.superadmin_auto_accept,
            sender_label = EXCLUDED.sender_label,
@@ -1816,13 +1874,14 @@ async fn persist_quick_drop_insert(
            error = EXCLUDED.error,
            updated_at_ms = EXCLUDED.updated_at_ms,
            expires_at = EXCLUDED.expires_at
-         WHERE quick_drop_transfers.expires_at <= $19
+         WHERE quick_drop_transfers.expires_at <= $20
          RETURNING generation",
     )
     .bind(&rec.transfer_id)
     .bind(rec.target_device_id.to_hex())
     .bind(rec.target_owner_user_id.to_hex())
     .bind(rec.sender_user_id.to_hex())
+    .bind(rec.origin_device_id.map(|id| id.to_hex()))
     .bind(rec.cross_account)
     .bind(rec.superadmin_auto_accept)
     .bind(&rec.sender_label)
@@ -1968,7 +2027,7 @@ pub(crate) async fn load_quick_drop_transfer_pg(
     let now_dt = from_millis(effective_now_ms);
     let row = sqlx::query(
         "SELECT transfer_id, target_device_id, target_owner_user_id, sender_user_id,
-                cross_account, superadmin_auto_accept, sender_label,
+                origin_device_id, cross_account, superadmin_auto_accept, sender_label,
                 kind, payload_mode, status, bytes_sent, bytes_total, received_chunks,
                 pending_chunks, generation, version, error, updated_at_ms
          FROM quick_drop_transfers
@@ -2097,9 +2156,18 @@ fn mirror_from_pg_read(
 ///   bumps `version` (`reserved_version`) WITHOUT prematurely committing `sending`/`awaiting_accept`
 ///   or inline bytes.
 /// - For `reject`/`cancel`: commits the terminal decision immediately.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn reserve_quick_drop_transition_pg(
     pool: &PgPool,
     transition: &QuickDropTransition,
+) -> Result<QuickDropReservation, ApiError> {
+    reserve_quick_drop_transition_pg_with_origin(pool, transition, None).await
+}
+
+pub(crate) async fn reserve_quick_drop_transition_pg_with_origin(
+    pool: &PgPool,
+    transition: &QuickDropTransition,
+    origin_device_id: Option<ObjectId>,
 ) -> Result<QuickDropReservation, ApiError> {
     ensure_quick_drop_table(pool).await?;
     let tid = transition.transfer_id();
@@ -2116,6 +2184,30 @@ pub(crate) async fn reserve_quick_drop_transition_pg(
     let post_lock_now_ms = now_ms.max(Utc::now().timestamp_millis());
     let now_dt = from_millis(post_lock_now_ms);
     let mut existing = fetch_quick_drop_row_for_update(&mut tx, tid, now_dt).await?;
+    // Enforce origin-device binding atomically INSIDE the per-transfer PG
+    // advisory + row lock so concurrent offers/chunks from two devices of the
+    // same sender cannot race and dispatch with mismatched origins.
+    if let Some(ref cur) = existing
+        && let Some(caller_origin) = origin_device_id
+        && caller_origin != cur.target_device_id
+        && matches!(
+            transition,
+            QuickDropTransition::Offer { .. }
+                | QuickDropTransition::Chunk { .. }
+                | QuickDropTransition::Cancel { .. }
+        )
+    {
+        let origin_mismatch = match cur.origin_device_id {
+            Some(bound) => bound != caller_origin,
+            None => cur.superadmin_auto_accept,
+        };
+        if origin_mismatch {
+            let _ = tx.rollback().await;
+            return Err(ApiError::Forbidden(
+                "Quick Drop transfer is already bound to a different originating device".into(),
+            ));
+        }
+    }
     let effective_now_ms = post_lock_now_ms.max(Utc::now().timestamp_millis());
     let effective_now_dt = from_millis(effective_now_ms);
     let expires_at = from_millis(effective_now_ms.saturating_add(QUICK_DROP_TRACK_TTL_MS));
@@ -2148,6 +2240,7 @@ pub(crate) async fn reserve_quick_drop_transition_pg(
     };
 
     if outcome.is_new {
+        outcome.record.origin_device_id = origin_device_id;
         let assigned_gen =
             persist_quick_drop_insert(&mut tx, &outcome.record, expires_at, effective_now_dt)
                 .await?;
@@ -2186,6 +2279,14 @@ pub(crate) async fn apply_quick_drop_transition_pg(
     pool: &PgPool,
     transition: &QuickDropTransition,
 ) -> Result<TrackedQuickDropTransfer, ApiError> {
+    apply_quick_drop_transition_pg_with_origin(pool, transition, None).await
+}
+
+async fn apply_quick_drop_transition_pg_with_origin(
+    pool: &PgPool,
+    transition: &QuickDropTransition,
+    required_sender_origin_device: Option<ObjectId>,
+) -> Result<TrackedQuickDropTransfer, ApiError> {
     ensure_quick_drop_table(pool).await?;
     let tid = transition.transfer_id();
     let now_ms = transition.now_ms();
@@ -2201,6 +2302,15 @@ pub(crate) async fn apply_quick_drop_transition_pg(
     let post_lock_now_ms = now_ms.max(Utc::now().timestamp_millis());
     let now_dt = from_millis(post_lock_now_ms);
     let mut existing = fetch_quick_drop_row_for_update(&mut tx, tid, now_dt).await?;
+    if let (Some(required_dev), Some(cur)) = (required_sender_origin_device, existing.as_ref())
+        && cur.target_device_id != required_dev
+        && cur.origin_device_id != Some(required_dev)
+    {
+        let _ = tx.rollback().await;
+        return Err(ApiError::Forbidden(
+            "this transfer belongs to a different originating device".into(),
+        ));
+    }
     let effective_now_ms = post_lock_now_ms.max(Utc::now().timestamp_millis());
     let effective_now_dt = from_millis(effective_now_ms);
     let expires_at = from_millis(effective_now_ms.saturating_add(QUICK_DROP_TRACK_TTL_MS));
@@ -2661,6 +2771,7 @@ pub(crate) async fn reconcile_quick_drop_delivery_failure_pg(
 ///   delivery succeeds.
 /// - Phase 2b (`reconcile_quick_drop_delivery_failure_pg`): cleans up pending reservations and
 ///   generation+version-guarded rollbacks when delivery fails (`offline` or `publish_failed` 503).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn execute_quick_drop_reserved_dispatch_pg<F, Fut>(
     pool: &PgPool,
     action: &str,
@@ -2672,7 +2783,26 @@ where
     F: FnOnce(&TrackedQuickDropTransfer) -> Fut,
     Fut: std::future::Future<Output = QuickDropDeliveryOutcome>,
 {
-    let reservation = reserve_quick_drop_transition_pg(pool, transition).await?;
+    execute_quick_drop_reserved_dispatch_pg_with_origin(
+        pool, action, transition, None, body_error, dispatch,
+    )
+    .await
+}
+
+pub(crate) async fn execute_quick_drop_reserved_dispatch_pg_with_origin<F, Fut>(
+    pool: &PgPool,
+    action: &str,
+    transition: &QuickDropTransition,
+    origin_device_id: Option<ObjectId>,
+    body_error: Option<String>,
+    dispatch: F,
+) -> Result<(TrackedQuickDropTransfer, QuickDropDeliveryOutcome), ApiError>
+where
+    F: FnOnce(&TrackedQuickDropTransfer) -> Fut,
+    Fut: std::future::Future<Output = QuickDropDeliveryOutcome>,
+{
+    let reservation =
+        reserve_quick_drop_transition_pg_with_origin(pool, transition, origin_device_id).await?;
     let dispatch_started = std::time::Instant::now();
     let delivery = dispatch(&reservation.record).await;
     let elapsed_ms = i64::try_from(dispatch_started.elapsed().as_millis()).unwrap_or(i64::MAX);
@@ -2847,6 +2977,7 @@ pub fn spawn_clipboard_expiry_reaper(pool: PgPool) {
 #[derive(Debug, Clone)]
 pub struct AccountOrAgentCaller {
     pub user_id: ObjectId,
+    pub source_tenant_id: Option<ObjectId>,
     pub source_device_id: Option<ObjectId>,
     pub source_device_name: Option<String>,
     pub is_agent_token: bool,
@@ -2862,6 +2993,7 @@ impl FromRequestParts<AppState> for AccountOrAgentCaller {
         if let Ok(auth_user) = AuthUser::from_request_parts(parts, state).await {
             return Ok(Self {
                 user_id: auth_user.user_id,
+                source_tenant_id: None,
                 source_device_id: None,
                 source_device_name: None,
                 is_agent_token: false,
@@ -2895,6 +3027,7 @@ impl FromRequestParts<AppState> for AccountOrAgentCaller {
             {
                 return Ok(Self {
                     user_id: auth_agent.agent.owner_user_id,
+                    source_tenant_id: Some(auth_agent.tenant_id),
                     source_device_id: Some(auth_agent.agent_id),
                     source_device_name: Some(auth_agent.agent.name),
                     is_agent_token: true,
@@ -4054,14 +4187,37 @@ fn quick_drop_resolve_limiter() -> &'static AuthRateLimiter {
     LIMITER.get_or_init(|| AuthRateLimiter::new(2_000, 20))
 }
 
-/// Server-authoritative superadmin determination for Quick Drop endpoints.
-/// Never trusts any client-supplied boolean.
-async fn resolve_sender_is_superadmin(core: &Core, caller: &AccountOrAgentCaller) -> bool {
+/// Server-authoritative Platform Superadmin User JWT determination for Quick
+/// Drop administration. Never elevates agent tokens to blanket transfer access.
+async fn resolve_is_platform_admin_user(core: &Core, caller: &AccountOrAgentCaller) -> bool {
     !caller.is_agent_token
         && (guards::is_platform_admin(core, caller.user_id)
             || grants::platform::trusted_superadmin_home(core, caller.user_id)
                 .await
                 .is_some())
+}
+
+/// Server-authoritative Superadmin Management Device determination for Quick
+/// Drop sending and origin-bound follow-ups. Verified live against
+/// `superadmin_management_device_checked`.
+async fn resolve_is_superadmin_device(core: &Core, caller: &AccountOrAgentCaller) -> bool {
+    if !caller.is_agent_token {
+        return false;
+    }
+    let (Some(origin_tid), Some(origin_aid)) = (caller.source_tenant_id, caller.source_device_id)
+    else {
+        return false;
+    };
+    grants::platform::superadmin_management_device_checked(
+        core,
+        caller.user_id,
+        origin_tid,
+        origin_aid,
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_some()
 }
 
 pub(crate) fn normalize_cross_account_policy(raw: &str) -> Result<&'static str, ApiError> {
@@ -4308,7 +4464,8 @@ pub async fn account_quick_drop_resolve_recipient(
     let caller_user = state.core.users.find_by_id(caller.user_id).await?;
     meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
 
-    let sender_is_superadmin = resolve_sender_is_superadmin(&state.core, &caller).await;
+    let sender_is_superadmin = resolve_is_platform_admin_user(&state.core, &caller).await
+        || resolve_is_superadmin_device(&state.core, &caller).await;
     if !sender_is_superadmin {
         let key_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         if let Err(retry_after) = quick_drop_resolve_limiter().check(key_ip, &caller.user_id.to_hex()) {
@@ -4538,6 +4695,7 @@ pub(crate) fn resolve_offer_authority(
 /// - `status`: `sender_user_id` OR `target_owner_user_id` (or target daemon / superadmin;
 ///   `status = "completed"` is additionally restricted strictly to receiver actor);
 /// - `offer` (retry): ONLY `sender_user_id` (or Platform Superadmin).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn authorize_quick_drop_action(
     action: &str,
     tracked: &TrackedQuickDropTransfer,
@@ -4546,13 +4704,53 @@ pub(crate) fn authorize_quick_drop_action(
     is_agent_token: bool,
     is_superadmin: bool,
 ) -> Result<(), ApiError> {
-    let is_sender = caller_user_id == tracked.sender_user_id;
-    let is_recipient = caller_user_id == tracked.target_owner_user_id
+    authorize_quick_drop_action_checked(
+        action,
+        tracked,
+        caller_user_id,
+        caller_device_id,
+        is_agent_token,
+        is_superadmin,
+        false,
+    )
+}
+
+/// Strict per-action authorization matrix for follow-up Quick Drop actions,
+/// separating blanket Platform Admin User JWT authority from origin-bound
+/// Superadmin Management Device authority:
+/// - `chunk` / `complete`: `sender` (bound to `origin_device_id` + live
+///   `is_superadmin_device` for agent tokens) OR `is_platform_admin_user`;
+/// - `accept` / `reject`: ONLY `target_owner_user_id` (User JWT) or exact
+///   `target_device_id` daemon;
+/// - `cancel` / `status`: `sender` OR `recipient` OR `is_platform_admin_user`.
+pub(crate) fn authorize_quick_drop_action_checked(
+    action: &str,
+    tracked: &TrackedQuickDropTransfer,
+    caller_user_id: ObjectId,
+    caller_device_id: Option<ObjectId>,
+    is_agent_token: bool,
+    is_platform_admin_user: bool,
+    is_superadmin_device: bool,
+) -> Result<(), ApiError> {
+    let is_sender_user = caller_user_id == tracked.sender_user_id;
+    let is_sender = if !is_sender_user {
+        false
+    } else if is_agent_token {
+        let origin_ok = match tracked.origin_device_id {
+            Some(origin) => caller_device_id == Some(origin),
+            None => !tracked.superadmin_auto_accept,
+        };
+        let superadmin_ok = !tracked.superadmin_auto_accept || is_superadmin_device;
+        origin_ok && superadmin_ok
+    } else {
+        true
+    };
+    let is_recipient = (!is_agent_token && caller_user_id == tracked.target_owner_user_id)
         || (is_agent_token && caller_device_id == Some(tracked.target_device_id));
     let allowed = match action {
-        "offer" | "chunk" | "complete" => is_sender || is_superadmin,
+        "offer" | "chunk" | "complete" => is_sender || is_platform_admin_user,
         "accept" | "reject" => is_recipient,
-        "cancel" | "status" => is_sender || is_recipient || is_superadmin,
+        "cancel" | "status" => is_sender || is_recipient || is_platform_admin_user,
         _ => false,
     };
     if !allowed {
@@ -4854,7 +5052,8 @@ pub async fn account_quick_drop_relay(
     let caller_user = state.core.users.find_by_id(caller.user_id).await?;
     meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
 
-    let is_superadmin = resolve_sender_is_superadmin(&state.core, &caller).await;
+    let is_platform_admin_user = resolve_is_platform_admin_user(&state.core, &caller).await;
+    let is_superadmin_device = resolve_is_superadmin_device(&state.core, &caller).await;
     let sender_label = format_sender_label(&caller_user.display_name, &caller_user.username);
 
     let requested_tid = body
@@ -4872,30 +5071,33 @@ pub async fn account_quick_drop_relay(
 
     // Load transfer metadata for RBAC & target resolution. All state-machine checks,
     // terminal monotonicity, chunk deduplication, and byte bounds execute atomically
-    // inside `reserve_quick_drop_transition_pg` BEFORE any WS/Redis dispatch!
+    // inside `reserve_quick_drop_transition_pg_with_origin` BEFORE any WS/Redis dispatch!
     let existing_tracked = match requested_tid.as_deref() {
         Some(tid) => load_quick_drop_transfer_pg(state.core.db.pool(), tid, now_ms).await?,
         None => None,
     };
 
     if let Some(ref tracked) = existing_tracked {
-        if !QuickDropTransferTracker::can_access(
+        if !QuickDropTransferTracker::can_access_checked(
             tracked,
             caller.user_id,
             caller.source_device_id,
-            is_superadmin,
+            caller.is_agent_token,
+            is_platform_admin_user,
+            is_superadmin_device,
         ) {
             return Err(ApiError::Forbidden(
                 "Quick Drop denied: transfer belongs to another account".into(),
             ));
         }
-        authorize_quick_drop_action(
+        authorize_quick_drop_action_checked(
             action,
             tracked,
             caller.user_id,
             caller.source_device_id,
             caller.is_agent_token,
-            is_superadmin,
+            is_platform_admin_user,
+            is_superadmin_device,
         )?;
     }
 
@@ -4968,11 +5170,53 @@ pub async fn account_quick_drop_relay(
 
     let deleted_at: Option<DbDateTime> = target_row.try_get("deleted_at").map_err(map_pg_err)?;
     let status: String = target_row.try_get("status").map_err(map_pg_err)?;
+    let target_tenant_id: ObjectId = target_row.try_get("tenant_id").map_err(map_pg_err)?;
     let target_owner: ObjectId = target_row.try_get("owner_user_id").map_err(map_pg_err)?;
     let target_is_guest: bool = target_row.try_get("is_guest").map_err(map_pg_err)?;
 
-    if deleted_at.is_some() || (!is_superadmin && status.eq_ignore_ascii_case("quarantined")) {
+    if deleted_at.is_some()
+        || (!is_platform_admin_user && status.eq_ignore_ascii_case("quarantined"))
+    {
         return Err(ApiError::Forbidden("Target device is unavailable".into()));
+    }
+
+    // Capability separation for superadmin management device cross-account
+    // sends and follow-ups: verify target tenant is active/non-archived and
+    // the origin management device holds `Capability::Files` for the target.
+    let superadmin_device_permitted = if is_superadmin_device && target_owner != caller.user_id {
+        let tenant_active = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM tenants WHERE id = $1 AND deleted_at IS NULL AND NOT is_archived)",
+        )
+        .bind(target_tenant_id)
+        .fetch_one(state.core.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        tenant_active
+            && grants::access(
+                &state.core,
+                target_tenant_id,
+                caller.user_id,
+                caller.source_device_id,
+                target_id,
+            )
+            .await
+            .allows(grants::Capability::Files)
+    } else {
+        false
+    };
+    let sender_can_superadmin_send = is_platform_admin_user || superadmin_device_permitted;
+
+    // On follow-up actions by a superadmin management device against a
+    // `superadmin_auto_accept` transfer, re-check capability & target tenant liveness.
+    if let Some(ref tracked) = existing_tracked
+        && caller.is_agent_token
+        && tracked.superadmin_auto_accept
+        && caller.source_device_id != Some(tracked.target_device_id)
+        && !superadmin_device_permitted
+    {
+        return Err(ApiError::Forbidden(
+            "Quick Drop denied: superadmin device capability or target is no longer valid".into(),
+        ));
     }
 
     let is_target_receiver_daemon = caller.is_agent_token
@@ -4982,7 +5226,7 @@ pub async fn account_quick_drop_relay(
     let authority = if let Some(ref tracked) = existing_tracked
         && action != "offer"
     {
-        // Follow-up action already strictly authorized by `authorize_quick_drop_action` above!
+        // Follow-up action already strictly authorized by `authorize_quick_drop_action_checked` above!
         QuickDropOfferAuthority {
             is_own_device: !tracked.cross_account,
             cross_account: tracked.cross_account,
@@ -5009,7 +5253,7 @@ pub async fn account_quick_drop_relay(
         if action == "cancel"
             && caller.user_id != target_owner
             && !is_target_receiver_daemon
-            && !is_superadmin
+            && !is_platform_admin_user
         {
             return Err(ApiError::Forbidden(
                 "Quick Drop cancel is not authorized for this account".into(),
@@ -5021,11 +5265,11 @@ pub async fn account_quick_drop_relay(
         QuickDropOfferAuthority {
             is_own_device: caller.user_id == target_owner,
             cross_account: caller.user_id != target_owner,
-            requires_receiver_consent: caller.user_id != target_owner && !is_superadmin,
-            superadmin_auto_accept: is_superadmin && caller.user_id != target_owner,
+            requires_receiver_consent: caller.user_id != target_owner && !is_platform_admin_user,
+            superadmin_auto_accept: is_platform_admin_user && caller.user_id != target_owner,
             auth_basis: if is_target_receiver_daemon {
                 "receiver_daemon"
-            } else if is_superadmin {
+            } else if is_platform_admin_user {
                 "superadmin"
             } else if caller.user_id == target_owner {
                 "owner"
@@ -5034,8 +5278,14 @@ pub async fn account_quick_drop_relay(
             },
         }
     } else if target_owner == caller.user_id {
-        resolve_offer_authority(caller.user_id, target_owner, is_superadmin, false, false)?
-    } else if is_superadmin {
+        resolve_offer_authority(
+            caller.user_id,
+            target_owner,
+            sender_can_superadmin_send,
+            false,
+            false,
+        )?
+    } else if sender_can_superadmin_send {
         if let Some(ref acct) = body.recipient_account
             && !acct.trim().is_empty()
         {
@@ -5048,9 +5298,11 @@ pub async fn account_quick_drop_relay(
         }
         tracing::info!(
             operator = %caller.user_id,
+            origin_device = ?caller.source_device_id,
             target_device = %target_id,
             target_owner = %target_owner,
             action,
+            via_superadmin_device = superadmin_device_permitted,
             "platform superadmin: authorized cross-account Quick Drop relay with automatic acceptance"
         );
         resolve_offer_authority(caller.user_id, target_owner, true, false, true)?
@@ -5151,6 +5403,27 @@ pub async fn account_quick_drop_relay(
         let current = load_quick_drop_transfer_pg(state.core.db.pool(), &transfer_id, now_ms).await?;
         validate_complete_transition(current.as_ref(), target_id)?;
         let cur = current.expect("validated existing transfer for complete");
+        if caller.is_agent_token {
+            let Some(caller_dev) = caller.source_device_id else {
+                return Err(ApiError::Forbidden(
+                    "agent token missing originating device identity".into(),
+                ));
+            };
+            if cur.target_device_id != caller_dev
+                && (cur.sender_user_id != caller.user_id || cur.origin_device_id != Some(caller_dev))
+            {
+                return Err(ApiError::Forbidden(
+                    "this transfer belongs to a different originating device".into(),
+                ));
+            }
+        } else if !is_platform_admin_user
+            && cur.sender_user_id != caller.user_id
+            && cur.target_owner_user_id != caller.user_id
+        {
+            return Err(ApiError::Forbidden(
+                "not authorized to complete this transfer".into(),
+            ));
+        }
         let source_device_id = caller
             .source_device_id
             .map(|i| i.to_hex())
@@ -5244,7 +5517,17 @@ pub async fn account_quick_drop_relay(
             error: body.error.clone(),
             now_ms,
         };
-        let updated = apply_quick_drop_transition_pg(state.core.db.pool(), &transition).await?;
+        let required_sender_origin = if caller.is_agent_token {
+            caller.source_device_id
+        } else {
+            None
+        };
+        let updated = apply_quick_drop_transition_pg_with_origin(
+            state.core.db.pool(),
+            &transition,
+            required_sender_origin,
+        )
+        .await?;
         return Ok((
             StatusCode::OK,
             Json(serde_json::json!({
@@ -5339,10 +5622,11 @@ pub async fn account_quick_drop_relay(
         .as_ref()
         .and_then(|t| t.sender_label.clone())
         .unwrap_or_else(|| sender_label.clone());
-    let (tracked_rec, delivery) = execute_quick_drop_reserved_dispatch_pg(
+    let (tracked_rec, delivery) = execute_quick_drop_reserved_dispatch_pg_with_origin(
         state.core.db.pool(),
         action,
         &reserve_transition,
+        caller.source_device_id,
         body_error,
         |reserved| {
             let signal_payload = build_quick_drop_signal_payload(
@@ -5465,17 +5749,20 @@ pub async fn account_quick_drop_status(
     }
     let caller_user = state.core.users.find_by_id(caller.user_id).await?;
     meshharbor_core::admission::require_user(&state.core, &caller_user, None)?;
-    let is_superadmin = resolve_sender_is_superadmin(&state.core, &caller).await;
+    let is_platform_admin_user = resolve_is_platform_admin_user(&state.core, &caller).await;
+    let is_superadmin_device = resolve_is_superadmin_device(&state.core, &caller).await;
     let now_ms = now_ms_truncated().timestamp_millis();
     let rec = load_quick_drop_transfer_pg(state.core.db.pool(), tid, now_ms).await?;
     let Some(rec) = rec else {
         return Err(ApiError::NotFound("Quick Drop transfer not found".into()));
     };
-    if !QuickDropTransferTracker::can_access(
+    if !QuickDropTransferTracker::can_access_checked(
         &rec,
         caller.user_id,
         caller.source_device_id,
-        is_superadmin,
+        caller.is_agent_token,
+        is_platform_admin_user,
+        is_superadmin_device,
     ) {
         return Err(ApiError::NotFound("Quick Drop transfer not found".into()));
     }
@@ -6340,6 +6627,7 @@ mod tests {
             target_device_id: target_dev,
             target_owner_user_id: target_owner,
             sender_user_id: sender,
+            origin_device_id: None,
             cross_account: true,
             superadmin_auto_accept: false,
             sender_label: None,
@@ -6380,6 +6668,7 @@ mod tests {
                     target_device_id: target_dev,
                     target_owner_user_id: target_owner,
                     sender_user_id: sender,
+                    origin_device_id: None,
                     cross_account: true,
                     superadmin_auto_accept: false,
                     sender_label: None,
@@ -6460,6 +6749,7 @@ mod tests {
                     target_device_id: target_dev,
                     target_owner_user_id: target_owner,
                     sender_user_id: sender,
+                    origin_device_id: None,
                     cross_account: true,
                     superadmin_auto_accept: false,
                     sender_label: None,
@@ -6496,6 +6786,7 @@ mod tests {
                     target_device_id: target_dev,
                     target_owner_user_id: target_owner,
                     sender_user_id: sender,
+                    origin_device_id: None,
                     cross_account: true,
                     superadmin_auto_accept: false,
                     sender_label: None,
@@ -7851,6 +8142,7 @@ mod tests {
                 target_device_id: target_dev,
                 target_owner_user_id: owner,
                 sender_user_id: sender,
+                origin_device_id: None,
                 cross_account: true,
                 superadmin_auto_accept: false,
                 sender_label: None,
@@ -8489,6 +8781,7 @@ mod tests {
                     target_device_id: dev,
                     target_owner_user_id: owner,
                     sender_user_id: sender,
+                    origin_device_id: None,
                     cross_account: true,
                     superadmin_auto_accept: false,
                     sender_label: None,
@@ -8703,6 +8996,7 @@ mod tests {
                 target_device_id: dev,
                 target_owner_user_id: owner,
                 sender_user_id: sender,
+                origin_device_id: None,
                 cross_account: true,
                 superadmin_auto_accept: false,
                 sender_label: None,
@@ -9879,6 +10173,7 @@ mod tests {
                 target_device_id: dev,
                 target_owner_user_id: owner,
                 sender_user_id: sender,
+                origin_device_id: None,
                 cross_account: true,
                 superadmin_auto_accept: false,
                 sender_label: None,
@@ -10596,6 +10891,192 @@ mod tests {
         assert!(matches!(
             ensure_clipboard_same_account(alice, bob),
             Err(ApiError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn quick_drop_superadmin_device_binds_origin_and_never_grants_blanket_transfer_access() {
+        let superadmin = ObjectId::new();
+        let alice = ObjectId::new();
+        let bob = ObjectId::new();
+        let sa_mgmt_dev = ObjectId::new();
+        let sa_other_mgmt_dev = ObjectId::new();
+        let sa_non_mgmt_dev = ObjectId::new();
+        let bob_dev = ObjectId::new();
+        let now_ms = 1_760_000_000_000_i64;
+
+        // Transfer initiated by superadmin management device `sa_mgmt_dev` to Bob's device.
+        let sa_tx = TrackedQuickDropTransfer {
+            transfer_id: "tx-sa-dev-1".into(),
+            target_device_id: bob_dev,
+            target_owner_user_id: bob,
+            sender_user_id: superadmin,
+            origin_device_id: Some(sa_mgmt_dev),
+            cross_account: true,
+            superadmin_auto_accept: true,
+            sender_label: Some("@root".into()),
+            kind: "file".into(),
+            payload_mode: "chunked".into(),
+            status: "sending".into(),
+            bytes_sent: 0,
+            bytes_total: 1024,
+            received_chunks: std::collections::BTreeSet::new(),
+            pending_chunks: std::collections::BTreeMap::new(),
+            generation: 1,
+            version: 1,
+            error: None,
+            updated_at_ms: now_ms,
+        };
+
+        // 1. Originating superadmin management device (still live) CAN read/chunk/complete/cancel/status.
+        assert!(QuickDropTransferTracker::can_access_checked(
+            &sa_tx,
+            superadmin,
+            Some(sa_mgmt_dev),
+            true,
+            false,
+            true,
+        ));
+        for act in ["chunk", "complete", "cancel", "status"] {
+            assert!(
+                authorize_quick_drop_action_checked(
+                    act,
+                    &sa_tx,
+                    superadmin,
+                    Some(sa_mgmt_dev),
+                    true,
+                    false,
+                    true,
+                )
+                .is_ok(),
+                "originating superadmin management device must be allowed `{act}`"
+            );
+        }
+
+        // 2. Same device AFTER revocation (`is_superadmin_device == false`) is DENIED!
+        assert!(!QuickDropTransferTracker::can_access_checked(
+            &sa_tx,
+            superadmin,
+            Some(sa_mgmt_dev),
+            true,
+            false,
+            false,
+        ));
+        assert!(matches!(
+            authorize_quick_drop_action_checked(
+                "chunk",
+                &sa_tx,
+                superadmin,
+                Some(sa_mgmt_dev),
+                true,
+                false,
+                false,
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 3. Another device of superadmin (even another management device OR non-management device)
+        //    is DENIED on `sa_mgmt_dev`'s transfer (strict origin_device_id binding)!
+        for other_dev in [sa_other_mgmt_dev, sa_non_mgmt_dev] {
+            assert!(!QuickDropTransferTracker::can_access_checked(
+                &sa_tx,
+                superadmin,
+                Some(other_dev),
+                true,
+                false,
+                true,
+            ));
+            assert!(matches!(
+                authorize_quick_drop_action_checked(
+                    "chunk",
+                    &sa_tx,
+                    superadmin,
+                    Some(other_dev),
+                    true,
+                    false,
+                    true,
+                ),
+                Err(ApiError::Forbidden(_))
+            ));
+        }
+
+        // 4. Target receiver daemon `bob_dev` CAN still read and report status/cancel.
+        assert!(QuickDropTransferTracker::can_access_checked(
+            &sa_tx,
+            bob,
+            Some(bob_dev),
+            true,
+            false,
+            false,
+        ));
+        assert!(authorize_quick_drop_action_checked(
+            "status",
+            &sa_tx,
+            bob,
+            Some(bob_dev),
+            true,
+            false,
+            false,
+        )
+        .is_ok());
+
+        // 5. Superadmin management device agent token NEVER gets blanket access to unrelated
+        //    transfers between Alice and Bob!
+        let unrelated = TrackedQuickDropTransfer {
+            transfer_id: "tx-alice-bob".into(),
+            target_device_id: bob_dev,
+            target_owner_user_id: bob,
+            sender_user_id: alice,
+            origin_device_id: Some(ObjectId::new()),
+            cross_account: true,
+            superadmin_auto_accept: false,
+            sender_label: Some("@alice".into()),
+            kind: "file".into(),
+            payload_mode: "chunked".into(),
+            status: "sending".into(),
+            bytes_sent: 0,
+            bytes_total: 1024,
+            received_chunks: std::collections::BTreeSet::new(),
+            pending_chunks: std::collections::BTreeMap::new(),
+            generation: 1,
+            version: 1,
+            error: None,
+            updated_at_ms: now_ms,
+        };
+        assert!(!QuickDropTransferTracker::can_access_checked(
+            &unrelated,
+            superadmin,
+            Some(sa_mgmt_dev),
+            true,
+            false,
+            true,
+        ));
+        for act in ["chunk", "complete", "cancel", "status", "accept", "reject"] {
+            assert!(
+                matches!(
+                    authorize_quick_drop_action_checked(
+                        act,
+                        &unrelated,
+                        superadmin,
+                        Some(sa_mgmt_dev),
+                        true,
+                        false,
+                        true,
+                    ),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "superadmin agent token must NOT access unrelated transfer via `{act}`"
+            );
+        }
+
+        // 6. Platform Admin User JWT (non-agent) retains administrative access.
+        assert!(QuickDropTransferTracker::can_access_checked(
+            &unrelated,
+            superadmin,
+            None,
+            false,
+            true,
+            false,
         ));
     }
 

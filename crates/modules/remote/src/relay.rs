@@ -345,6 +345,7 @@ pub fn wire_rc_relay(state: &RemoteState) {
                     share_files_account: None,
                     continues,
                     silent_monitor,
+                    superadmin_override: false,
                 };
                 let mut session = None;
                 let dispatched = hub.dispatch_capturing_session(&ctx, frame, &mut session);

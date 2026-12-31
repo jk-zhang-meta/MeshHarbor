@@ -143,12 +143,16 @@ pub struct JobRecord {
     pub src_resolved_node: Option<String>,
     #[serde(default)]
     pub src_host_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_transport: Option<String>,
     #[serde(default)]
     pub dst_device: Option<String>,
     #[serde(default)]
     pub dst_resolved_node: Option<String>,
     #[serde(default)]
     pub dst_host_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_transport: Option<String>,
     #[serde(default)]
     pub recursive: bool,
     #[serde(default)]
@@ -941,9 +945,11 @@ mod tests {
             src_device: None,
             src_resolved_node: None,
             src_host_pubkey: None,
+            src_transport: None,
             dst_device: Some("gpu-box".into()),
             dst_resolved_node: Some("node-123".into()),
             dst_host_pubkey: Some("ssh-ed25519 AAAA...".into()),
+            dst_transport: None,
             recursive: true,
             preserve: true,
             links: false,
@@ -1075,9 +1081,11 @@ mod tests {
             src_device: None,
             src_resolved_node: None,
             src_host_pubkey: None,
+            src_transport: None,
             dst_device: Some("box".into()),
             dst_resolved_node: None,
             dst_host_pubkey: None,
+            dst_transport: None,
             recursive: true,
             preserve: false,
             links: false,
@@ -1174,9 +1182,11 @@ mod tests {
             src_device: Some("box".into()),
             src_resolved_node: None,
             src_host_pubkey: None,
+            src_transport: None,
             dst_device: None,
             dst_resolved_node: None,
             dst_host_pubkey: None,
+            dst_transport: None,
             recursive: true,
             preserve: false,
             links: false,

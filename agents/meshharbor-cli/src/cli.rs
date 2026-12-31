@@ -60,6 +60,23 @@ impl CliTransport {
     }
 }
 
+/// `--scope` values accepted by `mh devices`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "lowercase")]
+enum CliDeviceScope {
+    All,
+    Own,
+}
+
+impl CliDeviceScope {
+    fn as_word(self) -> &'static str {
+        match self {
+            CliDeviceScope::All => "all",
+            CliDeviceScope::Own => "own",
+        }
+    }
+}
+
 /// `--access` values accepted by `mh devices`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "lowercase")]
@@ -315,6 +332,9 @@ enum Command {
         /// Shorthand for `--access shared` (list received cross-account shared devices).
         #[arg(long, conflicts_with_all = ["access", "guest"])]
         shared: bool,
+        /// Visibility scope on superadmin management devices: `all` (default) | `own`.
+        #[arg(long, value_enum, value_name = "SCOPE")]
+        scope: Option<CliDeviceScope>,
         /// Sort key: name | kind | os | status | version | overlay_ip |
         /// magic_dns | last_seen_at. Default: online first, then name.
         #[arg(long)]
@@ -1758,6 +1778,7 @@ where
             access,
             guest,
             shared,
+            scope,
             sort,
             desc,
             page,
@@ -1768,6 +1789,7 @@ where
                 org,
                 q,
                 access: resolve_device_access(access, guest, shared),
+                scope: scope.map(|s| s.as_word().to_string()),
                 sort,
                 desc,
                 page,
@@ -2419,6 +2441,7 @@ mod tests {
                 access,
                 guest,
                 shared,
+                scope,
                 sort,
                 desc,
                 page,
@@ -2428,12 +2451,20 @@ mod tests {
                 assert_eq!(org.as_deref(), Some("acme"));
                 assert_eq!(q.as_deref(), Some("build box"));
                 assert_eq!(access, None);
+                assert_eq!(scope, None);
                 assert!(!guest && !shared);
                 assert_eq!(sort.as_deref(), Some("last_seen_at"));
                 assert!(desc);
                 assert_eq!((page, per_page), (2, 10));
                 assert!(fmt.json);
             }
+            other => panic!("expected Devices, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "devices", "--scope", "own"])
+            .unwrap()
+            .command
+        {
+            Command::Devices { scope, .. } => assert_eq!(scope, Some(CliDeviceScope::Own)),
             other => panic!("expected Devices, got {other:?}"),
         }
         match Cli::try_parse_from(["mh", "devices"]).unwrap().command {
@@ -2443,13 +2474,20 @@ mod tests {
                 access,
                 guest,
                 shared,
+                scope,
                 sort,
                 desc,
                 page,
                 per_page,
                 fmt,
             } => {
-                assert!(org.is_none() && q.is_none() && access.is_none() && sort.is_none());
+                assert!(
+                    org.is_none()
+                        && q.is_none()
+                        && access.is_none()
+                        && scope.is_none()
+                        && sort.is_none()
+                );
                 assert!(!guest && !shared && !desc && !fmt.json);
                 assert_eq!((page, per_page), (1, 50));
             }

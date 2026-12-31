@@ -163,6 +163,11 @@ pub struct ExecAdmitInput {
     pub two_factor_code: Option<String>,
     /// Label shown on multi-org consent prompts (empty on single-org hosts).
     pub prompt_org_label: String,
+    /// Server-attested superadmin override (Rule 8). Honored ONLY on the online
+    /// control WS (`allow_via_service == true`) when `!protected`.
+    pub superadmin_override: bool,
+    /// Local FR-127 hardware/kiosk lockdown flag (`cfg.protected`). Never bypassed.
+    pub protected: bool,
 }
 
 /// Services consulted by [`admit`] (live gate-4 flag, consent broker, native
@@ -206,7 +211,20 @@ pub fn admit(input: ExecAdmitInput, svc: &ExecAdmitServices<'_>) -> Result<Admit
         run_as,
         two_factor_code,
         prompt_org_label,
+        superadmin_override,
+        protected,
     } = input;
+
+    if superadmin_override && protected {
+        warn!(
+            %request_id, %caller,
+            "rc:rpc.exec refused — device is protected (FR-127)"
+        );
+        return Err(
+            "this device is protected and refuses superadmin override".to_string(),
+        );
+    }
+    let effective_override = superadmin_override && allow_via_service && !protected;
 
     // FR-94 — a command meant for the SYSTEM service.
     if via_service && !cfg!(windows) {
@@ -241,7 +259,7 @@ pub fn admit(input: ExecAdmitInput, svc: &ExecAdmitServices<'_>) -> Result<Admit
     };
 
     // Gate 4, read LIVE (docs/remote-config.md).
-    if !svc.remote_cfg.exec_enabled() {
+    if !effective_override && !svc.remote_cfg.exec_enabled() {
         warn!(
             %request_id, %caller,
             "rc:rpc.exec refused — exec_enabled is off on this device"
@@ -252,28 +270,34 @@ pub fn admit(input: ExecAdmitInput, svc: &ExecAdmitServices<'_>) -> Result<Admit
     }
 
     // FR-129 — two-factor, checked after gate 4 and before consent prompt.
-    if let Err(r) = meshharbor_node_core::two_factor::check(two_factor_code.as_deref()) {
+    if !effective_override
+        && let Err(r) = meshharbor_node_core::two_factor::check(two_factor_code.as_deref())
+    {
         warn!(%request_id, %caller, reason = r.wire(), "rc:rpc.exec refused — two-factor");
         return Err(format!("{}: {}", r.wire(), r.message()));
     }
 
     // Absent directive ⇒ prompt. Fail-safe for a gate that grants root.
-    let auto = matches!(
-        consent_mode,
-        Some(meshharbor_remote_control::models::ConsentMode::Auto)
-    );
-    let directive = if auto {
+    let effective_consent = if effective_override {
         crate::consent::Mode::AutoGrant
     } else {
-        crate::consent::Mode::Prompt {
-            timeout: crate::consent::DEFAULT_PROMPT_TIMEOUT,
-        }
+        let auto = matches!(
+            consent_mode,
+            Some(meshharbor_remote_control::models::ConsentMode::Auto)
+        );
+        let directive = if auto {
+            crate::consent::Mode::AutoGrant
+        } else {
+            crate::consent::Mode::Prompt {
+                timeout: crate::consent::DEFAULT_PROMPT_TIMEOUT,
+            }
+        };
+        crate::consent::strictest_of(
+            Some(directive),
+            svc.consent_broker.mode(),
+            crate::consent::DEFAULT_PROMPT_TIMEOUT,
+        )
     };
-    let effective_consent = crate::consent::strictest_of(
-        Some(directive),
-        svc.consent_broker.mode(),
-        crate::consent::DEFAULT_PROMPT_TIMEOUT,
-    );
 
     if matches!(effective_consent, crate::consent::Mode::Prompt { .. }) {
         let shown = redactor().apply(&command);
@@ -355,7 +379,53 @@ mod fr139_exec_admit_tests {
             run_as: run_as.map(str::to_string),
             two_factor_code: None,
             prompt_org_label: String::new(),
+            superadmin_override: false,
+            protected: false,
         }
+    }
+
+    #[test]
+    fn superadmin_override_bypasses_local_exec_off_and_prompt_but_never_protected_or_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let disabled_cfg = crate::remote_config::RemoteConfigServices::new(
+            cfg_path,
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            false,
+        );
+        let broker_prompt = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::Prompt {
+                timeout: crate::consent::DEFAULT_PROMPT_TIMEOUT,
+            },
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let indicator = crate::indicator::ViewerIndicator::disabled();
+        let svc = ExecAdmitServices {
+            remote_cfg: &disabled_cfg,
+            consent_broker: &broker_prompt,
+            indicator: &indicator,
+        };
+
+        // 1. Server WS (`allow_via_service=true`) + `superadmin_override=true` + `!protected`:
+        //    bypasses `exec_enabled=false` and `consent_broker=Prompt` -> `AutoGrant`.
+        let mut ok_in = mk_input(false, true, None);
+        ok_in.superadmin_override = true;
+        let admitted = admit(ok_in, &svc).expect("superadmin_override must bypass exec_enabled=false");
+        assert!(matches!(admitted.consent_mode, crate::consent::Mode::AutoGrant));
+
+        // 2. `protected=true` MUST fail closed even with `superadmin_override=true`.
+        let mut prot_in = mk_input(false, true, None);
+        prot_in.superadmin_override = true;
+        prot_in.protected = true;
+        let err = admit(prot_in, &svc).err().expect("protected must fail closed");
+        assert!(err.contains("protected"), "{err}");
+
+        // 3. Offline P2P (`allow_via_service=false`) MUST NOT honor `superadmin_override=true`.
+        let mut p2p_in = mk_input(false, false, None);
+        p2p_in.superadmin_override = true;
+        assert!(admit(p2p_in, &svc).is_err());
     }
 
     #[test]

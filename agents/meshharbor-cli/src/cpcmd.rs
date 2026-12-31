@@ -377,7 +377,7 @@ impl CpPlan {
                  e.g. `mh cp file.bin build-box:/tmp/` or `mh cp build-box:/tmp/file.bin .`"
             ),
             (None, Some((dev, rpath))) => {
-                if dev.contains('@') {
+                if has_disallowed_cp_user_prefix(dev) {
                     bail!(
                         "{dst:?}: write `<device>:<path>` without a user — the account \
                          comes from the device's SSH policy"
@@ -390,7 +390,7 @@ impl CpPlan {
                 })
             }
             (Some((dev, rpath)), None) => {
-                if dev.contains('@') {
+                if has_disallowed_cp_user_prefix(dev) {
                     bail!(
                         "{src:?}: write `<device>:<path>` without a user — the account \
                          comes from the device's SSH policy"
@@ -404,6 +404,26 @@ impl CpPlan {
             }
         }
     }
+}
+
+/// Allow email-qualified cross-tenant targets (`alice@example.org/device`) in
+/// `mh cp`, while still rejecting SSH `user@device` prefixes.
+fn has_disallowed_cp_user_prefix(dev: &str) -> bool {
+    if !dev.contains('@') {
+        return false;
+    }
+    if let Some((qual, rest)) = dev.split_once('/')
+        && !rest.is_empty()
+        && !rest.contains('/')
+        && !rest.contains('@')
+        && let Some((local_part, domain)) = qual.split_once('@')
+        && !local_part.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+    {
+        return false;
+    }
+    true
 }
 
 /// Outcome summary of a completed transfer.
@@ -1330,6 +1350,7 @@ pub struct ConnectedSftp {
     pub sftp: SftpClient,
     pub peer_overlay_ip: Option<std::net::IpAddr>,
     _keepalive: Option<Box<dyn Send + Sync>>,
+    _bridge_guard: Option<crate::share_sshcmd::BridgeTransportGuard>,
 }
 
 impl ConnectedSftp {
@@ -1339,7 +1360,16 @@ impl ConnectedSftp {
             sftp,
             peer_overlay_ip,
             _keepalive: keepalive,
+            _bridge_guard: None,
         }
+    }
+
+    pub(crate) fn with_bridge_guard(
+        mut self,
+        guard: crate::share_sshcmd::BridgeTransportGuard,
+    ) -> Self {
+        self._bridge_guard = Some(guard);
+        self
     }
 
     pub fn with_peer_overlay_ip(mut self, ip: Option<std::net::IpAddr>) -> Self {
@@ -1418,10 +1448,20 @@ pub trait SftpConnector: Send + Sync {
         None
     }
 
+    fn pinned_transport_name(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Whether this connector supports opening additional independent sessions
     /// concurrently via [`Self::connect_extra`] using already-pinned target identity.
     fn supports_concurrent_extra(&self) -> bool {
         false
+    }
+
+    /// Optional hard cap on total simultaneous SFTP sessions for this
+    /// connector (e.g., `Some(1)` for isolated SuperadminBridge transfers).
+    fn max_sessions(&self) -> Option<usize> {
+        None
     }
 
     async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure>;
@@ -1494,12 +1534,21 @@ fn is_fatal_grant_error(msg: &str) -> bool {
         || lower.contains("has not published an ssh host key")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CpTransportMode {
+    Overlay,
+    SuperadminBridge,
+}
+
 pub(crate) struct MeshHarborSftpConnector {
     device: String,
     session_secs: u64,
     /// Pinned resolved device ID (`node_id`) after first successful verification
     /// so retries never re-resolve a mutable display name onto a different host.
     pinned_node: Option<String>,
+    /// Pinned transport mode (`Overlay` vs `SuperadminBridge`). Never downgraded
+    /// from `SuperadminBridge` to `Overlay` across reconnects.
+    pinned_transport: Option<CpTransportMode>,
     /// Pinned SSH host public key across every reconnect attempt.
     pinned_host_key: Option<PublicKey>,
     /// Shared TTL-decaying session-scoped circuit breaker toggled if direct kernel-overlay
@@ -1519,6 +1568,7 @@ impl MeshHarborSftpConnector {
             device,
             session_secs,
             pinned_node: None,
+            pinned_transport: None,
             pinned_host_key: None,
             bulk_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
             bulk_v2_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
@@ -1531,6 +1581,7 @@ impl MeshHarborSftpConnector {
         session_secs: u64,
         pinned_node: Option<String>,
         pinned_host_pubkey_openssh: Option<String>,
+        pinned_transport: Option<&str>,
     ) -> Result<Self> {
         let pinned_host_key = match pinned_host_pubkey_openssh {
             Some(ref s) => Some(
@@ -1539,10 +1590,16 @@ impl MeshHarborSftpConnector {
             ),
             None => None,
         };
+        let pinned_transport = match pinned_transport {
+            Some("superadmin_bridge") => Some(CpTransportMode::SuperadminBridge),
+            Some("overlay") => Some(CpTransportMode::Overlay),
+            _ => None,
+        };
         Ok(Self {
             device,
             session_secs,
             pinned_node,
+            pinned_transport,
             pinned_host_key,
             bulk_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
             bulk_v2_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
@@ -1724,21 +1781,27 @@ impl SftpConnector for MeshHarborSftpConnector {
             .and_then(|k| k.to_openssh().ok())
     }
 
+    fn pinned_transport_name(&self) -> Option<&'static str> {
+        match self.pinned_transport {
+            Some(CpTransportMode::SuperadminBridge) => Some("superadmin_bridge"),
+            Some(CpTransportMode::Overlay) => Some("overlay"),
+            None => None,
+        }
+    }
+
     fn supports_concurrent_extra(&self) -> bool {
-        self.pinned_node.is_some() && self.pinned_host_key.is_some()
+        self.pinned_node.is_some()
+            && self.pinned_host_key.is_some()
+            && self.pinned_transport != Some(CpTransportMode::SuperadminBridge)
+    }
+
+    fn max_sessions(&self) -> Option<usize> {
+        (self.pinned_transport == Some(CpTransportMode::SuperadminBridge)).then_some(1)
     }
 
     async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
-        let (node, socks_port) = if let Some(ref pinned) = self.pinned_node {
-            let socks = localclient::overlay_socks_port().await.map_err(|e| {
-                let msg = e.to_string();
-                if is_fatal_grant_error(&msg) {
-                    ConnectFailure::Fatal(e)
-                } else {
-                    ConnectFailure::Transient(e)
-                }
-            })?;
-            (pinned.clone(), socks)
+        let (node, deferred_target) = if let Some(ref pinned) = self.pinned_node {
+            (pinned.clone(), None)
         } else {
             let target = localclient::ssh_target(&self.device).await.map_err(|e| {
                 let msg = e.to_string();
@@ -1748,107 +1811,56 @@ impl SftpConnector for MeshHarborSftpConnector {
                     ConnectFailure::Transient(e)
                 }
             })?;
-            let socks = target.require_overlay_socks().map_err(|e| {
-                let msg = e.to_string();
-                if is_fatal_grant_error(&msg) {
-                    ConnectFailure::Fatal(e)
-                } else {
-                    ConnectFailure::Transient(e)
-                }
-            })?;
-            let resolved_node = target.node;
-            // Pin the resolved immutable node ID immediately — BEFORE dialing —
-            // so even an initial setup retry can never re-resolve a display name
-            // onto a different device.
+            let resolved_node = target.node.clone();
+            // Pin the resolved selector immediately; for cross-tenant targets
+            // that pass verbatim to the server, we overwrite this with the
+            // server-attested immutable `<tenant_id>/<device_id>` below before
+            // dialing any transport. Overlay SOCKS validation is deferred until
+            // after `ssh_session` tells us whether this target rides an
+            // isolated Superadmin Bridge vs the same-org overlay.
             self.pinned_node = Some(resolved_node.clone());
-            (resolved_node, socks)
+            (resolved_node, Some(target))
         };
 
-        let key: PrivateKey = mint_session_key()
-            .context("minting a session key")
-            .map_err(ConnectFailure::Fatal)?;
-        let public_openssh = key
-            .public_key()
-            .to_openssh()
-            .context("encoding the session public key")
-            .map_err(ConnectFailure::Fatal)?;
+        let validated = self
+            .obtain_validated_grant(&node, self.pinned_transport, self.pinned_host_key.as_ref())
+            .await?;
 
-        let grant = localclient::ssh_session(&node, &public_openssh, self.session_secs)
-            .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                if is_fatal_grant_error(&msg) {
-                    ConnectFailure::Fatal(e)
-                } else {
-                    ConnectFailure::Transient(e)
+        // Commit immutable target identity, transport mode, and host public key
+        // BEFORE any network dial (bridge listener, overlay SOCKS, or SSH
+        // handshake) so a transient dial failure on attempt 1 can NEVER drift
+        // onto a renamed host, accept a different host key, or downgrade
+        // SuperadminBridge to Overlay on retry.
+        match &validated {
+            ValidatedGrant::SuperadminBridge {
+                expected_host_key,
+                immutable_node,
+                ..
+            } => {
+                if !immutable_node.is_empty() {
+                    self.pinned_node = Some(immutable_node.clone());
                 }
-            })?;
-
-        if let Some(err) = grant.error {
-            let e = anyhow!("{err}");
-            if is_fatal_grant_error(&err) {
-                return Err(ConnectFailure::Fatal(e));
+                if self.pinned_transport.is_none() {
+                    self.pinned_transport = Some(CpTransportMode::SuperadminBridge);
+                }
+                if self.pinned_host_key.is_none() {
+                    self.pinned_host_key = Some(expected_host_key.clone());
+                }
             }
-            return Err(ConnectFailure::Transient(e));
+            ValidatedGrant::Overlay {
+                expected_host_key, ..
+            } => {
+                if self.pinned_transport.is_none() {
+                    self.pinned_transport = Some(CpTransportMode::Overlay);
+                }
+                if self.pinned_host_key.is_none() {
+                    self.pinned_host_key = Some(expected_host_key.clone());
+                }
+            }
         }
 
-        if grant.shared_bridge.is_some() {
-            return Err(ConnectFailure::Fatal(anyhow!(
-                "{} is a cross-account shared device; `mh cp` over overlay SFTP is not supported on shared devices (use Web/Desktop Files or `mh ssh`)",
-                self.device
-            )));
-        }
-
-        let (address, port) = match (grant.address, grant.port) {
-            (Some(a), Some(p)) => (a, p),
-            _ => {
-                return Err(ConnectFailure::Fatal(anyhow!(
-                    "the server did not say where to dial and gave no reason"
-                )));
-            }
-        };
-
-        let Some(host_pubkey) = grant.host_pubkey else {
-            return Err(ConnectFailure::Fatal(anyhow!(
-                "{} has not published an SSH host key, so this connection cannot be verified.",
-                self.device
-            )));
-        };
-
-        let expected_host_key = PublicKey::from_openssh(host_pubkey.trim())
-            .context("parsing target SSH host public key")
-            .map_err(ConnectFailure::Fatal)?;
-
-        if let Some(ref pinned_key) = self.pinned_host_key {
-            if expected_host_key.key_data() != pinned_key.key_data() {
-                return Err(ConnectFailure::Fatal(anyhow!(
-                    "HOST KEY CHANGED across reconnect — refusing to resume transfer on {}",
-                    self.device
-                )));
-            }
-        } else {
-            // Pin the authoritative grant host public key BEFORE dialing so a
-            // transient initial dial/handshake retry cannot accept a different key.
-            self.pinned_host_key = Some(expected_host_key.clone());
-        }
-
-        Self::establish_sftp_session(
-            &address,
-            port,
-            socks_port,
-            (grant.kwg_ifname, grant.kwg_local_ip, grant.kwg_peer_ip),
-            (
-                grant.bulk_v3_allowed,
-                grant.bulk_v3_max_lanes,
-                grant.bulk_v3_session_ref,
-            ),
-            key,
-            expected_host_key,
-            self.bulk_disabled.clone(),
-            self.bulk_v2_disabled.clone(),
-            self.bulk_v3_disabled.clone(),
-        )
-        .await
+        self.dial_validated_grant(validated, deferred_target.as_ref())
+            .await
     }
 
     async fn connect_extra(&self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
@@ -1862,14 +1874,44 @@ impl SftpConnector for MeshHarborSftpConnector {
                 "connect_extra called before host public key was pinned"
             )));
         };
-        let socks_port = localclient::overlay_socks_port().await.map_err(|e| {
-            let msg = e.to_string();
-            if is_fatal_grant_error(&msg) {
-                ConnectFailure::Fatal(e)
-            } else {
-                ConnectFailure::Transient(e)
-            }
-        })?;
+        if self.pinned_transport == Some(CpTransportMode::SuperadminBridge) {
+            return Err(ConnectFailure::Fatal(anyhow!(
+                "superadmin bridge SFTP concurrency is capped to 1 session"
+            )));
+        }
+        let validated = self
+            .obtain_validated_grant(node, self.pinned_transport, Some(pinned_key))
+            .await?;
+        self.dial_validated_grant(validated, None).await
+    }
+}
+
+enum ValidatedGrant {
+    SuperadminBridge {
+        key: PrivateKey,
+        public_openssh: String,
+        host_pubkey: String,
+        expected_host_key: PublicKey,
+        bridge: tunnel_core::localapi::LocalSharedSshBridge,
+        immutable_node: String,
+    },
+    Overlay {
+        key: PrivateKey,
+        expected_host_key: PublicKey,
+        address: String,
+        port: u16,
+        kwg: (Option<String>, Option<String>, Option<String>),
+        bulk_v3: (bool, Option<u8>, Option<String>),
+    },
+}
+
+impl MeshHarborSftpConnector {
+    async fn obtain_validated_grant(
+        &self,
+        node: &str,
+        pinned_transport: Option<CpTransportMode>,
+        pinned_host_key: Option<&PublicKey>,
+    ) -> std::result::Result<ValidatedGrant, ConnectFailure> {
         let key: PrivateKey = mint_session_key()
             .context("minting a session key")
             .map_err(ConnectFailure::Fatal)?;
@@ -1878,6 +1920,7 @@ impl SftpConnector for MeshHarborSftpConnector {
             .to_openssh()
             .context("encoding the session public key")
             .map_err(ConnectFailure::Fatal)?;
+
         let grant = localclient::ssh_session(node, &public_openssh, self.session_secs)
             .await
             .map_err(|e| {
@@ -1888,6 +1931,7 @@ impl SftpConnector for MeshHarborSftpConnector {
                     ConnectFailure::Transient(e)
                 }
             })?;
+
         if let Some(err) = grant.error {
             let e = anyhow!("{err}");
             if is_fatal_grant_error(&err) {
@@ -1895,12 +1939,72 @@ impl SftpConnector for MeshHarborSftpConnector {
             }
             return Err(ConnectFailure::Transient(e));
         }
-        if grant.shared_bridge.is_some() {
+
+        let Some(host_pubkey) = grant.host_pubkey else {
             return Err(ConnectFailure::Fatal(anyhow!(
-                "{} is a cross-account shared device; `mh cp` over overlay SFTP is not supported on shared devices",
+                "{} has not published an SSH host key, so this connection cannot be verified.",
+                self.device
+            )));
+        };
+
+        let expected_host_key = PublicKey::from_openssh(host_pubkey.trim())
+            .context("parsing target SSH host public key")
+            .map_err(ConnectFailure::Fatal)?;
+        if let Some(pinned_key) = pinned_host_key
+            && expected_host_key.key_data() != pinned_key.key_data()
+        {
+            return Err(ConnectFailure::Fatal(anyhow!(
+                "HOST KEY CHANGED across reconnect — refusing to resume transfer on {}",
                 self.device
             )));
         }
+
+        if let Some(bridge) = grant.shared_bridge {
+            match bridge.kind {
+                tunnel_core::localapi::LocalSshBridgeKind::Share => {
+                    return Err(ConnectFailure::Fatal(anyhow!(
+                        "{} is a cross-account shared device; `mh cp` over SFTP is not supported on shared devices (use Web/Desktop Files or `mh ssh`)",
+                        self.device
+                    )));
+                }
+                tunnel_core::localapi::LocalSshBridgeKind::Superadmin => {
+                    if pinned_transport == Some(CpTransportMode::Overlay) {
+                        return Err(ConnectFailure::Fatal(anyhow!(
+                            "transport changed from overlay to superadmin bridge on {} — refusing",
+                            self.device
+                        )));
+                    }
+                    let immutable_node = match bridge
+                        .target_tenant_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(tid) if !bridge.device_id.trim().is_empty() => {
+                            format!("{tid}/{}", bridge.device_id.trim())
+                        }
+                        _ => bridge.device_id.trim().to_string(),
+                    };
+                    return Ok(ValidatedGrant::SuperadminBridge {
+                        key,
+                        public_openssh,
+                        host_pubkey,
+                        expected_host_key,
+                        bridge,
+                        immutable_node,
+                    });
+                }
+            }
+        }
+
+        // NEVER silently downgrade a pinned SuperadminBridge transfer to Overlay.
+        if pinned_transport == Some(CpTransportMode::SuperadminBridge) {
+            return Err(ConnectFailure::Fatal(anyhow!(
+                "refusing to downgrade pinned superadmin bridge transport to overlay on {}",
+                self.device
+            )));
+        }
+
         let (address, port) = match (grant.address, grant.port) {
             (Some(a), Some(p)) => (a, p),
             _ => {
@@ -1909,38 +2013,107 @@ impl SftpConnector for MeshHarborSftpConnector {
                 )));
             }
         };
-        let Some(host_pubkey) = grant.host_pubkey else {
-            return Err(ConnectFailure::Fatal(anyhow!(
-                "{} has not published an SSH host key, so this connection cannot be verified.",
-                self.device
-            )));
-        };
-        let expected_host_key = PublicKey::from_openssh(host_pubkey.trim())
-            .context("parsing target SSH host public key")
-            .map_err(ConnectFailure::Fatal)?;
-        if expected_host_key.key_data() != pinned_key.key_data() {
-            return Err(ConnectFailure::Fatal(anyhow!(
-                "HOST KEY CHANGED across parallel stream grant — refusing to connect on {}",
-                self.device
-            )));
-        }
-        Self::establish_sftp_session(
-            &address,
+
+        Ok(ValidatedGrant::Overlay {
+            key,
+            expected_host_key,
+            address,
             port,
-            socks_port,
-            (grant.kwg_ifname, grant.kwg_local_ip, grant.kwg_peer_ip),
-            (
+            kwg: (grant.kwg_ifname, grant.kwg_local_ip, grant.kwg_peer_ip),
+            bulk_v3: (
                 grant.bulk_v3_allowed,
                 grant.bulk_v3_max_lanes,
                 grant.bulk_v3_session_ref,
             ),
-            key,
-            expected_host_key,
-            self.bulk_disabled.clone(),
-            self.bulk_v2_disabled.clone(),
-            self.bulk_v3_disabled.clone(),
-        )
-        .await
+        })
+    }
+
+    async fn dial_validated_grant(
+        &self,
+        validated: ValidatedGrant,
+        deferred_target: Option<&localclient::SshTarget>,
+    ) -> std::result::Result<ConnectedSftp, ConnectFailure> {
+        match validated {
+            ValidatedGrant::SuperadminBridge {
+                key,
+                public_openssh,
+                host_pubkey,
+                expected_host_key,
+                bridge,
+                ..
+            } => {
+                let (addr, bridge_guard) = crate::share_sshcmd::open_bridge_listener(
+                    &host_pubkey,
+                    bridge,
+                    &public_openssh,
+                    0,
+                )
+                .await
+                .map_err(ConnectFailure::Transient)?;
+                let conn = Self::establish_sftp_session(
+                    "127.0.0.1",
+                    addr.port(),
+                    None,
+                    (None, None, None),
+                    (false, None, None),
+                    key,
+                    expected_host_key,
+                    self.bulk_disabled.clone(),
+                    self.bulk_v2_disabled.clone(),
+                    self.bulk_v3_disabled.clone(),
+                )
+                .await
+                .map_err(|failure| match failure {
+                    ConnectFailure::Transient(e)
+                        if e.to_string().contains("request sftp subsystem")
+                            || e.to_string().contains("initialize SFTP session") =>
+                    {
+                        ConnectFailure::Fatal(anyhow!(
+                            "{} refused SFTP over the isolated superadmin bridge — upgrade the target MeshHarbor agent to 9.6.0+ ({e})",
+                            self.device
+                        ))
+                    }
+                    other => other,
+                })?;
+                Ok(conn.with_bridge_guard(bridge_guard))
+            }
+            ValidatedGrant::Overlay {
+                key,
+                expected_host_key,
+                address,
+                port,
+                kwg,
+                bulk_v3,
+            } => {
+                let socks_port = if let Some(target) = deferred_target {
+                    target.require_overlay_socks()
+                } else {
+                    localclient::overlay_socks_port().await
+                }
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if is_fatal_grant_error(&msg) {
+                        ConnectFailure::Fatal(e)
+                    } else {
+                        ConnectFailure::Transient(e)
+                    }
+                })?;
+
+                Self::establish_sftp_session(
+                    &address,
+                    port,
+                    socks_port,
+                    kwg,
+                    bulk_v3,
+                    key,
+                    expected_host_key,
+                    self.bulk_disabled.clone(),
+                    self.bulk_v2_disabled.clone(),
+                    self.bulk_v3_disabled.clone(),
+                )
+                .await
+            }
+        }
     }
 }
 
@@ -5456,6 +5629,9 @@ pub(crate) async fn open_extra_download_sessions<C: SftpConnector>(
     connector: &mut C,
     desired_total_streams: usize,
 ) -> Vec<ConnectedSftp> {
+    let desired_total_streams = connector
+        .max_sessions()
+        .map_or(desired_total_streams, |cap| desired_total_streams.min(cap));
     let extra_needed = desired_total_streams.saturating_sub(1);
     if extra_needed == 0 {
         return Vec::new();
@@ -12446,6 +12622,39 @@ pub(crate) mod tests {
                 .unwrap()
                 .state,
             meshharbor_node_core::transfer_v2::TransferState::Committed
+        );
+    }
+
+    #[tokio::test]
+    async fn open_extra_download_sessions_respects_max_sessions_cap() {
+        struct SingleSessionConnector {
+            connect_calls: usize,
+        }
+
+        #[async_trait]
+        impl SftpConnector for SingleSessionConnector {
+            fn supports_concurrent_extra(&self) -> bool {
+                false
+            }
+
+            fn max_sessions(&self) -> Option<usize> {
+                Some(1)
+            }
+
+            async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
+                self.connect_calls += 1;
+                Err(ConnectFailure::Fatal(anyhow!(
+                    "max_sessions(1) must prevent extra connect calls"
+                )))
+            }
+        }
+
+        let mut connector = SingleSessionConnector { connect_calls: 0 };
+        let extras = open_extra_download_sessions(&mut connector, 4).await;
+        assert!(extras.is_empty());
+        assert_eq!(
+            connector.connect_calls, 0,
+            "superadmin bridge single-session cap must never fall back to serial connect()"
         );
     }
 }

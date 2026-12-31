@@ -23,6 +23,19 @@ use meshharbor_db::sqlx::{self, types::Json};
 use meshharbor_id::{ObjectId, now_ms_truncated};
 use std::{collections::BTreeMap, future::Future, sync::Arc};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteScopeProof {
+    /// Short-lived staging proof used ONLY inside `handoff_issue` to verify
+    /// the target before `handoff_consume` promotes it to a cookie-backed row.
+    Staged { native_sid: ObjectId },
+    /// Per-target cookie-backed proofs parsed from
+    /// `__Secure-mh_remote_scope-<target_tid>-<target_aid>`.
+    Cookies {
+        by_target: Arc<BTreeMap<(ObjectId, ObjectId), String>>,
+        native_sid: Option<ObjectId>,
+    },
+}
+
 /// Never serialized to a controller frame or accepted as a caller-supplied ID.
 #[derive(Clone)]
 pub struct BrowserProof(
@@ -30,6 +43,7 @@ pub struct BrowserProof(
     Option<String>,
     Option<(ObjectId, i64)>,
     bool,
+    Option<RemoteScopeProof>,
 );
 impl BrowserProof {
     /// Compare only the original platform confirmation and home pairing.
@@ -45,6 +59,47 @@ impl BrowserProof {
             && self.1.is_some() && self.1 == other.1
             && self.0.contains_key(&home)
             && self.0.get(&home) == other.0.get(&home)
+    }
+
+    /// Attach the authenticated request's `native_sid` to cookie-backed
+    /// target-scoped remote proofs. Does NOT touch platform confirmation slots.
+    pub fn with_native_sid(mut self, native_sid: Option<ObjectId>) -> Self {
+        if let Some(RemoteScopeProof::Cookies {
+            native_sid: ref mut sid,
+            ..
+        }) = self.4
+        {
+            *sid = native_sid;
+        }
+        self
+    }
+
+    /// Compare two proofs for identical target-scoped remote handoff lineage
+    /// for `(target_tid, target_aid)` so opening another target tab never
+    /// breaks rejoin for an existing session.
+    pub fn same_remote_scope(
+        &self,
+        other: &Self,
+        target_tid: ObjectId,
+        target_aid: ObjectId,
+    ) -> bool {
+        let (
+            Some(RemoteScopeProof::Cookies {
+                by_target: a_map,
+                native_sid: a_sid,
+            }),
+            Some(RemoteScopeProof::Cookies {
+                by_target: b_map,
+                native_sid: b_sid,
+            }),
+        ) = (&self.4, &other.4)
+        else {
+            return false;
+        };
+        a_sid.is_some()
+            && a_sid == b_sid
+            && a_map.get(&(target_tid, target_aid)).is_some()
+            && a_map.get(&(target_tid, target_aid)) == b_map.get(&(target_tid, target_aid))
     }
 }
 
@@ -66,6 +121,44 @@ pub fn browser_for_token(tid: ObjectId, token: &str) -> BrowserProof {
         None,
         None,
         false,
+        None,
+    )
+}
+
+/// Proof used strictly inside `handoff_issue` to verify a target-scoped remote
+/// desktop handoff staged during fresh `pairing_code` redemption.
+pub fn browser_for_remote_handoff_stage(
+    tid: ObjectId,
+    token: &str,
+    native_sid: ObjectId,
+) -> BrowserProof {
+    BrowserProof(
+        Arc::new([(tid, pairing::digest(token))].into()),
+        None,
+        None,
+        false,
+        Some(RemoteScopeProof::Staged { native_sid }),
+    )
+}
+
+/// Proof carrying a base pairing token and optional promoted target-scoped
+/// remote cookie token bound to `(target_tid, target_aid, native_sid)`.
+pub fn browser_for_token_with_remote_scope(
+    tid: ObjectId,
+    token: &str,
+    scope: Option<(ObjectId, ObjectId, &str)>,
+    native_sid: Option<ObjectId>,
+) -> BrowserProof {
+    let remote_scope = scope.map(|(target_tid, target_aid, raw)| RemoteScopeProof::Cookies {
+        by_target: Arc::new([((target_tid, target_aid), pairing::digest(raw))].into()),
+        native_sid,
+    });
+    BrowserProof(
+        Arc::new([(tid, pairing::digest(token))].into()),
+        None,
+        None,
+        false,
+        remote_scope,
     )
 }
 
@@ -111,21 +204,23 @@ pub fn trusted_workspace_browser(
         return None;
     }
     let expiry = chrono::Utc::now().timestamp() + platform::TRUSTED_WORKSPACE_SECONDS;
-    let (pairings, platform_cookie) = match existing {
-        Some(BrowserProof(p, c, _, _)) => (p, c),
-        None => (Arc::new(BTreeMap::new()), None),
+    let (pairings, platform_cookie, remote_scope) = match existing {
+        Some(BrowserProof(p, c, _, _, rs)) => (p, c, rs),
+        None => (Arc::new(BTreeMap::new()), None, None),
     };
     Some(BrowserProof(
         pairings,
         platform_cookie,
         Some((actor, expiry)),
         true,
+        remote_scope,
     ))
 }
 
 pub fn browser_from_headers(headers: &axum::http::HeaderMap) -> Option<BrowserProof> {
     let mut proofs = BTreeMap::new();
     let mut platform_cookie = None;
+    let mut remote_scope_cookies = BTreeMap::new();
     for raw in headers.get_all(axum::http::header::COOKIE) {
         for field in raw.to_str().ok()?.split(';') {
             let Some((name, value)) = field.trim().split_once('=') else {
@@ -135,6 +230,31 @@ pub fn browser_from_headers(headers: &axum::http::HeaderMap) -> Option<BrowserPr
                 if value.len() != 64
                     || !value.bytes().all(|c| c.is_ascii_hexdigit())
                     || platform_cookie.replace(pairing::digest(value)).is_some()
+                {
+                    return None;
+                }
+                continue;
+            }
+            if let Some(suffix) = name.strip_prefix(pairing::REMOTE_SCOPE_COOKIE_PREFIX) {
+                let Some((tid_str, aid_str)) = suffix.split_once('-') else {
+                    continue;
+                };
+                let (Ok(target_tid), Ok(target_aid)) =
+                    (ObjectId::parse_str(tid_str), ObjectId::parse_str(aid_str))
+                else {
+                    continue;
+                };
+                if tid_str != target_tid.to_hex()
+                    || aid_str != target_aid.to_hex()
+                    || value.len() != 64
+                    || !value.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    continue;
+                }
+                // Refuse duplicate cookies for the same `(target_tid, target_aid)`.
+                if remote_scope_cookies
+                    .insert((target_tid, target_aid), pairing::digest(value))
+                    .is_some()
                 {
                     return None;
                 }
@@ -158,7 +278,19 @@ pub fn browser_from_headers(headers: &axum::http::HeaderMap) -> Option<BrowserPr
             }
         }
     }
-    (!proofs.is_empty()).then(|| BrowserProof(Arc::new(proofs), platform_cookie, None, false))
+    let remote_scope = (!remote_scope_cookies.is_empty()).then(|| RemoteScopeProof::Cookies {
+        by_target: Arc::new(remote_scope_cookies),
+        native_sid: None,
+    });
+    (!proofs.is_empty()).then(|| {
+        BrowserProof(
+            Arc::new(proofs),
+            platform_cookie,
+            None,
+            false,
+            remote_scope,
+        )
+    })
 }
 
 fn current_digest(tid: ObjectId) -> Option<String> {
@@ -172,12 +304,15 @@ pub async fn scope_browser(
 ) -> axum::response::Response {
     use crate::extractors::auth::VerifiedClaims;
     use axum::response::IntoResponse;
-    let mut browser = browser_from_headers(req.headers());
-    let actor = req
+    let user_claims = req
         .extensions()
         .get::<VerifiedClaims>()
-        .and_then(VerifiedClaims::user_claims)
-        .and_then(|claims| ObjectId::parse_str(&claims.sub).ok());
+        .and_then(VerifiedClaims::user_claims);
+    let actor = user_claims.and_then(|claims| ObjectId::parse_str(&claims.sub).ok());
+    let native_sid = user_claims
+        .and_then(|claims| claims.native_sid.as_deref())
+        .and_then(|sid| ObjectId::parse_str(sid).ok());
+    let mut browser = browser_from_headers(req.headers()).map(|b| b.with_native_sid(native_sid));
     if let Some(uid) = actor
         && let Some(trusted) = trusted_workspace_browser(&core, req.headers(), uid, browser.clone())
     {
@@ -265,6 +400,19 @@ async fn live_source_checked(
     let contained = crate::containment::is_agent_contained(core, source, now_ms_truncated())
         .await?;
     Ok(!contained)
+}
+
+async fn has_active_or_pending_invite_checked(
+    core: &Core,
+    agent_id: ObjectId,
+) -> Result<bool, ApiError> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM device_invites WHERE agent_id = $1 AND (state = 'enrolled' OR removal_pending))",
+    )
+    .bind(agent_id)
+    .fetch_one(core.db.pool())
+    .await
+    .map_err(unavailable)
 }
 
 async fn live_source(core: &Core, tid: ObjectId, actor: ObjectId, source: ObjectId) -> bool {
@@ -446,6 +594,7 @@ pub async fn reconstruct_http_origin_for_dispatch(
                 platform_digest,
                 platform_claim,
                 false,
+                None,
             );
             (Some(browser), None)
         }
@@ -457,6 +606,7 @@ pub async fn reconstruct_http_origin_for_dispatch(
                     None,
                     Some((actor, expiry)),
                     true,
+                    None,
                 );
                 (Some(browser), None)
             } else {
@@ -694,6 +844,62 @@ async fn check_checked(
             .await?
             .map_or(1, |(rev, _)| rev);
         return Ok(Access::allow_all(revision));
+    }
+    // Unmanaged deployment cross-tenant superadmin management device check:
+    // evaluate capability strictly from the origin management device's own
+    // `management_grants` row (never falling open to `Access::LEGACY` across orgs).
+    if core.settings.auth.management_domain.is_none()
+        && shared_by.is_none()
+        && let Some(source) = origin
+    {
+        let origin_tid: Option<ObjectId> = sqlx::query_scalar(
+            "SELECT tenant_id FROM agents WHERE id = $1 AND owner_user_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(source)
+        .bind(actor)
+        .fetch_optional(core.db.pool())
+        .await
+        .map_err(unavailable)?;
+        if let Some(origin_tid) = origin_tid
+            && origin_tid != tid
+        {
+            let Some(proof) =
+                platform::superadmin_management_device_checked(core, actor, origin_tid, source)
+                    .await?
+            else {
+                return Ok(Access::deny(-1));
+            };
+            let target_tenant_active = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM tenants WHERE id = $1 AND deleted_at IS NULL AND NOT is_archived)",
+            )
+            .bind(tid)
+            .fetch_one(core.db.pool())
+            .await
+            .map_err(unavailable)?;
+            if !target_tenant_active {
+                return Ok(Access::deny(proof.policy_revision));
+            }
+            if let Some(id) = target {
+                let target_live = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL AND status <> 'quarantined')",
+                )
+                .bind(id)
+                .bind(tid)
+                .fetch_one(core.db.pool())
+                .await
+                .map_err(unavailable)?;
+                if !target_live {
+                    return Ok(Access::deny(proof.policy_revision));
+                }
+            }
+            let Some((rev, policy)) = load(core, origin_tid).await? else {
+                return Ok(Access::deny(-1));
+            };
+            if rev != proof.policy_revision || rev <= 0 {
+                return Ok(Access::deny(-1));
+            }
+            return Ok(policy.decide(actor, source, None, rev, |_, _| {}));
+        }
     }
     let Ok(link) = domain::link(core, tid, actor, shared_by) else {
         return Ok(Access::deny(-1));

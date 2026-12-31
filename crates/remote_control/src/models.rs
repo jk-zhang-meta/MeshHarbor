@@ -3538,6 +3538,22 @@ pub struct VisibleDeviceRow {
     pub gpu_server: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_outdated: bool,
+    /// True when this row belongs to another organization visible only to a
+    /// verified superadmin management device. Overlay fields are always blanked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_cross_tenant: bool,
+    /// Target organization ID (24-hex) for cross-tenant superadmin rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Target organization display name for cross-tenant superadmin rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_name: Option<String>,
+    /// Target device owner's username for cross-tenant superadmin rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
+    /// Target device owner's display name for cross-tenant superadmin rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
 }
 
 /// The page `GET /api/agent/self/devices` answers with.
@@ -3576,6 +3592,10 @@ pub struct VisibleDevicesPage {
     /// Pre-pagination fleet facet counts across visible devices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facets: Option<DeviceListFacets>,
+    /// Display-only hint: true when the calling device passed server-side
+    /// superadmin management-device attestation. Never trusted for auth.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superadmin_device: bool,
 }
 
 #[cfg(test)]
@@ -3628,6 +3648,11 @@ mod visible_device_tests {
             is_relay: false,
             gpu_server: false,
             is_outdated: false,
+            is_cross_tenant: false,
+            tenant_id: None,
+            tenant_name: None,
+            owner_username: None,
+            owner_display_name: None,
         }
     }
 
@@ -3737,6 +3762,7 @@ mod visible_device_tests {
             self_node_id: Some("76543210fedcba9876543210".into()),
             org_name: Some("Example Org".into()),
             facets: None,
+            superadmin_device: false,
         };
         let text = serde_json::to_string(&page).unwrap();
         let back: VisibleDevicesPage = serde_json::from_str(&text).unwrap();

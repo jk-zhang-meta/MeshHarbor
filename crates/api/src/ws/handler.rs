@@ -181,7 +181,12 @@ async fn ws_upgrade_user(
         return err.into_response();
     }
 
-    let mut browser = meshharbor_core::grants::browser_from_headers(&headers);
+    let native_sid = claims
+        .native_sid
+        .as_deref()
+        .and_then(|s| ObjectId::parse_str(s).ok());
+    let mut browser = meshharbor_core::grants::browser_from_headers(&headers)
+        .map(|b| b.with_native_sid(native_sid));
     if let Some(trusted) = meshharbor_core::grants::trusted_workspace_browser(
         &state.core,
         &headers,
@@ -206,16 +211,33 @@ async fn ws_upgrade_user(
     // membership — but it would poison the co-location guarantee).
     if let Some(t) = &tid {
         let tenant_ok = match ObjectId::parse_str(t) {
-            Ok(tenant_oid) => meshharbor_core::grants::with_browser(
-                browser.clone(),
-                meshharbor_core::guards::require_member_or_platform_admin(
-                    &state.core,
-                    tenant_oid,
-                    user_id,
-                ),
-            )
-            .await
-            .is_ok(),
+            Ok(tenant_oid) => {
+                let member_or_admin = meshharbor_core::grants::with_browser(
+                    browser.clone(),
+                    meshharbor_core::guards::require_member_or_platform_admin(
+                        &state.core,
+                        tenant_oid,
+                        user_id,
+                    ),
+                )
+                .await
+                .is_ok();
+                if member_or_admin {
+                    true
+                } else {
+                    meshharbor_core::grants::with_browser(
+                        browser.clone(),
+                        meshharbor_core::grants::pairing::has_live_remote_scope_for_tenant(
+                            &state.core,
+                            user_id,
+                            native_sid,
+                            tenant_oid,
+                        ),
+                    )
+                    .await
+                    .unwrap_or(false)
+                }
+            }
             Err(_) => false,
         };
         if !tenant_ok {

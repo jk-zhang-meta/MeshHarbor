@@ -2054,27 +2054,54 @@ pub async fn get_agent(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
-    let is_padmin =
-        meshharbor_core::grants::platform::operator(&state.core, auth.user_id, None).await;
-    meshharbor_core::guards::require_member_or_active_admin(
+    let remote_scope = meshharbor_core::grants::pairing::verify_remote_scope(
         &state.core,
-        tid,
         auth.user_id,
-        is_padmin,
+        tid,
+        aid,
     )
     .await?;
 
-    // LIVE: cross-tenant fallback strictly for trusted_superadmin_home; rejects
-    // non-superadmin callers on Guest devices.
-    let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
-        &state.core,
-        &state.agents,
-        tid,
-        aid,
-        auth.user_id,
-        true,
-    )
-    .await?;
+    let agent = if remote_scope.is_some() {
+        let tenant = state.tenants.find_by_id(tid).await.map_err(|_| {
+            ApiError::Forbidden("Device access denied".to_string())
+        })?;
+        if tenant.deleted_at.is_some() || tenant.is_archived {
+            return Err(ApiError::Forbidden("Organization is unavailable".to_string()));
+        }
+        let agent = state
+            .agents
+            .find_live_in_tenant(tid, aid)
+            .await
+            .map_err(|_| ApiError::NotFound("Agent not found".to_string()))?;
+        if agent.status == AgentStatus::Quarantined {
+            return Err(ApiError::Forbidden("Device is quarantined".to_string()));
+        }
+        agent
+    } else {
+        let is_padmin =
+            meshharbor_core::grants::platform::operator(&state.core, auth.user_id, None).await;
+        meshharbor_core::guards::require_member_or_active_admin(
+            &state.core,
+            tid,
+            auth.user_id,
+            is_padmin,
+        )
+        .await?;
+
+        // LIVE: cross-tenant fallback strictly for trusted_superadmin_home; rejects
+        // non-superadmin callers on Guest devices.
+        let (agent, _) = meshharbor_core::guards::load_live_agent_for_caller_opts(
+            &state.core,
+            &state.agents,
+            tid,
+            aid,
+            auth.user_id,
+            true,
+        )
+        .await?;
+        agent
+    };
     let zones = load_tenant_zones(&state, agent.tenant_id).await;
     let redis_fresh = agent_presence_batch(&state, std::slice::from_ref(&agent)).await;
     let fresh = agent.id.map(|i| redis_fresh.contains(&i)).unwrap_or(false);

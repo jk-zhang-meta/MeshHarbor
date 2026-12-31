@@ -1189,6 +1189,7 @@ impl DaemonState {
             self_node_id: None,
             org_name: None,
             facets: None,
+            superadmin_device: false,
         }
     }
 
@@ -1525,6 +1526,7 @@ impl DaemonState {
             self_node_id: None,
             org_name: None,
             facets: None,
+            superadmin_device: false,
         })
     }
 
@@ -3856,6 +3858,26 @@ impl LocalApiState for DaemonState {
         two_factor_code: Option<&str>,
         supports_shared_bridge: bool,
     ) -> Response {
+        self.ssh_session_for_user(
+            node,
+            public_key,
+            session_secs,
+            two_factor_code,
+            supports_shared_bridge,
+            None,
+        )
+        .await
+    }
+
+    async fn ssh_session_for_user(
+        &self,
+        node: &str,
+        public_key: &str,
+        session_secs: u64,
+        two_factor_code: Option<&str>,
+        supports_shared_bridge: bool,
+        requested_account: Option<&str>,
+    ) -> Response {
         if self.is_receive_only() {
             return tunnel_core::localapi::receive_only_refused();
         }
@@ -3896,6 +3918,10 @@ impl LocalApiState for DaemonState {
                 public_key: public_key.to_string(),
                 session_secs,
                 supports_shared_bridge,
+                requested_account: requested_account
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 // A person's request: no agent session's ticket (FR-90 P3-8).
             })
             .await
@@ -4148,6 +4174,7 @@ impl LocalApiState for DaemonState {
             os: query.os.clone(),
             role: query.role.clone(),
             tag: query.tag.clone(),
+            scope: query.scope.clone(),
         };
         crate::person_socket::or_machine_view(own, req, self.is_receive_only()).await
     }
@@ -15682,6 +15709,7 @@ mod tests {
                 session_secs: 60,
                 two_factor_code: None,
                 supports_shared_bridge: true,
+                requested_account: None,
             })
             .unwrap();
             let (serve_res, client_res) = tokio::join!(

@@ -107,6 +107,176 @@ pub async fn revalidate_trusted_superadmin(core: &Core, actor: ObjectId) -> bool
     .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuperadminDeviceProof {
+    pub home_tenant_id: ObjectId,
+    pub policy_revision: i64,
+}
+
+/// Pure decision inputs for [`superadmin_management_device_checked`] so the
+/// full managed + unmanaged positive/negative authorization matrix is locked
+/// by deterministic unit tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SuperadminDeviceInputs {
+    pub managed_domain: bool,
+    pub actor_is_platform_admin: bool,
+    pub configured_admin_home: Option<ObjectId>,
+    pub origin_tenant_id: ObjectId,
+    pub pinned_in_domain: bool,
+    pub policy_revision: Option<i64>,
+    pub can_pair: bool,
+    pub allows_manage: bool,
+    pub live_source: bool,
+    pub tenant_active_owned_by_actor: bool,
+    pub has_active_or_pending_invite: bool,
+    pub user_admitted: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn decide_superadmin_management_device(
+    i: SuperadminDeviceInputs,
+) -> Option<SuperadminDeviceProof> {
+    if !i.user_admitted
+        || i.has_active_or_pending_invite
+        || !i.live_source
+        || !i.tenant_active_owned_by_actor
+        || !i.can_pair
+        || !i.allows_manage
+    {
+        return None;
+    }
+    let revision = i.policy_revision.filter(|&r| r > 0)?;
+    if i.managed_domain {
+        let home = i.configured_admin_home?;
+        if i.origin_tenant_id != home || !i.pinned_in_domain {
+            return None;
+        }
+        Some(SuperadminDeviceProof {
+            home_tenant_id: home,
+            policy_revision: revision,
+        })
+    } else {
+        // Unmanaged deployment fails closed unless actor is in `platform_admins`
+        // AND explicitly backed by a `management_grants` row (`revision > 0`),
+        // `can_pair`, `Capability::Manage`, live source, active owned tenant,
+        // no active/pending invites, and active user admission.
+        if !i.actor_is_platform_admin {
+            return None;
+        }
+        Some(SuperadminDeviceProof {
+            home_tenant_id: i.origin_tenant_id,
+            policy_revision: revision,
+        })
+    }
+}
+
+async fn user_admitted_checked(core: &Core, actor: ObjectId) -> Result<bool, ApiError> {
+    match crate::admission::authorize_user_id(core, actor, None).await {
+        Ok(()) => {}
+        Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_) | ApiError::NotFound(_)) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    }
+    let facts = match core
+        .control_cache
+        .user_admission
+        .get_or_load(&actor, || async { core.users.find_admission_facts(actor).await })
+        .await
+    {
+        Ok(f) => f,
+        Err(meshharbor_services::dao::base::DaoError::NotFound) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(crate::admission::require_user_facts(
+        core,
+        facts.id,
+        facts.account_approval.state,
+        facts.deleted_at.is_some(),
+        facts.account_approval.revision,
+        None,
+    )
+    .is_ok())
+}
+
+/// Canonical fail-closed server-side attestation proving that
+/// `(actor, origin_tenant_id, origin_agent_id)` — derived strictly from a
+/// verified Agent JWT / live `agents` row — is an authorized Superadmin
+/// Management Device.
+///
+/// Proves *Superadmin Management Device identity*, NOT every operation blindly:
+/// callers must still verify the operation-specific `Capability`, target
+/// liveness, and origin `can_originate` where required.
+pub async fn superadmin_management_device_checked(
+    core: &Core,
+    actor: ObjectId,
+    origin_tenant_id: ObjectId,
+    origin_agent_id: ObjectId,
+) -> Result<Option<SuperadminDeviceProof>, ApiError> {
+    if !user_admitted_checked(core, actor).await? {
+        return Ok(None);
+    }
+    if has_active_or_pending_invite_checked(core, origin_agent_id).await? {
+        return Ok(None);
+    }
+    if core.settings.auth.management_domain.is_some() {
+        let home = match domain::administrator(core, actor) {
+            Ok(Some(h)) => h,
+            Ok(None) | Err(ApiError::Forbidden(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if origin_tenant_id != home {
+            return Ok(None);
+        }
+        let Some((device, revision)) =
+            manager_checked(core, home, actor, Some(origin_agent_id)).await?
+        else {
+            return Ok(None);
+        };
+        if device != origin_agent_id || revision <= 0 {
+            return Ok(None);
+        }
+        return Ok(Some(SuperadminDeviceProof {
+            home_tenant_id: home,
+            policy_revision: revision,
+        }));
+    }
+
+    // Unmanaged deployment (`management_domain.is_none()`): fail closed by
+    // default — NEVER elevate arbitrary permanent devices just because their
+    // owner is listed in `platform_admins`.
+    if !core.platform_admins.contains(&actor) {
+        return Ok(None);
+    }
+    let Some((revision, policy)) = load(core, origin_tenant_id).await? else {
+        return Ok(None);
+    };
+    if revision <= 0
+        || !policy.can_pair(actor, origin_agent_id)
+        || !policy
+            .decide(actor, origin_agent_id, None, revision, |_, _| {})
+            .allows(Capability::Manage)
+    {
+        return Ok(None);
+    }
+    if !live_source_checked(core, origin_tenant_id, actor, origin_agent_id).await? {
+        return Ok(None);
+    }
+    let tenant_valid = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL AND NOT is_archived)",
+    )
+    .bind(origin_tenant_id)
+    .bind(actor)
+    .fetch_one(core.db.pool())
+    .await
+    .map_err(unavailable)?;
+    Ok(tenant_valid.then_some(SuperadminDeviceProof {
+        home_tenant_id: origin_tenant_id,
+        policy_revision: revision,
+    }))
+}
+
 async fn manager_checked(
     core: &Core,
     home: ObjectId,
@@ -116,6 +286,9 @@ async fn manager_checked(
     let Some((revision, policy)) = load(core, home).await? else {
         return Ok(None);
     };
+    if revision <= 0 {
+        return Ok(None);
+    }
     let device = match source {
         Some(id) => id,
         None => match pairing::resolve_checked(core, home, actor, revision).await? {
@@ -129,6 +302,7 @@ async fn manager_checked(
             .decide(actor, device, None, revision, |_, _| {})
             .allows(Capability::Manage)
         || !live_source_checked(core, home, actor, device).await?
+        || has_active_or_pending_invite_checked(core, device).await?
     {
         return Ok(None);
     }
@@ -328,6 +502,25 @@ pub async fn watchdog_active(core: &Core, actor: ObjectId) -> bool {
 /// calls cannot select a device by supplying a field in the request body.
 pub async fn operator(core: &Core, actor: ObjectId, origin: Option<ObjectId>) -> bool {
     if core.settings.auth.management_domain.is_none() {
+        if let Some(source) = origin {
+            let origin_tid: Option<ObjectId> = sqlx::query_scalar(
+                "SELECT tenant_id FROM agents WHERE id = $1 AND owner_user_id = $2 AND deleted_at IS NULL",
+            )
+            .bind(source)
+            .bind(actor)
+            .fetch_optional(core.db.pool())
+            .await
+            .ok()
+            .flatten();
+            let Some(origin_tid) = origin_tid else {
+                return false;
+            };
+            return superadmin_management_device_checked(core, actor, origin_tid, source)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+        }
         return crate::guards::is_platform_admin(core, actor);
     }
     let Some(source) = origin else {
@@ -383,6 +576,7 @@ pub(super) async fn restore_checked(
             None,
             Some((actor, chrono::Utc::now().timestamp() + 60)),
             true,
+            None,
         )));
     }
     if let Some(rest) = value.strip_prefix("platform:") {
@@ -394,6 +588,7 @@ pub(super) async fn restore_checked(
             Some(second.to_string()),
             None,
             false,
+            None,
         );
         match activate(core, actor, Some(proof)).await {
             Ok(p) => Ok(Some(p)),
@@ -406,6 +601,7 @@ pub(super) async fn restore_checked(
             None,
             None,
             false,
+            None,
         )))
     }
 }
@@ -497,7 +693,13 @@ mod tests {
         let other = ObjectId::new();
         let expired = chrono::Utc::now().timestamp() - 3600;
 
-        let aged_trusted = BrowserProof(Arc::new(BTreeMap::new()), None, Some((admin, expired)), true);
+        let aged_trusted = BrowserProof(
+            Arc::new(BTreeMap::new()),
+            None,
+            Some((admin, expired)),
+            true,
+            None,
+        );
         with_browser(Some(aged_trusted), async {
             assert!(
                 active_for(admin),
@@ -510,8 +712,13 @@ mod tests {
         })
         .await;
 
-        let expired_standard =
-            BrowserProof(Arc::new(BTreeMap::new()), None, Some((admin, expired)), false);
+        let expired_standard = BrowserProof(
+            Arc::new(BTreeMap::new()),
+            None,
+            Some((admin, expired)),
+            false,
+            None,
+        );
         with_browser(Some(expired_standard), async {
             assert!(
                 !active_for(admin),
@@ -519,5 +726,176 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn superadmin_management_device_matrix_managed_and_unmanaged() {
+        let home = ObjectId::new();
+        let secondary = ObjectId::new();
+        let base_managed = SuperadminDeviceInputs {
+            managed_domain: true,
+            actor_is_platform_admin: true,
+            configured_admin_home: Some(home),
+            origin_tenant_id: home,
+            pinned_in_domain: true,
+            policy_revision: Some(4),
+            can_pair: true,
+            allows_manage: true,
+            live_source: true,
+            tenant_active_owned_by_actor: true,
+            has_active_or_pending_invite: false,
+            user_admitted: true,
+        };
+        // Managed positive case: pinned superadmin management device in home tenant.
+        assert_eq!(
+            decide_superadmin_management_device(base_managed),
+            Some(SuperadminDeviceProof {
+                home_tenant_id: home,
+                policy_revision: 4,
+            })
+        );
+
+        // Managed negative cases: every invariant must fail closed!
+        let negatives: &[(&str, SuperadminDeviceInputs)] = &[
+            (
+                "non-management device of superadmin (unpinned)",
+                SuperadminDeviceInputs {
+                    pinned_in_domain: false,
+                    ..base_managed
+                },
+            ),
+            (
+                "other user's management device (not configured administrator)",
+                SuperadminDeviceInputs {
+                    configured_admin_home: None,
+                    ..base_managed
+                },
+            ),
+            (
+                "secondary-org enrollment elevation blocked",
+                SuperadminDeviceInputs {
+                    origin_tenant_id: secondary,
+                    ..base_managed
+                },
+            ),
+            (
+                "revision == 0 blocked",
+                SuperadminDeviceInputs {
+                    policy_revision: Some(0),
+                    ..base_managed
+                },
+            ),
+            (
+                "missing management_grants row blocked",
+                SuperadminDeviceInputs {
+                    policy_revision: None,
+                    ..base_managed
+                },
+            ),
+            (
+                "can_pair == false blocked",
+                SuperadminDeviceInputs {
+                    can_pair: false,
+                    ..base_managed
+                },
+            ),
+            (
+                "missing Capability::Manage blocked",
+                SuperadminDeviceInputs {
+                    allows_manage: false,
+                    ..base_managed
+                },
+            ),
+            (
+                "non-live / contained / guest / ephemeral source blocked",
+                SuperadminDeviceInputs {
+                    live_source: false,
+                    ..base_managed
+                },
+            ),
+            (
+                "archived / non-owned tenant blocked",
+                SuperadminDeviceInputs {
+                    tenant_active_owned_by_actor: false,
+                    ..base_managed
+                },
+            ),
+            (
+                "active or pending device invite blocked",
+                SuperadminDeviceInputs {
+                    has_active_or_pending_invite: true,
+                    ..base_managed
+                },
+            ),
+            (
+                "suspended / unadmitted user blocked",
+                SuperadminDeviceInputs {
+                    user_admitted: false,
+                    ..base_managed
+                },
+            ),
+        ];
+        for (label, case) in negatives {
+            assert_eq!(
+                decide_superadmin_management_device(*case),
+                None,
+                "managed negative case must fail closed: {label}"
+            );
+        }
+
+        // Unmanaged deployment: fails closed without explicit management_grants row,
+        // non-platform-admin, revision<=0, or missing can_pair/Manage.
+        let base_unmanaged = SuperadminDeviceInputs {
+            managed_domain: false,
+            configured_admin_home: None,
+            pinned_in_domain: false,
+            origin_tenant_id: home,
+            ..base_managed
+        };
+        assert_eq!(
+            decide_superadmin_management_device(base_unmanaged),
+            Some(SuperadminDeviceProof {
+                home_tenant_id: home,
+                policy_revision: 4,
+            })
+        );
+        assert_eq!(
+            decide_superadmin_management_device(SuperadminDeviceInputs {
+                policy_revision: None,
+                ..base_unmanaged
+            }),
+            None,
+            "unmanaged without management_grants must fail closed"
+        );
+        assert_eq!(
+            decide_superadmin_management_device(SuperadminDeviceInputs {
+                policy_revision: Some(0),
+                ..base_unmanaged
+            }),
+            None,
+            "unmanaged with revision 0 must fail closed"
+        );
+        assert_eq!(
+            decide_superadmin_management_device(SuperadminDeviceInputs {
+                actor_is_platform_admin: false,
+                ..base_unmanaged
+            }),
+            None,
+            "unmanaged non-platform-admin must fail closed"
+        );
+        assert_eq!(
+            decide_superadmin_management_device(SuperadminDeviceInputs {
+                can_pair: false,
+                ..base_unmanaged
+            }),
+            None
+        );
+        assert_eq!(
+            decide_superadmin_management_device(SuperadminDeviceInputs {
+                allows_manage: false,
+                ..base_unmanaged
+            }),
+            None
+        );
     }
 }

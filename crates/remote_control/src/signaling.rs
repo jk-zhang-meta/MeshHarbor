@@ -1235,6 +1235,10 @@ pub enum ClientMsg {
         /// instead of handing back a bridge payload they would silently drop.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_shared_bridge: bool,
+        /// Optional target SSH OS username (`mh ssh alice@device`), validated
+        /// server-side before minting a Superadmin SSH/SFTP bridge ticket.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_account: Option<String>,
     },
 
     /// FR-85 P3 — the device reports one thing that happened to a REMOTE
@@ -3535,29 +3539,57 @@ pub struct SharedSshSetup {
     pub session_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_context: Option<ReturnContext>,
+    /// Server-attested superadmin override (Rule 8). Never accepted from
+    /// `ClientMsg` or offline P2P; never overrides `cfg.protected`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superadmin_override: bool,
+    /// Server-attested permission to open SFTP (`sftp` / `mh-sftp@meshharbor.net`)
+    /// over a superadmin bridge stream. Always `false` for share-grant streams.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_file_transfer: bool,
 }
 
-/// Scoped single-device shared SSH WebSocket bridge authorization returned on
-/// [`ServerMsg::SshResponse`] when `mh ssh <device>` resolves to a live
-/// cross-account share instead of a same-organization overlay device.
+/// Discriminator for isolated single-device SSH WebSocket bridges.
+/// Clients construct server-origin-relative WS URLs strictly from this typed enum.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SshBridgeKind {
+    /// Cross-account device share bridge (`/api/device-shares/{share_id}/ssh/ws`).
+    #[default]
+    Share,
+    /// Isolated cross-tenant superadmin management-device SSH/SFTP bridge
+    /// (`/api/superadmin/devices/{device_id}/ssh/ws?tid={target_tenant_id}&...`).
+    Superadmin,
+}
+
+/// Scoped single-device SSH WebSocket bridge authorization returned on
+/// [`ServerMsg::SshResponse`] when `mh ssh`/`mh cp` resolves to a live
+/// cross-account share or a cross-tenant superadmin management-device target.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedSshBridgeInfo {
-    /// Active `device_share_grants` ID (24-hex ObjectId).
+    /// Which bridge endpoint to dial (`share` default for back-compat).
+    #[serde(default)]
+    pub kind: SshBridgeKind,
+    /// Active `device_share_grants` ID (for `Share`) or empty/session id (for `Superadmin`).
     pub share_id: String,
     /// Target device's agent ID (24-hex ObjectId).
     pub device_id: String,
-    /// The authorized OS login account on the shared device (e.g. `root`).
+    /// Target tenant ID (24-hex ObjectId) for `Superadmin` bridge routing (`?tid=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tenant_id: Option<String>,
+    /// The authorized OS login account on the target device (empty for daemon default).
     pub account: String,
-    /// Single-use, short-lived, key-bound bearer ticket for
-    /// `GET /api/device-shares/{share_id}/ssh/ws`.
+    /// Single-use, short-lived, key-bound bearer ticket for the bridge WS route.
     pub token: String,
 }
 
 impl std::fmt::Debug for SharedSshBridgeInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedSshBridgeInfo")
+            .field("kind", &self.kind)
             .field("share_id", &self.share_id)
             .field("device_id", &self.device_id)
+            .field("target_tenant_id", &self.target_tenant_id)
             .field("account", &self.account)
             .field("token", &"[redacted]")
             .finish()
@@ -3850,6 +3882,11 @@ pub enum ServerMsg {
         /// the server authorizes takeover via `ServerMsg::AdminTakeover`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         silent_monitor: bool,
+        /// Server-attested superadmin remote desktop override (never client-settable).
+        /// On target `meshharbord`, bypasses `two_factor` and local consent prompt
+        /// ONLY when `!cfg.protected` and the host enrollment is active.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        superadmin_override: bool,
     },
 
     /// 0.5.0 — Server-authorized admin takeover toggle sent ONLY over the
@@ -4378,6 +4415,10 @@ pub enum ServerMsg {
         /// Request expiry timestamp (unix ms) for node-side expiry enforcement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at_unix_ms: Option<u64>,
+        /// Server-attested superadmin override (Rule 8). Never accepted from
+        /// `ClientMsg` or offline P2P; never overrides `cfg.protected`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        superadmin_override: bool,
     },
 
     /// Kill an in-flight [`Self::RpcExec`] and its whole process tree. The
@@ -4467,6 +4508,10 @@ pub enum ServerMsg {
         /// `<=30s` opening / `<=15s` active lease bounds. Absent defaults to `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bulk_v3_grant: Option<BulkV3Grant>,
+        /// Server-attested superadmin override (Rule 8). Never accepted from
+        /// `ClientMsg` or offline P2P; never overrides `cfg.protected`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        superadmin_override: bool,
     },
 
     /// A hint only. The receiving agent re-reads its own pending work and
@@ -8388,6 +8433,7 @@ mod tests {
             initial_resolution: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         let off = serde_json::to_string(&req(false)).unwrap();
         assert!(
@@ -8441,6 +8487,7 @@ mod tests {
             initial_resolution: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         let none = serde_json::to_string(&req(None)).unwrap();
         assert!(!none.contains("session_policy"), "{none}");
@@ -8541,6 +8588,7 @@ mod tests {
             initial_resolution: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         let none = serde_json::to_string(&req(None)).unwrap();
         assert!(!none.contains("idle_secs"), "{none}");
@@ -8629,6 +8677,7 @@ mod tests {
             initial_resolution: None,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
         let none = serde_json::to_string(&req(None)).unwrap();
         assert!(!none.contains("lock_on_end"), "{none}");
@@ -8730,6 +8779,7 @@ mod tests {
             initial_resolution,
             continues: None,
             silent_monitor: false,
+            superadmin_override: false,
         };
 
         // 1. Omitted when None, and deserializes as None when absent on the wire.
@@ -10629,6 +10679,7 @@ mod tests {
             env_bindings: None,
             issued_at_unix_ms: None,
             expires_at_unix_ms: None,
+            superadmin_override: false,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:rpc.exec""#));

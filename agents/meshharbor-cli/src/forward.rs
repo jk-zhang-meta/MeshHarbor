@@ -734,28 +734,58 @@ impl TunnelSignalingSink for SharedSshSink {
             .context("shared SSH signaling channel closed")
     }
 }
+/// Typed isolated SSH bridge WS destination; the CLI never accepts arbitrary
+/// URLs from the wire and derives server-origin-relative paths solely from this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeWsTarget {
+    Share {
+        share_id: ObjectId,
+    },
+    Superadmin {
+        device_id: ObjectId,
+        target_tenant_id: ObjectId,
+    },
+}
+
+pub(crate) fn build_ssh_bridge_ws_url(
+    server: &str,
+    target: &BridgeWsTarget,
+    public_key: &str,
+    session_secs: u64,
+) -> Result<String> {
+    let ws = derive_ws_url(server)?;
+    let base = ws
+        .strip_suffix("/ws")
+        .context("server WS URL must end in /ws")?;
+    let pk = urlencoding_lite(public_key);
+    Ok(match *target {
+        BridgeWsTarget::Share { share_id } => format!(
+            "{base}/api/device-shares/{share_id}/ssh/ws?public_key={pk}&session_secs={session_secs}"
+        ),
+        BridgeWsTarget::Superadmin {
+            device_id,
+            target_tenant_id,
+        } => format!(
+            "{base}/api/superadmin/devices/{device_id}/ssh/ws?tid={target_tenant_id}&public_key={pk}&session_secs={session_secs}"
+        ),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_shared_ssh_transport(
     server: String,
     token: String,
-    share: ObjectId,
+    target: BridgeWsTarget,
     public_key: String,
     session_secs: u64,
     agent: ObjectId,
     ready: tunnel_core::driver::ListeningHook,
 ) -> Result<SessionOutcome> {
-    let ws = derive_ws_url(&server)?;
-    let base = ws
-        .strip_suffix("/ws")
-        .context("server WS URL must end in /ws")?;
-    let url = format!(
-        "{base}/api/device-shares/{share}/ssh/ws?public_key={}&session_secs={session_secs}",
-        urlencoding_lite(&public_key)
-    );
+    let url = build_ssh_bridge_ws_url(&server, &target, &public_key, session_secs)?;
     let (socket, _) =
         connect_ws_via_management_path(&url, Some(&token), std::time::Duration::from_secs(8))
             .await
-            .map_err(|_| anyhow::anyhow!("Shared SSH WebSocket authorization failed"))?;
+            .map_err(|_| anyhow::anyhow!("SSH bridge WebSocket authorization failed"))?;
     drop(token);
     run_embedded_ssh_transport(socket, agent, ready).await
 }

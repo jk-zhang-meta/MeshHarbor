@@ -1402,6 +1402,7 @@ fn handle_offline_ssh_grant(
             resume_allowed: Some(crate::ssh_persist::resume_enabled_globally()),
             bulk_v3_allowed: false,
             bulk_v3_grant: None,
+            superadmin_override: false,
         },
     );
 
@@ -1620,6 +1621,8 @@ async fn handle_offline_exec(
             run_as: claims.exec_run_as.clone(),
             two_factor_code,
             prompt_org_label: String::new(),
+            superadmin_override: false,
+            protected: ctx.cfg.protected,
         },
         &crate::exec::ExecAdmitServices {
             remote_cfg: &ctx.remote_cfg,

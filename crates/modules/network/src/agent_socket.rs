@@ -306,6 +306,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 session_secs,
                 two_factor_code,
                 supports_shared_bridge,
+                requested_account,
             } => {
                 let state = state.clone();
                 let (tenant_id, agent_id, reply_tx) = (ctx.tenant_id, ctx.agent_id, ctx.tx.clone());
@@ -320,6 +321,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
                         session_secs,
                         two_factor_code,
                         supports_shared_bridge,
+                        requested_account,
                         reply_tx,
                     )
                     .await;

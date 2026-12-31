@@ -563,38 +563,43 @@ pub fn is_hex_object_id(s: &str) -> bool {
     s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Resolve a non-hex device selector against an already-fetched device directory.
-///
-/// Rejects ambiguous direct matches (`name` / `magic_dns_name` / `overlay_ip` / `id`)
-/// immediately without ever falling through to display-name matching.
-pub fn resolve_device_id_from_rows(
-    rows: &[tunnel_core::localapi::DeviceRowLite],
-    selector: &str,
+fn resolve_device_id_in_partition(
+    rows: &[&tunnel_core::localapi::DeviceRowLite],
+    trimmed: &str,
+    allow_overlay_ip: bool,
 ) -> Result<Option<String>> {
-    let trimmed = selector.trim();
-    if trimmed.is_empty() {
-        bail!("device selector cannot be empty");
-    }
-    if is_hex_object_id(trimmed) {
-        return Ok(Some(trimmed.to_ascii_lowercase()));
-    }
-    // Exact fleet name / MagicDNS / overlay IP / ID match first.
+    let fmt_hint = |r: &tunnel_core::localapi::DeviceRowLite| -> String {
+        if r.is_cross_tenant {
+            let owner = r
+                .owner_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (owner, r.tenant_id.as_deref()) {
+                (Some(u), Some(tid)) => format!("{u}/{} ({tid}/{})", r.name, r.id),
+                (_, Some(tid)) => format!("{} ({tid}/{})", r.name, r.id),
+                _ => format!("{} ({})", r.name, r.id),
+            }
+        } else {
+            format!("{} ({})", r.name, r.id)
+        }
+    };
     let direct_matches: Vec<&tunnel_core::localapi::DeviceRowLite> = rows
         .iter()
+        .copied()
         .filter(|r| {
             r.name.eq_ignore_ascii_case(trimmed)
-                || r.magic_dns_name
-                    .as_deref()
-                    .is_some_and(|m| m.eq_ignore_ascii_case(trimmed))
-                || r.overlay_ip.as_deref() == Some(trimmed)
+                || (allow_overlay_ip
+                    && (r
+                        .magic_dns_name
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case(trimmed))
+                        || r.overlay_ip.as_deref() == Some(trimmed)))
                 || r.id.eq_ignore_ascii_case(trimmed)
         })
         .collect();
     if direct_matches.len() > 1 {
-        let names: Vec<String> = direct_matches
-            .iter()
-            .map(|r| format!("{} ({})", r.name, r.id))
-            .collect();
+        let names: Vec<String> = direct_matches.iter().map(|r| fmt_hint(r)).collect();
         bail!(
             "device selector {trimmed:?} ambiguously matches {} devices: {}",
             direct_matches.len(),
@@ -604,9 +609,9 @@ pub fn resolve_device_id_from_rows(
     if direct_matches.len() == 1 && !direct_matches[0].id.is_empty() {
         return Ok(Some(direct_matches[0].id.clone()));
     }
-    // Display name fallback — only when no direct match exists; refuse ambiguous matches.
     let disp_matches: Vec<&tunnel_core::localapi::DeviceRowLite> = rows
         .iter()
+        .copied()
         .filter(|r| {
             r.display_name
                 .as_deref()
@@ -618,10 +623,7 @@ pub fn resolve_device_id_from_rows(
         return Ok(Some(disp_matches[0].id.clone()));
     }
     if disp_matches.len() > 1 {
-        let names: Vec<String> = disp_matches
-            .iter()
-            .map(|r| format!("{} ({})", r.name, r.id))
-            .collect();
+        let names: Vec<String> = disp_matches.iter().map(|r| fmt_hint(r)).collect();
         bail!(
             "device selector {trimmed:?} matches {} devices: {}",
             disp_matches.len(),
@@ -629,6 +631,42 @@ pub fn resolve_device_id_from_rows(
         );
     }
     Ok(None)
+}
+
+/// Resolve a non-hex device selector against an already-fetched device directory.
+///
+/// Partitions strictly: own-organization devices FIRST, then cross-tenant
+/// superadmin rows, then received shares. Rejects ambiguous direct matches
+/// immediately without ever falling through to display-name matching or a
+/// lower-precedence partition.
+pub fn resolve_device_id_from_rows(
+    rows: &[tunnel_core::localapi::DeviceRowLite],
+    selector: &str,
+) -> Result<Option<String>> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        bail!("device selector cannot be empty");
+    }
+    if is_hex_object_id(trimmed) {
+        return Ok(Some(trimmed.to_ascii_lowercase()));
+    }
+    let own: Vec<&tunnel_core::localapi::DeviceRowLite> = rows
+        .iter()
+        .filter(|r| !r.is_shared && !r.is_cross_tenant)
+        .collect();
+    if let Some(id) = resolve_device_id_in_partition(&own, trimmed, true)? {
+        return Ok(Some(id));
+    }
+    let cross: Vec<&tunnel_core::localapi::DeviceRowLite> = rows
+        .iter()
+        .filter(|r| !r.is_shared && r.is_cross_tenant)
+        .collect();
+    if let Some(id) = resolve_device_id_in_partition(&cross, trimmed, false)? {
+        return Ok(Some(id));
+    }
+    let shared: Vec<&tunnel_core::localapi::DeviceRowLite> =
+        rows.iter().filter(|r| r.is_shared).collect();
+    resolve_device_id_in_partition(&shared, trimmed, false)
 }
 
 /// Resolve a user-supplied device selector (24-hex ID, fleet name, display name,

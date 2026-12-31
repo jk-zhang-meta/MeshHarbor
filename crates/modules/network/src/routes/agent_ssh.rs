@@ -1643,13 +1643,27 @@ async fn authorize_as_checked(
                 ),
                 Err(DaoError::NotFound) if is_padmin => {
                     match state.fleet.agents.find_by_id(origin).await {
-                        Ok(a) => (
-                            a.external_contained,
-                            a.deleted_at.is_none(),
-                            a.ssh_policy.can_originate,
-                            a.tenant_id == tenant_id,
-                            a.owner_user_id == caller.user_id,
-                        ),
+                        Ok(a) => {
+                            let cross_ok = a.deleted_at.is_none()
+                                && a.owner_user_id == caller.user_id
+                                && matches!(
+                                    grants::platform::superadmin_management_device_checked(
+                                        &state.core,
+                                        caller.user_id,
+                                        a.tenant_id,
+                                        origin,
+                                    )
+                                    .await,
+                                    Ok(Some(_))
+                                );
+                            (
+                                a.external_contained,
+                                a.deleted_at.is_none(),
+                                a.ssh_policy.can_originate,
+                                a.tenant_id == tenant_id,
+                                cross_ok,
+                            )
+                        }
                         Err(DaoError::NotFound) => (false, false, false, false, false),
                         Err(e) => {
                             return Err(AuthorizeAsError::Transient(format!(
@@ -2638,7 +2652,7 @@ async fn decide_with_account(
     // Only an authorized source may learn about the target's old enrollment.
     if snapshot.cleanup_pending
         && ssh_revision(state, tenant_id, caller, agent_id).await.is_ok()
-        && (grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await
+        && (is_padmin
             || (caller.user_id == agent.owner_user_id
                 && authorize_as(state, tenant_id, &gates, caller, false).await.is_ok()))
     {
@@ -2894,6 +2908,29 @@ async fn decide_after_auth(
         until_unix_ms,
         claim_expires_unix_ms: std::sync::atomic::AtomicI64::new(until_unix_ms),
     });
+    let superadmin_override = if !is_padmin {
+        false
+    } else if let Some(origin_id) = caller.origin_agent_id {
+        match state.fleet.agents.find_by_id(origin_id).await {
+            Ok(origin) if origin.deleted_at.is_none() && origin.owner_user_id == caller.user_id => {
+                matches!(
+                    grants::platform::superadmin_management_device_checked(
+                        &state.core,
+                        caller.user_id,
+                        origin.tenant_id,
+                        origin_id,
+                    )
+                    .await,
+                    Ok(Some(_))
+                )
+            }
+            _ => false,
+        }
+    } else {
+        grants::platform::trusted_superadmin_home(&state.core, caller.user_id)
+            .await
+            .is_some()
+    };
     let msg = ServerMsg::SshGrant {
         return_context: None,
         two_factor_code: two_factor_code.cloned(),
@@ -2911,6 +2948,7 @@ async fn decide_after_auth(
         principal_id: Some(caller.user_id.to_hex()),
         bulk_v3_allowed,
         bulk_v3_grant: bulk_v3_grant.clone(),
+        superadmin_override,
     };
     if meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, agent_id)
         .await
