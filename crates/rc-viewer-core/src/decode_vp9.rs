@@ -152,10 +152,10 @@ unsafe fn extract_vpx_image(
 
 #[cfg(feature = "vp9-decode-static")]
 mod static_backend {
-    use std::ffi::{c_int, c_uint, c_void};
+    use std::ffi::{c_int, c_uint};
     use std::ptr;
 
-    use env_libvpx_sys as vpx;
+    use vpx_sys as vpx;
 
     use super::extract_vpx_image;
     use crate::decode::{DecodeError, DecodedVideoFrame};
