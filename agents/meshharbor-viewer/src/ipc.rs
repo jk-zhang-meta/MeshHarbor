@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use meshharbor_id::ObjectId;
 use meshharbor_rc_viewer_core::Permissions;
+use meshharbor_rc_viewer_core::datachannels::HostInputCaps;
+use meshharbor_rc_viewer_core::decode::{GpuDecodeContext, VideoCodec, probe_supported_codecs};
 use meshharbor_rc_viewer_core::input_state::EscapeHotkey;
 use meshharbor_rc_viewer_core::quic_transport::{PreferredMediaTransport, parse_cert_sha256_hex};
 use meshharbor_rc_viewer_core::session::{ViewerState, ViewerStatsSnapshot};
 use meshharbor_rc_viewer_core::signaling::{
-    InitialResolutionPref, RedactedToken, ViewerSessionConfig,
+    InitialResolutionPref, RedactedToken, ViewerSessionConfig, ViewerSessionOptions,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -33,6 +35,94 @@ use tokio_util::sync::CancellationToken;
 pub const LAUNCH_GRANT_SCHEMA_VERSION: u32 = 1;
 /// Hard ceiling on a single stdin IPC line (64 KiB) to prevent OOM from malformed input.
 pub const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+
+/// Extended native viewer protocol capabilities advertised alongside probed video codecs.
+pub const NATIVE_VIEWER_EXT_CAPS: [&str; 4] = [
+    "ext:lossless-tiles",
+    "ext:dc-fec",
+    "ext:frame-telemetry",
+    "ext:cursor-clip",
+];
+
+const fn default_audio_enabled() -> bool {
+    true
+}
+
+/// Build the dynamic `browser_caps` capability list for `rc:session.request` by probing
+/// actually available hardware/software video decoders for `gpu_ctx` and appending all
+/// supported MeshHarbor native viewer extensions.
+pub fn build_dynamic_browser_caps(
+    gpu_ctx: &GpuDecodeContext,
+    preferred_codec: Option<&str>,
+) -> Vec<String> {
+    let probed = probe_supported_codecs(gpu_ctx);
+    let mut caps: Vec<String> = Vec::with_capacity(probed.len() + NATIVE_VIEWER_EXT_CAPS.len() + 1);
+
+    if let Some(pref_raw) = preferred_codec
+        && let Some(pref_codec) = VideoCodec::from_wire_name(pref_raw)
+        && probed.contains(&pref_codec)
+    {
+        caps.push(pref_codec.wire_name().to_string());
+    }
+
+    for codec in &probed {
+        let name = codec.wire_name();
+        if !caps.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            caps.push(name.to_string());
+        }
+    }
+
+    if caps.is_empty() {
+        caps.push(VideoCodec::H264.wire_name().to_string());
+    }
+
+    for ext in NATIVE_VIEWER_EXT_CAPS {
+        caps.push(ext.to_string());
+    }
+    caps
+}
+
+/// Classify the active decoder tier (`"VramHw"`, `"RamHw"`, or `"RamSw"`) for rich
+/// real-machine benchmark telemetry.
+pub fn classify_decoder_tier(decoder: &str, zero_copy_active: bool) -> &'static str {
+    let lower = decoder.trim().to_ascii_lowercase();
+    let is_hw = lower.contains("videotoolbox")
+        || lower.contains("d3d11")
+        || lower.contains("vaapi")
+        || lower.contains("mf-")
+        || lower.ends_with("-hw")
+        || lower.ends_with("_hw");
+    if is_hw && zero_copy_active {
+        "VramHw"
+    } else if is_hw {
+        "RamHw"
+    } else {
+        "RamSw"
+    }
+}
+
+/// Validated launch bundle ready for native window / GPU presenter initialization and
+/// `start_viewer_session_with_options(...)`.
+#[derive(Debug, Clone)]
+pub struct ValidatedViewerLaunch {
+    pub config: ViewerSessionConfig,
+    pub options: ViewerSessionOptions,
+    pub escape_hotkey: EscapeHotkey,
+    pub preferred_codec: Option<String>,
+    pub host_input_caps: HostInputCaps,
+    pub agent_name: String,
+}
+
+impl ValidatedViewerLaunch {
+    /// Inject the presenter's [`GpuDecodeContext`] BEFORE opening the viewer session so
+    /// hardware decoders emit zero-copy VRAM surfaces AND `browser_caps` reflects the live
+    /// GPU device's probed codecs.
+    pub fn bind_gpu_context(&mut self, gpu_ctx: GpuDecodeContext) {
+        self.config.browser_caps =
+            build_dynamic_browser_caps(&gpu_ctx, self.preferred_codec.as_deref());
+        self.options.gpu_context = gpu_ctx;
+    }
+}
 
 /// Single-use launch grant written on stdin by `meshharbor-desktop`.
 #[derive(Debug, Clone, Deserialize)]
@@ -46,8 +136,27 @@ pub struct ViewerLaunchGrant {
     #[serde(default)]
     pub share_grant_id: Option<String>,
     pub permissions: String,
+    /// Optional `Cookie:` header for cross-account superadmin WS upgrade (redacted & zeroized).
     #[serde(default)]
+    pub ws_cookie_header: Option<RedactedToken>,
+    /// Optional HarborFabric QUIC direct auth token sent as `quic:auth` (redacted & zeroized).
+    #[serde(default)]
+    pub quic_auth_token: Option<RedactedToken>,
+    /// Defense-in-depth cross-account superadmin flag (unconditionally strips `CLIPBOARD`).
+    #[serde(default)]
+    pub is_cross_account: bool,
+    /// Enable remote Opus audio playback (defaults to `true` in MeshHarbor 9.6.0).
+    #[serde(default = "default_audio_enabled")]
     pub audio_enabled: bool,
+    /// Optional preferred video codec (`"h264"`, `"h265"`, `"vp9"`).
+    #[serde(default)]
+    pub preferred_codec: Option<String>,
+    /// Optional chroma subsampling preference (`"420"` or `"444"`).
+    #[serde(default)]
+    pub chroma_pref: Option<String>,
+    /// Optional host input capability hints (`["sas", "mouse-rel"]`).
+    #[serde(default)]
+    pub host_caps: Vec<String>,
     #[serde(default)]
     pub initial_resolution: Option<InitialResolutionPref>,
     #[serde(default)]
@@ -65,8 +174,20 @@ pub struct ViewerLaunchGrant {
 
 impl ViewerLaunchGrant {
     /// Validate every field of the launch grant and convert it into a validated
-    /// [`ViewerSessionConfig`] + [`EscapeHotkey`].
+    /// [`ViewerSessionConfig`] + [`EscapeHotkey`] (compatibility helper).
+    #[allow(dead_code)]
     pub fn validate_and_into_session_config(&self) -> Result<(ViewerSessionConfig, EscapeHotkey)> {
+        let launch = self.validate_and_into_launch(&GpuDecodeContext::None)?;
+        Ok((launch.config, launch.escape_hotkey))
+    }
+
+    /// Validate every field of the launch grant and convert it into a full
+    /// [`ValidatedViewerLaunch`] including redacted session options, defense-in-depth
+    /// cross-account clipboard stripping, and dynamic GPU-probed `browser_caps`.
+    pub fn validate_and_into_launch(
+        &self,
+        gpu_ctx: &GpuDecodeContext,
+    ) -> Result<ValidatedViewerLaunch> {
         if self.schema_version != LAUNCH_GRANT_SCHEMA_VERSION {
             bail!(
                 "unsupported launch grant schema_version {} (expected {LAUNCH_GRANT_SCHEMA_VERSION})",
@@ -98,11 +219,64 @@ impl ViewerLaunchGrant {
             None => None,
         };
 
-        let permissions = Permissions::from_wire_names(&self.permissions)
+        let mut permissions = Permissions::from_wire_names(&self.permissions)
             .with_context(|| format!("invalid permissions wire string {:?}", self.permissions))?;
         if !permissions.contains(Permissions::VIEW) {
             bail!("launch grant permissions must include VIEW");
         }
+        if self.is_cross_account {
+            // Defense-in-depth: cross-account superadmin sessions NEVER share clipboard!
+            permissions.remove(Permissions::CLIPBOARD);
+        }
+
+        let ws_cookie_header = match self.ws_cookie_header.as_ref() {
+            Some(tok) if !tok.is_empty() => {
+                let raw = tok.as_str().trim();
+                if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+                    bail!("ws_cookie_header contains forbidden control characters");
+                }
+                Some(RedactedToken::new(raw.to_string()))
+            }
+            _ => None,
+        };
+
+        let quic_auth_token = match self.quic_auth_token.as_ref() {
+            Some(tok) if !tok.is_empty() => {
+                let raw = tok.as_str().trim();
+                if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+                    bail!("quic_auth_token contains forbidden control characters");
+                }
+                Some(RedactedToken::new(raw.to_string()))
+            }
+            _ => None,
+        };
+
+        let preferred_codec = match self
+            .preferred_codec
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let codec = VideoCodec::from_wire_name(raw)
+                    .ok_or_else(|| anyhow::anyhow!("invalid preferred_codec {raw:?}"))?;
+                Some(codec.wire_name().to_string())
+            }
+            None => None,
+        };
+
+        let chroma_pref = match self
+            .chroma_pref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => match raw {
+                "420" | "444" => Some(raw.to_string()),
+                _ => bail!("invalid chroma_pref {raw:?} (expected \"420\" or \"444\")"),
+            },
+            None => None,
+        };
 
         let escape_hotkey = match self
             .escape_hotkey
@@ -169,7 +343,18 @@ impl ViewerLaunchGrant {
             None => None,
         };
 
-        let cfg = ViewerSessionConfig {
+        let mut host_input_caps = HostInputCaps::default();
+        for cap in &self.host_caps {
+            match cap.trim().to_ascii_lowercase().as_str() {
+                "sas" => host_input_caps.sas = true,
+                "mouse-rel" | "mouse_rel" => host_input_caps.mouse_rel = true,
+                _ => {}
+            }
+        }
+
+        let browser_caps = build_dynamic_browser_caps(gpu_ctx, preferred_codec.as_deref());
+
+        let config = ViewerSessionConfig {
             server_url: self.server_url.trim().to_string(),
             ws_token: self.ws_token.clone(),
             tenant_id: tenant_oid.to_hex(),
@@ -177,16 +362,30 @@ impl ViewerLaunchGrant {
             share_grant_id,
             permissions,
             audio_enabled: self.audio_enabled,
-            browser_caps: vec!["h264".to_string()],
+            browser_caps,
             preferred_transport,
             quic_endpoint,
             quic_cert_sha256,
-            chroma_pref: None,
+            chroma_pref,
             chunk_framing: Some(true),
             initial_resolution: self.initial_resolution.as_ref().map(|r| r.normalized()),
         };
 
-        Ok((cfg, escape_hotkey))
+        let options = ViewerSessionOptions {
+            ws_cookie_header,
+            quic_auth_token,
+            is_cross_account: self.is_cross_account,
+            gpu_context: gpu_ctx.clone(),
+        };
+
+        Ok(ValidatedViewerLaunch {
+            config,
+            options,
+            escape_hotkey,
+            preferred_codec,
+            host_input_caps,
+            agent_name: self.agent_name.clone(),
+        })
     }
 }
 
@@ -210,12 +409,18 @@ pub enum ViewerStdoutEvent {
     Stats {
         codec: String,
         decoder: String,
+        #[serde(default)]
+        tier: String,
         transport: String,
         fps: f64,
         rtt_ms: f64,
         width: u32,
         height: u32,
         yuvj_normalized: bool,
+        #[serde(default)]
+        zero_copy_frames: u64,
+        #[serde(default)]
+        audio_underruns: u64,
         #[serde(default)]
         capture_ms: Option<f64>,
         #[serde(default)]
@@ -241,20 +446,35 @@ impl ViewerStdoutEvent {
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_stats(s: &ViewerStatsSnapshot) -> Self {
         Self::from_stats_with_present(s, s.present_ms)
     }
 
     pub fn from_stats_with_present(s: &ViewerStatsSnapshot, present_ms: Option<f64>) -> Self {
+        let tier = classify_decoder_tier(&s.decoder, false);
+        Self::from_stats_rich(s, present_ms, tier, 0, 0)
+    }
+
+    pub fn from_stats_rich(
+        s: &ViewerStatsSnapshot,
+        present_ms: Option<f64>,
+        tier: &str,
+        zero_copy_frames: u64,
+        audio_underruns: u64,
+    ) -> Self {
         Self::Stats {
             codec: s.codec.clone(),
             decoder: s.decoder.clone(),
+            tier: tier.to_string(),
             transport: s.transport.clone(),
             fps: s.fps,
             rtt_ms: s.rtt_ms,
             width: s.width,
             height: s.height,
             yuvj_normalized: s.yuvj_normalized,
+            zero_copy_frames,
+            audio_underruns,
             capture_ms: s.capture_ms,
             encode_ms: s.encode_ms,
             network_ms: s.network_ms,
@@ -635,12 +855,15 @@ mod tests {
         let stats_json = serde_json::to_string(&ViewerStdoutEvent::Stats {
             codec: "h264".into(),
             decoder: "ffmpeg_sw".into(),
+            tier: "RamSw".into(),
             transport: "quic_direct".into(),
             fps: 60.0,
             rtt_ms: 14.2,
             width: 1920,
             height: 1080,
             yuvj_normalized: true,
+            zero_copy_frames: 0,
+            audio_underruns: 0,
             capture_ms: None,
             encode_ms: Some(2.1),
             network_ms: Some(7.1),
@@ -652,8 +875,11 @@ mod tests {
         assert_eq!(stv["event"], "stats");
         assert_eq!(stv["codec"], "h264");
         assert_eq!(stv["decoder"], "ffmpeg_sw");
+        assert_eq!(stv["tier"], "RamSw");
         assert_eq!(stv["transport"], "quic_direct");
         assert_eq!(stv["yuvj_normalized"], true);
+        assert_eq!(stv["zero_copy_frames"], 0);
+        assert_eq!(stv["audio_underruns"], 0);
         assert_eq!(stv["encode_ms"], 2.1);
         assert_eq!(stv["network_ms"], 7.1);
         assert_eq!(stv["decode_ms"], 1.4);
@@ -874,5 +1100,102 @@ mod tests {
             !wedged.has_emitted_closed(),
             "R5-P1-13: emitted_closed must remain false before writer confirms flush"
         );
+    }
+
+    #[test]
+    fn grant_960_redacts_secrets_strips_cross_account_clipboard_and_builds_dynamic_caps() {
+        let cookie_secret = "mh_session=super-secret-admin-cookie-xyz";
+        let quic_secret = "quic-direct-secret-token-777";
+        let raw = format!(
+            "{{\"schema_version\":1,\"server_url\":\"https://www.itachi.fans/meshharbor\",\"ws_token\":\"ws-secret-111\",\"ws_cookie_header\":\"{cookie_secret}\",\"quic_auth_token\":\"{quic_secret}\",\"is_cross_account\":true,\"preferred_codec\":\"h265\",\"chroma_pref\":\"444\",\"host_caps\":[\"sas\",\"mouse-rel\"],\"tenant_id\":\"65f100000000000000000001\",\"agent_id\":\"65f100000000000000000002\",\"agent_name\":\"Algorithm\",\"permissions\":\"VIEW | INPUT | CLIPBOARD | FILES | PRIVACY\"}}\n"
+        );
+        let mut r = BufReader::new(Cursor::new(raw.as_bytes()));
+        let grant = read_launch_grant(&mut r).expect("parse 9.6.0 grant");
+
+        // Zero secrets in Debug output!
+        let dbg_grant = format!("{grant:?}");
+        assert!(!dbg_grant.contains("ws-secret-111"));
+        assert!(!dbg_grant.contains(cookie_secret));
+        assert!(!dbg_grant.contains(quic_secret));
+
+        // Default audio_enabled == true when omitted!
+        assert!(grant.audio_enabled);
+
+        let launch = grant
+            .validate_and_into_launch(&GpuDecodeContext::None)
+            .expect("validate launch");
+        let dbg_launch = format!("{launch:?}");
+        assert!(!dbg_launch.contains("ws-secret-111"));
+        assert!(!dbg_launch.contains(cookie_secret));
+        assert!(!dbg_launch.contains(quic_secret));
+
+        // Cross-account defense-in-depth MUST strip CLIPBOARD!
+        assert!(!launch.config.permissions.contains(Permissions::CLIPBOARD));
+        assert!(launch.config.permissions.contains(Permissions::INPUT));
+        assert!(launch.config.permissions.contains(Permissions::PRIVACY));
+        assert!(launch.options.is_cross_account);
+        assert_eq!(
+            launch
+                .options
+                .ws_cookie_header
+                .as_ref()
+                .map(RedactedToken::as_str),
+            Some(cookie_secret)
+        );
+        assert_eq!(
+            launch
+                .options
+                .quic_auth_token
+                .as_ref()
+                .map(RedactedToken::as_str),
+            Some(quic_secret)
+        );
+        assert_eq!(launch.config.chroma_pref.as_deref(), Some("444"));
+        assert!(launch.host_input_caps.sas);
+        assert!(launch.host_input_caps.mouse_rel);
+
+        // Dynamic browser_caps MUST contain probed codecs AND all 4 native viewer extensions!
+        for ext in NATIVE_VIEWER_EXT_CAPS {
+            assert!(
+                launch.config.browser_caps.iter().any(|c| c == ext),
+                "missing extension {ext} in {:?}",
+                launch.config.browser_caps
+            );
+        }
+        assert!(
+            launch
+                .config
+                .browser_caps
+                .iter()
+                .any(|c| VideoCodec::from_wire_name(c).is_some())
+        );
+
+        // Reject CR/LF header injection in ws_cookie_header and invalid chroma_pref!
+        let bad_cookie = r#"{"schema_version":1,"server_url":"https://x","ws_token":"t","ws_cookie_header":"a=1\r\nX-Evil: 1","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"A","permissions":"VIEW"}
+"#;
+        let mut rc = BufReader::new(Cursor::new(bad_cookie.as_bytes()));
+        assert!(
+            read_launch_grant(&mut rc)
+                .unwrap()
+                .validate_and_into_launch(&GpuDecodeContext::None)
+                .is_err()
+        );
+
+        let bad_chroma = r#"{"schema_version":1,"server_url":"https://x","ws_token":"t","chroma_pref":"999","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"A","permissions":"VIEW"}
+"#;
+        let mut rch = BufReader::new(Cursor::new(bad_chroma.as_bytes()));
+        assert!(
+            read_launch_grant(&mut rch)
+                .unwrap()
+                .validate_and_into_launch(&GpuDecodeContext::None)
+                .is_err()
+        );
+
+        // Decoder tier classification covers all 3 tiers accurately.
+        assert_eq!(classify_decoder_tier("videotoolbox", true), "VramHw");
+        assert_eq!(classify_decoder_tier("d3d11va", true), "VramHw");
+        assert_eq!(classify_decoder_tier("vaapi", false), "RamHw");
+        assert_eq!(classify_decoder_tier("openh264_sw", false), "RamSw");
+        assert_eq!(classify_decoder_tier("ffmpeg_sw", true), "RamSw");
     }
 }
