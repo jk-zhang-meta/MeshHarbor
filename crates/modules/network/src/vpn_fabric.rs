@@ -46,9 +46,6 @@ pub const DEFAULT_VLESS_REALITY_TARGET_PORT: u16 = 14443;
 /// Default intranet bind IP for `po0-gz` (VPC EIP NAT requires binding its private NIC IP).
 pub const DEFAULT_PO0_GZ_BIND_IP: &str = "172.31.8.41";
 
-/// Fallback WireGuard overlay IP for `tokyo-home` when `overlay_ip` is unset.
-pub const DEFAULT_TOKYO_HOME_OVERLAY_IP: &str = "100.65.72.27";
-
 /// Periodic drift-reconciliation interval for background HarborFabric sync.
 pub const FABRIC_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -67,7 +64,7 @@ pub struct FabricControllerConfig {
     /// `HARBOR_FABRIC_ENTRY_BIND_IPS` (e.g. `po0-gz=172.31.8.41,tencent-sh=0.0.0.0`).
     pub entry_bind_ips: BTreeMap<String, String>,
     /// Optional per-exit target IP overrides (`node_name -> ip`) parsed from
-    /// `HARBOR_FABRIC_EXIT_TARGET_IPS` (e.g. `tokyo-home=100.65.72.27`).
+    /// `HARBOR_FABRIC_EXIT_TARGET_IPS` (e.g. `exit-a=100.65.0.10`).
     pub exit_target_ips: BTreeMap<String, String>,
 }
 
@@ -315,9 +312,8 @@ pub fn bind_ip_for_entry(line_node: &OverlayNode, cfg: &FabricControllerConfig) 
     "0.0.0.0".to_string()
 }
 
-/// Resolve the target IP on an Exit node (`tokyo-home` targets its WG overlay IP
-/// `100.65.72.27`; all Exit nodes prefer their live WG `overlay_ip`, overridable via
-/// `HARBOR_FABRIC_EXIT_TARGET_IPS`).
+/// Resolve the target IP on an Exit node (prefers explicit `HARBOR_FABRIC_EXIT_TARGET_IPS`
+/// override, then the node's live WG `overlay_ip`, falling back to `127.0.0.1`).
 pub fn target_ip_for_exit(exit_node: &OverlayNode, cfg: &FabricControllerConfig) -> String {
     let name = exit_node.name.trim();
     if let Some(ip) = cfg
@@ -335,9 +331,6 @@ pub fn target_ip_for_exit(exit_node: &OverlayNode, cfg: &FabricControllerConfig)
     let overlay = exit_node.overlay_ip.trim();
     if overlay.parse::<IpAddr>().is_ok() {
         return overlay.to_string();
-    }
-    if name.eq_ignore_ascii_case("tokyo-home") {
-        return DEFAULT_TOKYO_HOME_OVERLAY_IP.to_string();
     }
     "127.0.0.1".to_string()
 }
@@ -1434,5 +1427,13 @@ mod tests {
         assert_eq!(diff.to_update[0].after.target_addr, "68.77.201.11:18388");
         assert_eq!(diff.to_remove, vec![obsolete_edge]);
         assert_eq!(diff.unchanged, vec![tokyo_edge]);
+    }
+
+    #[test]
+    fn target_ip_for_exit_has_no_tokyo_home_hardcoded_fallback() {
+        let tid = ObjectId::new();
+        let node = mk_overlay_node(tid, "tokyo-home", "", VpnNodeRole::Exit, vec![]);
+        let cfg = FabricControllerConfig::default();
+        assert_eq!(target_ip_for_exit(&node, &cfg), "127.0.0.1");
     }
 }

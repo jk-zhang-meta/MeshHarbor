@@ -18881,24 +18881,61 @@ fn codec_params_for(codec: &str) -> webrtc::rtp_transceiver::rtp_codec::RTCRtpCo
 /// #2231 — the codec the RTP video track is created and pinned with.
 ///
 /// On a DataChannel transport the track carries no frame (the DC pump owns the
-/// video); it exists only so the SDP answer is valid. The pump's codec comes
-/// from `pick_best_codec`, whose fallback is H.264 even when the browser named
-/// codecs and none intersects with the agent's RTP set. A Firefox without
-/// OpenH264 offers VP8, VP9 and AV1, so an H.264 track left the sender with no
-/// codec, and `create_answer` failed ("RTPSender created with no codecs")
-/// before the DataChannel the session would use could open. So on a DC
-/// transport whose offer lacks the pump's codec, the track takes VP8, which
-/// every WebRTC browser must offer (RFC 7742). On the RTP transport the track
-/// IS the video, and its codec stays the pump's. Read from the offer itself,
-/// the one statement of what this browser will take.
+/// video); it exists only so the SDP answer is valid. When the offer lacks the
+/// pump's codec (e.g., native `meshharbor-viewer` offering H.264-only SDP while
+/// streaming HEVC over `data-channel-hevc`, or Firefox without OpenH264 offering
+/// VP8/VP9/AV1 on `data-channel-vp9-444`), pick a placeholder codec the offer
+/// actually carries (`H264` or `VP8`) so `create_answer` always succeeds. On
+/// the RTP transport the track IS the video, and its codec stays the pump's.
 pub fn rtp_track_codec(chosen: &str, transport: Option<&str>, offer_sdp: &str) -> String {
     if !on_data_channel(transport) {
         return chosen.to_string();
     }
-    if offer_carries_track(offer_sdp, chosen) || !offer_names(offer_sdp, "VP8") {
+    if offer_carries_track(offer_sdp, chosen) {
         return chosen.to_string();
     }
-    "vp8".to_string()
+    if offer_names(offer_sdp, "H264") {
+        return "h264".to_string();
+    }
+    if offer_names(offer_sdp, "VP8") {
+        return "vp8".to_string();
+    }
+    chosen.to_string()
+}
+
+/// Find the highest-priority RTP video codec that BOTH `offer_sdp` carries and
+/// `rtp_agent_codecs` can encode on the WebRTC RTP track (`av1 > h265 > h264`).
+///
+/// Used when `chosen_codec` (e.g., `"h265"` picked from `browser_caps`) is not
+/// present in the client's SDP offer (`offered=["H264"]`), allowing graceful
+/// downgrade to a common RTP codec instead of terminating with `no_common_codec`.
+pub fn fallback_rtp_codec(offer_sdp: &str, rtp_agent_codecs: &[String]) -> Option<String> {
+    const PRIORITY: &[&str] = &["av1", "h265", "h264"];
+    for &candidate in PRIORITY {
+        let agent_supports = rtp_agent_codecs
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(candidate));
+        if agent_supports && offer_carries_track(offer_sdp, candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Resolve the final `(chosen_codec, track_codec)` pair against an incoming
+/// `rc:sdp.offer`. Returns `None` ONLY when the RTP track genuinely has zero
+/// common codec with the offer (`no_common_codec`).
+pub fn resolve_offer_codecs(
+    chosen_codec: &str,
+    negotiated_transport: Option<&str>,
+    offer_sdp: &str,
+    rtp_agent_codecs: &[String],
+) -> Option<(String, String)> {
+    let track_codec = rtp_track_codec(chosen_codec, negotiated_transport, offer_sdp);
+    if !rtp_track_unanswerable(&track_codec, negotiated_transport, offer_sdp) {
+        return Some((chosen_codec.to_string(), track_codec));
+    }
+    fallback_rtp_codec(offer_sdp, rtp_agent_codecs).map(|fb| (fb.clone(), fb))
 }
 
 /// #2251 — the offer leaves the RTP video track nothing it can send.
@@ -19112,6 +19149,55 @@ mod codec_cap_tests {
         assert_eq!(cap.clock_rate, 90000);
         assert!(cap.sdp_fmtp_line.is_empty());
         assert_eq!(codec_params_for("vp8").payload_type, 96);
+    }
+
+    #[test]
+    fn native_viewer_h264_only_sdp_negotiates_dc_hevc_and_gracefully_falls_back_on_rtp() {
+        use super::{fallback_rtp_codec, resolve_offer_codecs};
+
+        /// Exact SDP video section produced by `meshharbor-viewer` (`set_codec_preferences([H264])`).
+        const NATIVE_H264_ONLY: &str = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\n\
+            a=rtpmap:102 H264/90000\r\n";
+
+        // 1. DataChannel HEVC + H.264-only native viewer SDP: placeholder RTP track uses H.264
+        //    while DC pump encodes real H.265 (never fails create_answer with no codecs!).
+        assert_eq!(
+            rtp_track_codec("h265", Some("data-channel-hevc"), NATIVE_H264_ONLY),
+            "h264"
+        );
+        assert_eq!(
+            resolve_offer_codecs(
+                "h265",
+                Some("data-channel-hevc"),
+                NATIVE_H264_ONLY,
+                &["h264".into(), "h265".into()],
+            ),
+            Some(("h265".to_string(), "h264".to_string()))
+        );
+
+        // 2. Non-DC RTP fallback: legacy/no-DC viewer chose `h265` from `browser_caps`,
+        //    but SDP only offers `H264` -> gracefully downgrades to `("h264", "h264")`
+        //    instead of killing the session with `no_common_codec`!
+        assert_eq!(
+            fallback_rtp_codec(NATIVE_H264_ONLY, &["h264".into(), "h265".into()]),
+            Some("h264".to_string())
+        );
+        assert_eq!(
+            resolve_offer_codecs(
+                "h265",
+                None,
+                NATIVE_H264_ONLY,
+                &["h264".into(), "h265".into()],
+            ),
+            Some(("h264".to_string(), "h264".to_string()))
+        );
+
+        // 3. Genuine mismatch (#2251 Firefox without OpenH264 on H.264-only RTP host)
+        //    still refuses cleanly with `None` (`no_common_codec`).
+        assert_eq!(
+            resolve_offer_codecs("h264", None, FIREFOX_NO_H264, &["h264".into()]),
+            None
+        );
     }
 
     #[test]

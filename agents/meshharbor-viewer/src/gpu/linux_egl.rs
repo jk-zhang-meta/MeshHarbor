@@ -2177,6 +2177,51 @@ mod native {
         }
     }
 
+    impl LinuxEglPresenter {
+        /// Reset all per-session media state (`stream_gen`, staged DMA-BUF/CPU frames,
+        /// pending lossless tiles, cursor overlay, and counters) at a session boundary
+        /// while retaining the live EGL context, shaders, and HUD textures (`P1-7`).
+        pub fn reset_for_new_session(&mut self) {
+            if self.make_current() {
+                self.retire_staged_dmabuf();
+                self.drain_in_flight_dmabufs(true);
+                unsafe {
+                    for bank in &mut self.cpu_plane_banks {
+                        for slot in bank {
+                            if let Some(t) = slot.take() {
+                                (self.gl.delete_textures)(1, &t.id);
+                            }
+                        }
+                    }
+                    if let Some(t) = self.cursor_tex.take() {
+                        (self.gl.delete_textures)(1, &t.id);
+                    }
+                    if let Some(f) = self.tile_fbo.take() {
+                        (self.gl.delete_framebuffers)(1, &f.fbo);
+                        (self.gl.delete_textures)(1, &f.tex);
+                    }
+                }
+            }
+            self.stream_gen = 0;
+            self.cpu_plane_bank = 0;
+            self.staged_meta = None;
+            self.tile_state.reset_for_new_session();
+            self.cursor_state = CursorOverlayState::default();
+            self.cursor_dirty = false;
+            self.frames_presented = 0;
+            self.zero_copy_frames = 0;
+            self.staged_unpresented = false;
+            self.staged_zero_copy_pending = false;
+            self.last_yuvj_normalized = false;
+        }
+    }
+
+    impl crate::presenter::SessionResettablePresenter for LinuxEglPresenter {
+        fn reset_for_new_session(&mut self) {
+            LinuxEglPresenter::reset_for_new_session(self);
+        }
+    }
+
     impl VideoPresenter for LinuxEglPresenter {
         fn gpu_decode_context(&self) -> GpuDecodeContext {
             GpuDecodeContext::EglDmaBuf {

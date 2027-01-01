@@ -28,8 +28,8 @@ use meshharbor_rc_viewer_core::{HudRenderPacket, Permissions, ScalingMode};
 
 use crate::hud::actions::HudAction;
 use crate::hud::layout::{
-    HudControlId, HudFileTransferBanner, HudHitTarget, HudLayout, HudPopoverActionId,
-    HudPopoverKind, HudState, HudThemeMode,
+    HudControlId, HudErrorButton, HudFatalError, HudFileTransferBanner, HudHitTarget, HudLayout,
+    HudPopoverActionId, HudPopoverKind, HudState, HudThemeMode,
 };
 use crate::hud::text_raster::HudTextRasterizer;
 
@@ -139,10 +139,13 @@ impl HudController {
         self.state.keyboard_focused
     }
 
-    /// True whenever HUD owns pointer input (over visible capsule, popover, volume drag, or
-    /// open popover dismissal). Caller MUST suspend remote mouse/wheel/click forwarding!
+    /// True whenever HUD owns pointer input (over visible capsule, popover, volume drag,
+    /// fatal error card, or open popover dismissal). Caller MUST suspend remote forwarding!
     pub fn is_capturing_pointer(&self, px: f32, py: f32) -> bool {
-        if self.dragging_volume_slider || self.state.open_popover.is_some() {
+        if self.state.fatal_error.is_some()
+            || self.dragging_volume_slider
+            || self.state.open_popover.is_some()
+        {
             return true;
         }
         if !self.is_visible() {
@@ -151,9 +154,79 @@ impl HudController {
         self.layout.hit_test(px, py).is_some()
     }
 
-    /// True whenever HUD owns keyboard input (`Ctrl+Alt+Shift+H` focus or open popover).
+    /// True whenever HUD owns keyboard input (`Ctrl+Alt+Shift+H` focus, open popover, or
+    /// interactive fatal error card).
     pub fn is_capturing_keyboard(&self) -> bool {
-        self.state.keyboard_focused || self.state.open_popover.is_some()
+        self.state.fatal_error.is_some()
+            || self.state.keyboard_focused
+            || self.state.open_popover.is_some()
+    }
+
+    /// True when the centered fatal-error card is currently displayed.
+    pub fn has_fatal_error(&self) -> bool {
+        self.state.fatal_error.is_some()
+    }
+
+    /// True when an asynchronous Retry attempt is currently in flight on the error card.
+    pub fn is_fatal_error_retrying(&self) -> bool {
+        self.state
+            .fatal_error
+            .as_ref()
+            .is_some_and(|err| err.retrying)
+    }
+
+    /// Toggle the in-flight `"Retrying..."` status on the centered Sequoia error card
+    /// while keeping Close and `Esc` immediately interactive (`P1-6`).
+    pub fn set_fatal_error_retrying(&mut self, retrying: bool) {
+        if let Some(ref mut err) = self.state.fatal_error
+            && err.retrying != retrying
+        {
+            err.retrying = retrying;
+            if retrying && self.state.hovered_error_btn == Some(HudErrorButton::Retry) {
+                self.state.hovered_error_btn = None;
+            }
+            self.recompute_layout();
+        }
+    }
+
+    /// Pin a clear Apple Native Sequoia error card inside the viewer window (disables
+    /// auto-hide until the user clicks Retry/Close or presses Enter/Esc).
+    pub fn show_fatal_error(
+        &mut self,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        _now: Instant,
+    ) {
+        self.state.fatal_error = Some(HudFatalError::new(code, message));
+        self.state.hovered_error_btn = None;
+        self.state.open_popover = None;
+        self.state.hovered_control = None;
+        self.state.hovered_popover_item = None;
+        self.state.file_transfer = None;
+        self.state.hint_banner = None;
+        self.state.stalled = true;
+        self.dragging_volume_slider = false;
+        self.opacity = 1.0;
+        self.animation = None;
+        self.next_anim_frame_at = None;
+        self.hide_at = None;
+        self.hint_expires_at = None;
+        self.transfer_done_expires_at = None;
+        self.recompute_layout();
+    }
+
+    /// Clear the fatal-error card when the user triggers Retry and resume normal capsule
+    /// presentation.
+    pub fn clear_fatal_error(&mut self, now: Instant) {
+        if self.state.fatal_error.take().is_some() {
+            self.state.hovered_error_btn = None;
+            self.state.stalled = false;
+            self.opacity = 1.0;
+            self.animation = None;
+            self.next_anim_frame_at = None;
+            self.hide_at = Some(now + HUD_AUTO_HIDE_DELAY);
+            self.recompute_layout();
+        }
     }
 
     /// Independent 16 ms animation scheduler:
@@ -472,6 +545,19 @@ impl HudController {
         }
 
         let hit = self.layout.hit_test(px, py);
+        if let Some(ref err) = self.state.fatal_error {
+            let prev_btn = self.state.hovered_error_btn;
+            self.state.hovered_error_btn = match hit {
+                Some(HudHitTarget::ErrorRetry) if !err.retrying => Some(HudErrorButton::Retry),
+                Some(HudHitTarget::ErrorClose) => Some(HudErrorButton::Close),
+                _ => None,
+            };
+            if prev_btn != self.state.hovered_error_btn {
+                self.recompute_layout();
+            }
+            return (true, None);
+        }
+
         let prev_ctrl = self.state.hovered_control;
         let prev_pop = self.state.hovered_popover_item;
         match &hit {
@@ -529,6 +615,16 @@ impl HudController {
         }
 
         let hit = self.layout.hit_test(px, py);
+        if let Some(ref err) = self.state.fatal_error {
+            return match hit {
+                Some(HudHitTarget::ErrorRetry) if !err.retrying => {
+                    (true, Some(HudAction::RetrySession))
+                }
+                Some(HudHitTarget::ErrorClose) => (true, Some(HudAction::Disconnect)),
+                _ => (true, None),
+            };
+        }
+
         let Some(target) = hit else {
             // Clicking outside an open popover dismisses it and absorbs the click so it
             // NEVER leaks into the remote desktop underneath!
@@ -560,6 +656,8 @@ impl HudController {
                 (true, Some(HudAction::SetAudioVolume(vol)))
             }
             HudHitTarget::TransferCancel => (true, Some(HudAction::CancelFileTransfer)),
+            HudHitTarget::ErrorRetry => (true, Some(HudAction::RetrySession)),
+            HudHitTarget::ErrorClose => (true, Some(HudAction::Disconnect)),
             HudHitTarget::CapsuleBackground | HudHitTarget::PopoverBackground => (true, None),
         }
     }
@@ -575,6 +673,15 @@ impl HudController {
     ) -> Option<HudAction> {
         if !down || !self.is_capturing_keyboard() {
             return None;
+        }
+        if let Some(ref err) = self.state.fatal_error {
+            return match hid_code {
+                40 /* Enter */ | 88 /* NumpadEnter */ if !err.retrying => {
+                    Some(HudAction::RetrySession)
+                }
+                41 /* Escape */ => Some(HudAction::Disconnect),
+                _ => None,
+            };
         }
         self.hide_at = Some(now + HUD_AUTO_HIDE_DELAY);
 
@@ -815,7 +922,8 @@ impl HudController {
     }
 
     fn can_auto_hide(&self) -> bool {
-        self.state.open_popover.is_none()
+        self.state.fatal_error.is_none()
+            && self.state.open_popover.is_none()
             && !self.state.keyboard_focused
             && !self.dragging_volume_slider
             && self.state.hovered_control.is_none()
@@ -1162,5 +1270,94 @@ mod tests {
         });
         assert!(hud_priv.state().privacy_on);
         assert!(!hud_priv.state().privacy_pending);
+    }
+
+    #[test]
+    fn fatal_error_card_stays_pinned_renders_surface_and_handles_retry_and_close() {
+        let t0 = Instant::now();
+        let mut hud = HudController::new(
+            Permissions::VIEW | Permissions::INPUT,
+            HostInputCaps::default(),
+            "Ctrl+Alt+Shift+Q".into(),
+            true,
+            (1280, 720),
+            1.0,
+            t0,
+        );
+
+        hud.show_fatal_error(
+            "no_common_codec",
+            "The host and viewer could not agree on a video codec.",
+            t0,
+        );
+        assert!(hud.has_fatal_error());
+        assert!(hud.is_visible());
+        assert!(hud.is_capturing_keyboard());
+        assert!(hud.is_capturing_pointer(10.0, 10.0));
+
+        // Must NEVER auto-hide even long after HUD_AUTO_HIDE_DELAY!
+        assert!(!hud.tick(t0 + Duration::from_secs(60)));
+        assert_eq!(hud.opacity(), 1.0);
+        assert!(hud.is_visible());
+
+        // Renders a centered Sequoia error card aligned to capsule_rect == natural_bounds.
+        let pkt = hud.build_render_packet();
+        assert!(pkt.is_visible());
+        assert!(pkt.popover_rect.is_none());
+        let surf = pkt.surface.as_ref().expect("error card RGBA8 surface");
+        assert!(surf.width >= 240 && surf.height >= 140);
+        assert_eq!(hud.layout().capsule_rect, hud.layout().natural_bounds);
+
+        // Clicking Retry dispatches RetrySession; clicking Close dispatches Disconnect.
+        let retry_r = hud.layout().error_retry_rect.expect("Retry button rect");
+        let close_r = hud.layout().error_close_rect.expect("Close button rect");
+        assert_eq!(
+            hud.on_pointer_button(true, retry_r.x + 10.0, retry_r.y + 10.0, t0),
+            (true, Some(HudAction::RetrySession))
+        );
+        assert_eq!(
+            hud.on_pointer_button(true, close_r.x + 10.0, close_r.y + 10.0, t0),
+            (true, Some(HudAction::Disconnect))
+        );
+
+        // Keyboard Enter retries and Esc closes.
+        assert_eq!(
+            hud.on_keyboard_nav(40, true, false, t0),
+            Some(HudAction::RetrySession)
+        );
+        assert_eq!(
+            hud.on_keyboard_nav(41, true, false, t0),
+            Some(HudAction::Disconnect)
+        );
+
+        // P1-6: While async Retry is in flight ("Retrying..."), duplicate Retry clicks and
+        // Enter presses are suppressed while Close and Esc stay instantaneously responsive!
+        let rev_before_retry = hud.rasterizer_revision();
+        hud.set_fatal_error_retrying(true);
+        assert!(hud.is_fatal_error_retrying());
+        let retrying_pkt = hud.build_render_packet();
+        assert!(retrying_pkt.is_visible());
+        assert!(
+            hud.rasterizer_revision() > rev_before_retry,
+            "entering Retrying... status must re-rasterize the error card surface"
+        );
+        assert_eq!(
+            hud.on_pointer_button(true, retry_r.x + 10.0, retry_r.y + 10.0, t0),
+            (true, None)
+        );
+        assert_eq!(hud.on_keyboard_nav(40, true, false, t0), None);
+        assert_eq!(
+            hud.on_pointer_button(true, close_r.x + 10.0, close_r.y + 10.0, t0),
+            (true, Some(HudAction::Disconnect))
+        );
+        assert_eq!(
+            hud.on_keyboard_nav(41, true, false, t0),
+            Some(HudAction::Disconnect)
+        );
+
+        // Clearing fatal error restores normal capsule auto-hide behavior.
+        hud.clear_fatal_error(t0 + Duration::from_secs(1));
+        assert!(!hud.has_fatal_error());
+        assert!(!hud.layout().controls.is_empty());
     }
 }

@@ -85,6 +85,7 @@ pub enum HudAction {
     SetAudioVolume(f32),
     OpenFilePicker,
     CancelFileTransfer,
+    RetrySession,
     Disconnect,
 }
 
@@ -979,6 +980,7 @@ pub fn apply_hud_action(
         HudAction::CancelFileTransfer => {
             file_transfers.cancel_active();
         }
+        HudAction::RetrySession => {}
         HudAction::Disconnect => {
             session_handle.notify_focus_lost();
             cancel.cancel();

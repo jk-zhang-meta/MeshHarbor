@@ -737,6 +737,13 @@ impl PersistentTileState {
         self.pending_tile_updates = 0;
     }
 
+    /// Full session-boundary reset clearing pending/committed tile state and counters (`P1-7`).
+    pub fn reset_for_new_session(&mut self) {
+        self.reset();
+        self.tiles_applied = 0;
+        self.stale_tiles_dropped = 0;
+    }
+
     /// Notify tile tracker that a new base frame has been staged.
     pub fn on_new_frame(
         &mut self,

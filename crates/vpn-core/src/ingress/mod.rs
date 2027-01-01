@@ -472,6 +472,7 @@ impl IngressRouter {
     async fn try_dial_fabric_transit_tcp(
         &self,
         addr: SocketAddr,
+        allow_fastlane: bool,
     ) -> Result<Option<tokio::net::TcpStream>> {
         let enforced = self.enforce_fabric_policy.load(Ordering::Acquire);
         let fabric_dialer = self.fabric_transit_dialer.read().clone();
@@ -483,7 +484,12 @@ impl IngressRouter {
             }
             return Ok(None);
         };
-        match fd.dial_fabric_tcp(addr, DEFAULT_DIAL_TIMEOUT).await {
+        let dial_res = if allow_fastlane {
+            fd.dial_fabric_tcp(addr, DEFAULT_DIAL_TIMEOUT).await
+        } else {
+            fd.dial_fabric_chain_tcp(addr, DEFAULT_DIAL_TIMEOUT).await
+        };
+        match dial_res {
             Ok(Some(tcp)) => {
                 let _ = tcp.set_nodelay(true);
                 Ok(Some(tcp))
@@ -537,7 +543,7 @@ impl IngressRouter {
                 d.dial_overlay_tcp(addr, DEFAULT_DIAL_TIMEOUT).await?,
             ));
         }
-        if let Some(tcp) = self.try_dial_fabric_transit_tcp(addr).await? {
+        if let Some(tcp) = self.try_dial_fabric_transit_tcp(addr, true).await? {
             return Ok(DispatchedTcpStream::Tcp(tcp));
         }
         let tcp = connect_tcp_protected(addr, &self.binder, DEFAULT_DIAL_TIMEOUT).await?;
@@ -545,8 +551,10 @@ impl IngressRouter {
     }
 
     /// Dial a next-hop `MHVF1` chain endpoint STRICTLY over verified MeshHarbor overlay
-    /// transport (`overlay_dialer` or mesh overlay `100.64.0.0/10`, optionally accelerated via
-    /// local `fabricd` L4 splice route). NEVER falls back to arbitrary public TCP addresses!
+    /// transport (`overlay_dialer` or canonical mesh overlay `100.64.0.0/10`, optionally
+    /// accelerated via local `fabricd` L4 splice route without fast-lane source-IP
+    /// substitution so `expected_prev_overlay_ip` stays exact). NEVER falls back to
+    /// arbitrary public TCP addresses!
     pub(crate) async fn dial_verified_overlay_tcp_dispatched(
         &self,
         addr: SocketAddr,
@@ -560,7 +568,7 @@ impl IngressRouter {
             ));
         }
         if is_mesh_overlay_ip(addr.ip()) {
-            if let Some(tcp) = self.try_dial_fabric_transit_tcp(addr).await? {
+            if let Some(tcp) = self.try_dial_fabric_transit_tcp(addr, false).await? {
                 return Ok(DispatchedTcpStream::Tcp(tcp));
             }
             let tcp = connect_tcp_protected(addr, &self.binder, DEFAULT_DIAL_TIMEOUT).await?;

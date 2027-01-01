@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::media_engine::{MIME_TYPE_VP8, MediaEngine};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
@@ -40,7 +40,9 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::signaling_state::RTCSignalingState;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
-use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::track::track_remote::TrackRemote;
 
@@ -361,6 +363,40 @@ fn spawn_webrtc_recovery_writer(
     tx
 }
 
+/// Build `RTCRtpCodecParameters` for a VP8 placeholder track matching `webrtc-rs`'s
+/// `MediaEngine::register_default_codecs()` (`video/VP8`, 90 kHz, PT 96).
+///
+/// Advertised strictly AFTER H.264 and ONLY when `open_video_bytes_dc == true` so
+/// previous-generation `meshharbord` daemons whose `#2231` DataChannel placeholder logic
+/// falls back exclusively to `"vp8"` when the SDP offer lacks HEVC/VP9 succeed on
+/// `create_answer()` without `"RTPSender created with no codecs"`.
+fn vp8_placeholder_codec_parameters() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        capability: RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_VP8.to_string(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: String::new(),
+            rtcp_feedback: h264_codec_parameters().capability.rtcp_feedback,
+        },
+        payload_type: 96,
+        ..Default::default()
+    }
+}
+
+/// Ordered video RTP codec preferences pinned onto the viewer's `recvonly` video transceiver:
+/// - Plain RTP sessions (`open_video_bytes_dc == false`): strictly H.264 only.
+/// - DataChannel video sessions (`open_video_bytes_dc == true`): H.264 first, followed by
+///   VP8 as an RFC 7742 placeholder codec for mixed-version compatibility with previous-gen
+///   `meshharbord` daemons (`#2231`).
+fn video_offer_codec_preferences(open_video_bytes_dc: bool) -> Vec<RTCRtpCodecParameters> {
+    if open_video_bytes_dc {
+        vec![h264_codec_parameters(), vp8_placeholder_codec_parameters()]
+    } else {
+        vec![h264_codec_parameters()]
+    }
+}
+
 /// Production WebRTC `RTCPeerConnection` transport implementing [`MediaTransport`].
 pub struct WebRtcMediaTransport {
     session_id: String,
@@ -412,7 +448,8 @@ impl WebRtcMediaTransport {
                 .map_err(|e| ViewerError::Transport(format!("new_peer_connection failed: {e}")))?,
         );
 
-        // 1. Add `recvonly` H.264 video transceiver (+ optional Opus audio iff AUDIO granted).
+        // 1. Add `recvonly` video transceiver: strictly H.264 on plain RTP, or H.264 + VP8
+        //    placeholder when opening `"video-bytes"` DC for mixed-version host compat (`P1-3`).
         let video_tr = pc
             .add_transceiver_from_kind(
                 RTPCodecType::Video,
@@ -423,9 +460,16 @@ impl WebRtcMediaTransport {
             )
             .await
             .map_err(|e| ViewerError::Transport(format!("add video transceiver failed: {e}")))?;
-        let _ = video_tr
-            .set_codec_preferences(vec![h264_codec_parameters()])
-            .await;
+        if let Err(e) = video_tr
+            .set_codec_preferences(video_offer_codec_preferences(cfg.open_video_bytes_dc))
+            .await
+        {
+            warn!(
+                %e,
+                open_video_bytes_dc = cfg.open_video_bytes_dc,
+                "failed to set video transceiver codec preferences"
+            );
+        }
 
         if cfg.audio_enabled && cfg.effective_permissions.contains(Permissions::AUDIO) {
             let audio_tr = pc
@@ -1916,6 +1960,141 @@ mod tests {
         assert!(transport.local_offer_ufrag().is_some());
 
         transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn p1_3_dc_hevc_offer_negotiates_cleanly_with_older_vp8_only_placeholder_daemon() {
+        use webrtc::track::track_local::TrackLocal;
+        use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+
+        // 1. DataChannel video launch (`open_video_bytes_dc: true`) emits H.264 first AND
+        //    VP8 second so a previous-generation `meshharbord` whose `#2231` placeholder logic
+        //    falls back strictly to `"vp8"` succeeds on `create_answer()` without error!
+        let (ws_tx, mut ws_rx) = mpsc::channel::<String>(128);
+        let (ev_tx, _ev_rx) = mpsc::channel::<TransportEvent>(32);
+        let transport_dc = WebRtcMediaTransport::create_and_send_offer(
+            WebRtcTransportConfig {
+                session_id: "sess-p1-3-dc".into(),
+                effective_permissions: Permissions::VIEW,
+                audio_enabled: false,
+                chunk_framing: true,
+                open_video_bytes_dc: true,
+                offer_gen: 1,
+            },
+            &[],
+            ws_tx,
+            ev_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("DC create_and_send_offer");
+
+        let offer_msg = ws_rx.recv().await.expect("offer signaling msg");
+        let offer_val: serde_json::Value = serde_json::from_str(&offer_msg).unwrap();
+        let offer_sdp = offer_val["sdp"].as_str().unwrap().to_string();
+        let h264_pos = offer_sdp
+            .find("a=rtpmap:")
+            .and_then(|_| offer_sdp.find("H264/90000"))
+            .expect("DC offer must advertise H264");
+        let vp8_pos = offer_sdp
+            .find("VP8/90000")
+            .expect("DC offer must advertise VP8 placeholder for older daemons");
+        assert!(
+            h264_pos < vp8_pos,
+            "H264 must remain higher preference than VP8 placeholder"
+        );
+
+        // Simulate the exact `HEAD` (previous-generation) `meshharbord::peer::rtp_track_codec`
+        // fallback logic for `chosen = "h265"`, `transport = Some("data-channel-hevc")`:
+        // falls back strictly to `"vp8"` iff offer lacks H265/HEVC and names VP8!
+        let older_daemon_track_codec = |chosen: &str, offer: &str| -> &'static str {
+            let has_chosen = offer.contains("H265/90000") || offer.contains("HEVC/90000");
+            let has_vp8 = offer.contains("VP8/90000");
+            if has_chosen || !has_vp8 {
+                if chosen.eq_ignore_ascii_case("h265") {
+                    "h265"
+                } else {
+                    "h264"
+                }
+            } else {
+                "vp8"
+            }
+        };
+        assert_eq!(older_daemon_track_codec("h265", &offer_sdp), "vp8");
+
+        // Now drive a real `webrtc-rs` answering PeerConnection acting as that older daemon
+        // attaching a `video/VP8` placeholder track and calling `create_answer(None)`.
+        let mut ans_engine = MediaEngine::default();
+        ans_engine.register_default_codecs().unwrap();
+        let ans_registry = register_default_interceptors(Registry::new(), &mut ans_engine).unwrap();
+        let ans_api = APIBuilder::new()
+            .with_media_engine(ans_engine)
+            .with_interceptor_registry(ans_registry)
+            .build();
+        let ans_pc = ans_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap();
+        let vp8_track = Arc::new(TrackLocalStaticSample::new(
+            vp8_placeholder_codec_parameters().capability,
+            "video".to_string(),
+            "meshharbor-screen".to_string(),
+        ));
+        ans_pc
+            .add_track(Arc::clone(&vp8_track) as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .expect("older daemon add_track(vp8)");
+        ans_pc
+            .set_remote_description(RTCSessionDescription::offer(offer_sdp).unwrap())
+            .await
+            .expect("older daemon set_remote_description");
+        let answer = ans_pc
+            .create_answer(None)
+            .await
+            .expect("older daemon create_answer with VP8 placeholder must succeed");
+        assert!(
+            answer.sdp.contains("VP8/90000"),
+            "older daemon SDP answer must negotiate VP8 placeholder cleanly"
+        );
+        // Viewer applies the older daemon's answer cleanly without error!
+        let outcome = transport_dc
+            .apply_sdp_answer(answer.sdp, Some(1))
+            .await
+            .expect("viewer apply_sdp_answer from older daemon");
+        assert_eq!(outcome, ApplyAnswerOutcome::Applied);
+
+        ans_pc.close().await.unwrap();
+        transport_dc.close().await.unwrap();
+
+        // 2. Plain RTP launch (`open_video_bytes_dc: false`) remains strictly H.264-only
+        //    (does NOT advertise VP8), preserving plain H.264 RTP and `#2251` behavior.
+        let (ws_tx2, mut ws_rx2) = mpsc::channel::<String>(128);
+        let (ev_tx2, _ev_rx2) = mpsc::channel::<TransportEvent>(32);
+        let transport_rtp = WebRtcMediaTransport::create_and_send_offer(
+            WebRtcTransportConfig {
+                session_id: "sess-p1-3-rtp".into(),
+                effective_permissions: Permissions::VIEW,
+                audio_enabled: false,
+                chunk_framing: false,
+                open_video_bytes_dc: false,
+                offer_gen: 1,
+            },
+            &[],
+            ws_tx2,
+            ev_tx2,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("RTP create_and_send_offer");
+        let rtp_offer_msg = ws_rx2.recv().await.expect("RTP offer signaling msg");
+        let rtp_offer_val: serde_json::Value = serde_json::from_str(&rtp_offer_msg).unwrap();
+        let rtp_sdp = rtp_offer_val["sdp"].as_str().unwrap();
+        assert!(rtp_sdp.contains("H264/90000"));
+        assert!(
+            !rtp_sdp.contains("VP8/90000"),
+            "plain RTP offer must remain strictly H.264-only"
+        );
+        transport_rtp.close().await.unwrap();
     }
 
     #[tokio::test]

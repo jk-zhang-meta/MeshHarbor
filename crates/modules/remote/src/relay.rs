@@ -174,6 +174,10 @@ pub fn wire_rc_relay(state: &RemoteState) {
                     .get("silent_monitor")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let superadmin_override = body
+                    .get("superadmin_override")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let frame: ClientMsg = serde_json::from_value(
                     body.get("frame")
                         .cloned()
@@ -345,7 +349,7 @@ pub fn wire_rc_relay(state: &RemoteState) {
                     share_files_account: None,
                     continues,
                     silent_monitor,
-                    superadmin_override: false,
+                    superadmin_override,
                 };
                 let mut session = None;
                 let dispatched = hub.dispatch_capturing_session(&ctx, frame, &mut session);
@@ -517,6 +521,7 @@ pub async fn relay_rc_frame(
     // session landing on the other pod would skip the cap.
     org_session_cap: Option<u32>,
     silent_monitor: bool,
+    superadmin_override: bool,
     raw_frame: &serde_json::Value,
 ) -> Result<Option<(String, String)>, ()> {
     let Some(bus) = state.cluster_bus.clone() else {
@@ -542,6 +547,7 @@ pub async fn relay_rc_frame(
         "lock_on_end": lock_on_end,
         "org_session_cap": org_session_cap,
         "silent_monitor": silent_monitor,
+        "superadmin_override": superadmin_override,
         "frame": raw_frame,
     });
     match bus.request(owner_pod, "rc.cmd", body).await {

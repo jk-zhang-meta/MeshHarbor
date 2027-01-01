@@ -847,7 +847,12 @@ struct AuthSnapshot {
     by_vless_uuid: HashMap<[u8; 16], [u8; 32]>,
     by_ss2022_eih: HashMap<[u8; 16], [u8; 32]>,
     by_hy2_hash: HashMap<[u8; 32], [u8; 32]>,
-    /// Per-user overlay IPs of Entry nodes granted to that user (pushed by control plane).
+    /// Per-user server-authoritative canonical overlay IPs of Entry nodes granted to that
+    /// user (strictly revision-fenced by `min_rev_by_user`, never polluted by rejected stale
+    /// rows) (`P1-R3-3`).
+    canonical_entry_ips_by_user: HashMap<String, HashSet<IpAddr>>,
+    /// Effective per-user Entry IPs (canonical overlay IPs + any currently active fast-lane
+    /// `100.126.x.y` peer IPs) evaluated on the lock-free admission hot path.
     authorized_entry_ips_by_user: HashMap<String, HashSet<IpAddr>>,
     /// Set `true` when populated via `replace_all_with_limits_and_entries` so an empty
     /// per-user entry set strictly denies all non-direct peers instead of falling back.
@@ -1233,6 +1238,7 @@ impl NodeAuthTable {
                 .map(|(h, r, g)| (h, r, g, None, None))
                 .collect(),
             false,
+            |canonical| canonical.clone(),
         );
     }
 
@@ -1249,6 +1255,7 @@ impl NodeAuthTable {
                 .map(|(h, r, g, l)| (h, r, g, Some(l), None))
                 .collect(),
             false,
+            |canonical| canonical.clone(),
         );
     }
 
@@ -1272,6 +1279,35 @@ impl NodeAuthTable {
                 .map(|(h, r, g, l, eips)| (h, r, g, Some(l), Some(eips)))
                 .collect(),
             true,
+            |canonical| canonical.clone(),
+        );
+    }
+
+    /// Atomically replace the table, Xboard [`UserQuotaLimits`], AND per-user canonical
+    /// Entry overlay IPs while running `expand_entry_ips` (e.g. live `mh-kwg0` fast-lane
+    /// peer IP resolution) INSIDE `self.write_lock` ONLY over revision-accepted and
+    /// preserved canonical Entry IPs (`P1-R3-2`, `P1-R3-3`).
+    #[allow(clippy::type_complexity)]
+    pub fn replace_all_with_limits_and_expanded_entries<F>(
+        &self,
+        entries: Vec<(
+            [u8; 32],
+            Option<[u8; 32]>,
+            UserVpnGrant,
+            UserQuotaLimits,
+            HashSet<IpAddr>,
+        )>,
+        expand_entry_ips: F,
+    ) where
+        F: Fn(&HashSet<IpAddr>) -> HashSet<IpAddr>,
+    {
+        self.replace_all_inner(
+            entries
+                .into_iter()
+                .map(|(h, r, g, l, eips)| (h, r, g, Some(l), Some(eips)))
+                .collect(),
+            true,
+            expand_entry_ips,
         );
     }
 
@@ -1373,10 +1409,79 @@ impl NodeAuthTable {
         let _g = self.write_lock.lock();
         let mut next = (**self.snapshot.load()).clone();
         let norm: HashSet<IpAddr> = ips.into_iter().map(canonical_ip).collect();
-        next.authorized_entry_ips_by_user.insert(user_id.into(), norm);
+        let uid = user_id.into();
+        next.canonical_entry_ips_by_user
+            .insert(uid.clone(), norm.clone());
+        next.authorized_entry_ips_by_user.insert(uid, norm);
         next.table_version = next.table_version.saturating_add(1);
         self.snapshot.store(Arc::new(next));
         self.wake_watchers();
+    }
+
+    /// Atomically recompute and refresh per-user `authorized_entry_ips` INSIDE
+    /// `self.write_lock` strictly from the revision-fenced `canonical_entry_ips_by_user`
+    /// stored in the current snapshot (never touching grants, `min_rev_by_user`,
+    /// `revoke_user_exit` revocations, quotas, or transit routes) (`P1-R3-2`, `P1-R3-3`).
+    /// Returns `true` iff the effective per-user entry IP map changed.
+    pub fn refresh_authorized_entry_ips_from_canonical<F>(&self, expand_entry_ips: F) -> bool
+    where
+        F: Fn(&HashSet<IpAddr>) -> HashSet<IpAddr>,
+    {
+        let _g = self.write_lock.lock();
+        let prev = self.snapshot.load();
+        if !prev.has_per_user_entry_ips || prev.canonical_entry_ips_by_user.is_empty() {
+            return false;
+        }
+        let next_map: HashMap<String, HashSet<IpAddr>> = prev
+            .canonical_entry_ips_by_user
+            .iter()
+            .map(|(uid, canonical_ips)| {
+                (
+                    uid.clone(),
+                    expand_entry_ips(canonical_ips)
+                        .into_iter()
+                        .map(canonical_ip)
+                        .collect(),
+                )
+            })
+            .collect();
+        if prev.authorized_entry_ips_by_user == next_map {
+            return false;
+        }
+        let mut next = (**prev).clone();
+        next.authorized_entry_ips_by_user = next_map;
+        next.table_version = next.table_version.saturating_add(1);
+        self.snapshot.store(Arc::new(next));
+        self.wake_watchers();
+        true
+    }
+
+    /// Atomically refresh per-user `authorized_entry_ips` (e.g. when `mh-kwg0` fast-lane
+    /// peer availability changes) WITHOUT modifying user grants, `min_rev_by_user`,
+    /// `revoke_user_exit` revocations, quotas, or transit routes (`P1-R2-5`).
+    /// Returns `true` iff the effective per-user entry IP map changed.
+    pub fn replace_authorized_entry_ips_by_user(
+        &self,
+        entry_ips_by_user: HashMap<String, HashSet<IpAddr>>,
+    ) -> bool {
+        let _g = self.write_lock.lock();
+        let prev = self.snapshot.load();
+        if !prev.has_per_user_entry_ips {
+            return false;
+        }
+        let next_map: HashMap<String, HashSet<IpAddr>> = entry_ips_by_user
+            .into_iter()
+            .map(|(uid, ips)| (uid, ips.into_iter().map(canonical_ip).collect()))
+            .collect();
+        if prev.authorized_entry_ips_by_user == next_map {
+            return false;
+        }
+        let mut next = (**prev).clone();
+        next.authorized_entry_ips_by_user = next_map;
+        next.table_version = next.table_version.saturating_add(1);
+        self.snapshot.store(Arc::new(next));
+        self.wake_watchers();
+        true
     }
 
     /// Check whether `peer_ip` is an authorized Entry node overlay IP for the user
@@ -1418,7 +1523,7 @@ impl NodeAuthTable {
         }
     }
 
-    fn replace_all_inner(
+    fn replace_all_inner<F>(
         &self,
         entries: Vec<(
             [u8; 32],
@@ -1428,7 +1533,10 @@ impl NodeAuthTable {
             Option<HashSet<IpAddr>>,
         )>,
         has_per_user_entry_ips: bool,
-    ) {
+        expand_entry_ips: F,
+    ) where
+        F: Fn(&HashSet<IpAddr>) -> HashSet<IpAddr>,
+    {
         let _g = self.write_lock.lock();
         let prev = self.snapshot.load();
         let mut next = AuthSnapshot {
@@ -1441,6 +1549,7 @@ impl NodeAuthTable {
             by_vless_uuid: HashMap::new(),
             by_ss2022_eih: HashMap::new(),
             by_hy2_hash: HashMap::new(),
+            canonical_entry_ips_by_user: HashMap::new(),
             authorized_entry_ips_by_user: HashMap::new(),
             has_per_user_entry_ips,
             can_forward_by_user: HashMap::new(),
@@ -1451,6 +1560,7 @@ impl NodeAuthTable {
 
         let mut stale_users: HashSet<String> = HashSet::new();
         let mut fresh_users: HashSet<String> = HashSet::new();
+        let mut accepted_rev_by_user: HashMap<String, u64> = HashMap::new();
 
         for (token_hash, raw_token, grant, limits, entry_ips) in entries {
             let min_rev = next
@@ -1463,15 +1573,23 @@ impl NodeAuthTable {
                 continue;
             }
             fresh_users.insert(grant.user_id.clone());
+            let prev_batch_rev = accepted_rev_by_user.insert(
+                grant.user_id.clone(),
+                grant.credential_rev,
+            );
             if let Some(lim) = limits {
                 self.quota.set_user_limits(grant.user_id.clone(), lim);
             }
             if let Some(eips) = entry_ips {
                 let norm: HashSet<IpAddr> = eips.into_iter().map(canonical_ip).collect();
-                next.authorized_entry_ips_by_user
+                let entry_set = next
+                    .canonical_entry_ips_by_user
                     .entry(grant.user_id.clone())
-                    .or_default()
-                    .extend(norm);
+                    .or_default();
+                if prev_batch_rev.is_some_and(|r| grant.credential_rev > r) {
+                    entry_set.clear();
+                }
+                entry_set.extend(norm);
             }
             if has_per_user_entry_ips {
                 // On `replace_all_with_limits_and_entries` (populated from `VpnNodeAuthTablePayload`),
@@ -1516,7 +1634,10 @@ impl NodeAuthTable {
             if let Some(&raw) = prev.raw_token_by_user.get(&uid) {
                 next.raw_token_by_user.insert(uid.clone(), raw);
             }
-            if let Some(eips) = prev.authorized_entry_ips_by_user.get(&uid) {
+            if let Some(cips) = prev.canonical_entry_ips_by_user.get(&uid) {
+                next.canonical_entry_ips_by_user
+                    .insert(uid.clone(), cips.clone());
+            } else if let Some(eips) = prev.authorized_entry_ips_by_user.get(&uid) {
                 next.authorized_entry_ips_by_user
                     .insert(uid.clone(), eips.clone());
             }
@@ -1525,6 +1646,16 @@ impl NodeAuthTable {
             {
                 next.can_forward_by_user.insert(uid, can_fwd);
             }
+        }
+        // Derive effective `authorized_entry_ips_by_user` INSIDE `self.write_lock` strictly
+        // from revision-accepted & preserved `canonical_entry_ips_by_user` (`P1-R3-2`, `P1-R3-3`).
+        for (uid, canonical_ips) in &next.canonical_entry_ips_by_user {
+            let expanded: HashSet<IpAddr> = expand_entry_ips(canonical_ips)
+                .into_iter()
+                .map(canonical_ip)
+                .collect();
+            next.authorized_entry_ips_by_user
+                .insert(uid.clone(), expanded);
         }
         next.rebuild_secondary_indexes();
         self.snapshot.store(Arc::new(next));
@@ -1551,6 +1682,8 @@ impl NodeAuthTable {
             next.raw_token_by_hash.remove(&h);
         }
         next.raw_token_by_user.remove(user_id);
+        next.canonical_entry_ips_by_user.remove(user_id);
+        next.authorized_entry_ips_by_user.remove(user_id);
         next.min_rev_by_user
             .insert(user_id.to_string(), max_rev.saturating_add(1));
         next.rebuild_secondary_indexes();
@@ -2785,5 +2918,81 @@ mod tests {
             auth.check_and_acquire_flow(&user.user_id, None).unwrap_err(),
             FlowRejectReason::QuotaExceeded
         );
+    }
+
+    #[test]
+    fn p1_r3_3_canonical_entry_ips_respect_credential_rev_fence_across_refresh() {
+        let auth = NodeAuthTable::new();
+        let tok_v2 = [0x22u8; 32];
+        let tok_v1 = [0x11u8; 32];
+        let ip_a: IpAddr = "100.65.10.5".parse().unwrap();
+        let ip_a_kwg: IpAddr = "100.126.10.5".parse().unwrap();
+        let ip_b: IpAddr = "100.65.20.9".parse().unwrap();
+        let ip_b_kwg: IpAddr = "100.126.20.9".parse().unwrap();
+        let exits: HashSet<String> = ["exit-hk".to_string()].into_iter().collect();
+
+        // 1. Apply rev 2 with canonical entry IP A.
+        auth.replace_all_with_limits_and_expanded_entries(
+            vec![(
+                hash_user_token(&tok_v2),
+                None,
+                UserVpnGrant {
+                    user_id: "alice".into(),
+                    credential_rev: 2,
+                    allowed_exit_ids: exits.clone(),
+                    allow_direct_exit: false,
+                    expires_at_ms: 0,
+                    vless_uuid: None,
+                    ss2022_user_psk: None,
+                    hy2_auth_token: None,
+                },
+                UserQuotaLimits::default(),
+                [ip_a].into_iter().collect(),
+            )],
+            |c| c.clone(),
+        );
+        assert_eq!(auth.is_authorized_entry_ip_for_token(&tok_v2, ip_a), Some(true));
+        assert_eq!(auth.is_authorized_entry_ip_for_token(&tok_v2, ip_b), Some(false));
+
+        // 2. Apply stale rev 1 with canonical entry IP B -> rejected by revision fence;
+        //    canonical cache MUST preserve rev 2's IP A!
+        auth.replace_all_with_limits_and_expanded_entries(
+            vec![(
+                hash_user_token(&tok_v1),
+                None,
+                UserVpnGrant {
+                    user_id: "alice".into(),
+                    credential_rev: 1,
+                    allowed_exit_ids: exits,
+                    allow_direct_exit: false,
+                    expires_at_ms: 0,
+                    vless_uuid: None,
+                    ss2022_user_psk: None,
+                    hy2_auth_token: None,
+                },
+                UserQuotaLimits::default(),
+                [ip_b].into_iter().collect(),
+            )],
+            |c| c.clone(),
+        );
+        assert_eq!(auth.is_authorized_entry_ip_for_token(&tok_v2, ip_a), Some(true));
+        assert_eq!(auth.is_authorized_entry_ip_for_token(&tok_v2, ip_b), Some(false));
+
+        // 3. Subsequent peer refresh expands ONLY rev 2's canonical IP A -> {A, A_kwg},
+        //    and NEVER regresses to rejected rev 1's IP B or B_kwg!
+        assert!(auth.refresh_authorized_entry_ips_from_canonical(|canonical| {
+            let mut out = canonical.clone();
+            if canonical.contains(&ip_a) {
+                out.insert(ip_a_kwg);
+            }
+            if canonical.contains(&ip_b) {
+                out.insert(ip_b_kwg);
+            }
+            out
+        }));
+        assert_eq!(auth.is_authorized_entry_ip_for_token(&tok_v2, ip_a), Some(true));
+        assert_eq!(auth.is_authorized_entry_ip_for_token(&tok_v2, ip_a_kwg), Some(true));
+        assert_eq!(auth.is_authorized_entry_ip_for_token(&tok_v2, ip_b), Some(false));
+        assert_eq!(auth.is_authorized_entry_ip_for_token(&tok_v2, ip_b_kwg), Some(false));
     }
 }

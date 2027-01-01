@@ -48,6 +48,27 @@ const fn default_audio_enabled() -> bool {
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    static DYNAMIC_CODEC_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Build the pure static baseline `browser_caps` list (H.264 baseline + all native
+/// viewer extensions) WITHOUT invoking [`probe_supported_codecs`] or touching any
+/// GPU/OS decoder driver (`P1-R3-1`).
+///
+/// Live hardware/software codec capabilities are probed strictly later via
+/// [`ValidatedViewerLaunch::bind_gpu_context`] inside the cancelable off-thread
+/// startup/retry worker after the parent-death watcher is installed.
+pub fn build_static_baseline_browser_caps() -> Vec<String> {
+    let mut caps = Vec::with_capacity(1 + NATIVE_VIEWER_EXT_CAPS.len());
+    caps.push(VideoCodec::H264.wire_name().to_string());
+    for ext in NATIVE_VIEWER_EXT_CAPS {
+        caps.push(ext.to_string());
+    }
+    caps
+}
+
 /// Build the dynamic `browser_caps` capability list for `rc:session.request` by probing
 /// actually available hardware/software video decoders for `gpu_ctx` and appending all
 /// supported MeshHarbor native viewer extensions.
@@ -55,6 +76,9 @@ pub fn build_dynamic_browser_caps(
     gpu_ctx: &GpuDecodeContext,
     preferred_codec: Option<&str>,
 ) -> Vec<String> {
+    #[cfg(test)]
+    DYNAMIC_CODEC_PROBE_CALLS.with(|c| c.set(c.get() + 1));
+
     let probed = probe_supported_codecs(gpu_ctx);
     let mut caps: Vec<String> = Vec::with_capacity(probed.len() + NATIVE_VIEWER_EXT_CAPS.len() + 1);
 
@@ -82,6 +106,79 @@ pub fn build_dynamic_browser_caps(
     caps
 }
 
+/// Resolve the effective `preferred_transport` sent on `rc:session.request`.
+///
+/// When the launch grant omits `preferred_transport` (or passes `"auto"`) and no pinned
+/// HarborFabric QUIC direct endpoint is configured, select the DataChannel video transport
+/// matching the probed/preferred decoder (`data-channel-hevc`, `data-channel-vp9-444`, or
+/// `data-channel-h264`) so hardware HEVC/VP9 and frontier extensions (`ext:dc-fec`,
+/// `ext:lossless-tiles`, `ext:frame-telemetry`) negotiate cleanly over `"video-bytes"` while
+/// the SDP video track stays H.264.
+pub fn resolve_effective_transport(
+    explicit_transport: Option<&str>,
+    preferred_codec: Option<&str>,
+    chroma_pref: Option<&str>,
+    browser_caps: &[String],
+    has_quic_direct: bool,
+) -> Option<String> {
+    let has_cap = |wire: &str| browser_caps.iter().any(|c| c.eq_ignore_ascii_case(wire));
+    match explicit_transport.map(str::trim).filter(|s| !s.is_empty()) {
+        // Explicit `data-channel-*`, `quic_direct`, or `webrtc` stays verbatim.
+        Some(raw) if !raw.eq_ignore_ascii_case("auto") => Some(raw.to_string()),
+        // `"auto"` or omitted with a pinned QUIC direct endpoint preserves QUIC-first Auto.
+        explicit if has_quic_direct => explicit.map(str::to_string),
+        // Zero-flag WebRTC launch: route HEVC / VP9 4:4:4 over `"video-bytes"` DataChannel!
+        _ => {
+            let wants_444 = chroma_pref.is_some_and(|c| c.trim() == "444");
+            if wants_444 && has_cap("vp9") && preferred_codec != Some("h265") {
+                return Some("data-channel-vp9-444".to_string());
+            }
+            match preferred_codec {
+                Some("h265") if has_cap("h265") => Some("data-channel-hevc".to_string()),
+                Some("vp9") if has_cap("vp9") => Some("data-channel-vp9-444".to_string()),
+                Some("h264") => Some("data-channel-h264".to_string()),
+                _ => {
+                    if has_cap("h265") {
+                        Some("data-channel-hevc".to_string())
+                    } else if has_cap("vp9") {
+                        Some("data-channel-vp9-444".to_string())
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Defense-in-depth: WebRTC RTP offers H.264 only (`set_codec_preferences([H264])`).
+/// Whenever a WebRTC session will NOT request a `data-channel-*` video transport (and
+/// has no pinned QUIC direct endpoint), strip non-H.264 video codecs from `browser_caps`
+/// (retaining H.264 + all `ext:*` tokens) so a plain RTP session never negotiates H.265/VP9
+/// against an H.264-only SDP offer (`no_common_codec`).
+pub fn align_browser_caps_for_transport(
+    browser_caps: Vec<String>,
+    effective_transport: Option<&str>,
+    has_quic_direct: bool,
+) -> Vec<String> {
+    let uses_dc = effective_transport
+        .is_some_and(|t| t.to_ascii_lowercase().starts_with("data-channel"));
+    if uses_dc || has_quic_direct {
+        return browser_caps;
+    }
+    let mut out: Vec<String> = browser_caps
+        .into_iter()
+        .filter(|cap| match VideoCodec::from_wire_name(cap) {
+            Some(VideoCodec::H264) | None => true,
+            Some(_) => false,
+        })
+        .collect();
+    if !out.iter().any(|c| c.eq_ignore_ascii_case("h264")) {
+        out.insert(0, VideoCodec::H264.wire_name().to_string());
+    }
+    out
+}
+
 /// Classify the active decoder tier (`"VramHw"`, `"RamHw"`, or `"RamSw"`) for rich
 /// real-machine benchmark telemetry.
 pub fn classify_decoder_tier(decoder: &str, zero_copy_active: bool) -> &'static str {
@@ -101,6 +198,20 @@ pub fn classify_decoder_tier(decoder: &str, zero_copy_active: bool) -> &'static 
     }
 }
 
+/// Return `true` when a pre-connect session/handshake error indicates codec or SDP
+/// negotiation incompatibility against an older host (e.g., an older daemon rejecting
+/// `data-channel-hevc` or refusing a multi-codec `browser_caps` list against H.264 SDP).
+pub fn is_codec_setup_compat_error(code: &str, message: &str) -> bool {
+    let code_l = code.trim().to_ascii_lowercase();
+    if matches!(code_l.as_str(), "no_common_codec" | "unsupported_codec") {
+        return true;
+    }
+    let msg_l = message.to_ascii_lowercase();
+    msg_l.contains("rtpsender created with no codecs")
+        || msg_l.contains("no_common_codec")
+        || msg_l.contains("no common codec")
+}
+
 /// Validated launch bundle ready for native window / GPU presenter initialization and
 /// `start_viewer_session_with_options(...)`.
 #[derive(Debug, Clone)]
@@ -109,18 +220,302 @@ pub struct ValidatedViewerLaunch {
     pub options: ViewerSessionOptions,
     pub escape_hotkey: EscapeHotkey,
     pub preferred_codec: Option<String>,
+    pub explicit_preferred_transport: Option<String>,
     pub host_input_caps: HostInputCaps,
     pub agent_name: String,
 }
 
 impl ValidatedViewerLaunch {
+    /// Validate every field of `grant` and convert it into a [`ValidatedViewerLaunch`]
+    /// using ONLY pure static baseline capabilities (`H.264` + native viewer extensions)
+    /// and `GpuDecodeContext::None` — performing ZERO hardware/software decoder probing
+    /// (`P1-R3-1`).
+    ///
+    /// Live hardware decoder probing (`probe_supported_codecs`) is strictly deferred to
+    /// [`Self::bind_gpu_context`], invoked off-thread in the cancelable startup/retry
+    /// pipeline only AFTER the parent-death watcher is active.
+    pub fn from_grant(grant: &ViewerLaunchGrant) -> Result<Self> {
+        if grant.schema_version != LAUNCH_GRANT_SCHEMA_VERSION {
+            bail!(
+                "unsupported launch grant schema_version {} (expected {LAUNCH_GRANT_SCHEMA_VERSION})",
+                grant.schema_version
+            );
+        }
+        if grant.server_url.trim().is_empty() {
+            bail!("launch grant server_url must not be empty");
+        }
+        if grant.ws_token.is_empty() {
+            bail!("launch grant ws_token must not be empty");
+        }
+        let tenant_oid = ObjectId::parse_str(grant.tenant_id.trim())
+            .with_context(|| format!("invalid tenant_id {:?}", grant.tenant_id))?;
+        let agent_oid = ObjectId::parse_str(grant.agent_id.trim())
+            .with_context(|| format!("invalid agent_id {:?}", grant.agent_id))?;
+
+        let share_grant_id = match grant
+            .share_grant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let oid = ObjectId::parse_str(raw)
+                    .with_context(|| format!("invalid share_grant_id {raw:?}"))?;
+                Some(oid.to_hex())
+            }
+            None => None,
+        };
+
+        let mut permissions = Permissions::from_wire_names(&grant.permissions)
+            .with_context(|| format!("invalid permissions wire string {:?}", grant.permissions))?;
+        if !permissions.contains(Permissions::VIEW) {
+            bail!("launch grant permissions must include VIEW");
+        }
+        if grant.is_cross_account {
+            // Defense-in-depth: cross-account superadmin sessions NEVER share clipboard!
+            permissions.remove(Permissions::CLIPBOARD);
+        }
+
+        let ws_cookie_header = match grant.ws_cookie_header.as_ref() {
+            Some(tok) if !tok.is_empty() => {
+                let raw = tok.as_str().trim();
+                if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+                    bail!("ws_cookie_header contains forbidden control characters");
+                }
+                Some(RedactedToken::new(raw.to_string()))
+            }
+            _ => None,
+        };
+
+        let quic_auth_token = match grant.quic_auth_token.as_ref() {
+            Some(tok) if !tok.is_empty() => {
+                let raw = tok.as_str().trim();
+                if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+                    bail!("quic_auth_token contains forbidden control characters");
+                }
+                Some(RedactedToken::new(raw.to_string()))
+            }
+            _ => None,
+        };
+
+        let preferred_codec = match grant
+            .preferred_codec
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let codec = VideoCodec::from_wire_name(raw)
+                    .ok_or_else(|| anyhow::anyhow!("invalid preferred_codec {raw:?}"))?;
+                Some(codec.wire_name().to_string())
+            }
+            None => None,
+        };
+
+        let chroma_pref = match grant
+            .chroma_pref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => match raw {
+                "420" | "444" => Some(raw.to_string()),
+                _ => bail!("invalid chroma_pref {raw:?} (expected \"420\" or \"444\")"),
+            },
+            None => None,
+        };
+
+        let escape_hotkey = match grant
+            .escape_hotkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(spec) => EscapeHotkey::parse(spec)
+                .map_err(|e| anyhow::anyhow!("invalid escape_hotkey: {e}"))?,
+            None => EscapeHotkey::default(),
+        };
+
+        let quic_endpoint = match grant
+            .quic_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let parsed: std::net::SocketAddr = raw
+                    .parse()
+                    .with_context(|| format!("invalid quic_endpoint {raw:?}"))?;
+                Some(parsed.to_string())
+            }
+            None => None,
+        };
+
+        let quic_cert_sha256 = match grant
+            .quic_cert_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let digest = parse_cert_sha256_hex(raw)
+                    .map_err(|e| anyhow::anyhow!("invalid quic_cert_sha256: {e}"))?;
+                Some(digest.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            }
+            None => None,
+        };
+
+        let explicit_preferred_transport = match grant
+            .preferred_transport
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                if raw.to_ascii_lowercase().starts_with("data-channel") {
+                    Some(raw.to_string())
+                } else {
+                    let parsed = PreferredMediaTransport::parse(raw)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if parsed == PreferredMediaTransport::QuicDirect
+                        && (quic_endpoint.is_none() || quic_cert_sha256.is_none())
+                    {
+                        bail!(
+                            "preferred_transport=\"quic_direct\" requires both quic_endpoint and quic_cert_sha256"
+                        );
+                    }
+                    Some(parsed.wire_name().to_string())
+                }
+            }
+            None => None,
+        };
+
+        let host_input_caps = HostInputCaps::from_wire_caps(&grant.host_caps);
+
+        // P1-R3-1: Pure static baseline caps — NEVER call `probe_supported_codecs` during
+        // grant validation before the parent-death pipe watcher is installed!
+        let baseline_caps = build_static_baseline_browser_caps();
+        let has_quic_direct = quic_endpoint.is_some() && quic_cert_sha256.is_some();
+        let preferred_transport = resolve_effective_transport(
+            explicit_preferred_transport.as_deref(),
+            preferred_codec.as_deref(),
+            chroma_pref.as_deref(),
+            &baseline_caps,
+            has_quic_direct,
+        );
+        let browser_caps = align_browser_caps_for_transport(
+            baseline_caps,
+            preferred_transport.as_deref(),
+            has_quic_direct,
+        );
+
+        let config = ViewerSessionConfig {
+            server_url: grant.server_url.trim().to_string(),
+            ws_token: grant.ws_token.clone(),
+            tenant_id: tenant_oid.to_hex(),
+            agent_id: agent_oid.to_hex(),
+            share_grant_id,
+            permissions,
+            audio_enabled: grant.audio_enabled,
+            browser_caps,
+            preferred_transport,
+            quic_endpoint,
+            quic_cert_sha256,
+            chroma_pref,
+            chunk_framing: Some(true),
+            initial_resolution: grant.initial_resolution.as_ref().map(|r| r.normalized()),
+        };
+
+        let options = ViewerSessionOptions {
+            ws_cookie_header,
+            quic_auth_token,
+            is_cross_account: grant.is_cross_account,
+            gpu_context: GpuDecodeContext::None,
+            host_input_caps,
+        };
+
+        Ok(Self {
+            config,
+            options,
+            escape_hotkey,
+            preferred_codec,
+            explicit_preferred_transport,
+            host_input_caps,
+            agent_name: grant.agent_name.clone(),
+        })
+    }
+
     /// Inject the presenter's [`GpuDecodeContext`] BEFORE opening the viewer session so
-    /// hardware decoders emit zero-copy VRAM surfaces AND `browser_caps` reflects the live
-    /// GPU device's probed codecs.
+    /// hardware decoders emit zero-copy VRAM surfaces AND `browser_caps` +
+    /// `preferred_transport` reflect the live GPU device's probed codecs consistently.
     pub fn bind_gpu_context(&mut self, gpu_ctx: GpuDecodeContext) {
-        self.config.browser_caps =
-            build_dynamic_browser_caps(&gpu_ctx, self.preferred_codec.as_deref());
+        let probed_caps = build_dynamic_browser_caps(&gpu_ctx, self.preferred_codec.as_deref());
+        let has_quic_direct =
+            self.config.quic_endpoint.is_some() && self.config.quic_cert_sha256.is_some();
+        let effective_transport = resolve_effective_transport(
+            self.explicit_preferred_transport.as_deref(),
+            self.preferred_codec.as_deref(),
+            self.config.chroma_pref.as_deref(),
+            &probed_caps,
+            has_quic_direct,
+        );
+        self.config.browser_caps = align_browser_caps_for_transport(
+            probed_caps,
+            effective_transport.as_deref(),
+            has_quic_direct,
+        );
+        self.config.preferred_transport = effective_transport;
         self.options.gpu_context = gpu_ctx;
+    }
+
+    /// Update ONLY the stored `gpu_context` handle without running synchronous decoder
+    /// capability probing (`P1-R2-2`). Safe to call on the native UI event loop.
+    pub fn set_gpu_context_only(&mut self, gpu_ctx: GpuDecodeContext) {
+        self.options.gpu_context = gpu_ctx;
+    }
+
+    /// Downgrade an implicit zero-flag DataChannel/multi-codec launch to an H.264-only
+    /// RTP compatibility launch for a single bounded retry against older hosts (`P1-3`).
+    ///
+    /// Returns `true` iff the launch was actually downgraded. Explicit user overrides
+    /// (`preferred_codec`, non-`"auto"` `explicit_preferred_transport`, or pinned QUIC
+    /// direct endpoints) are NEVER silently rewritten.
+    pub fn downgrade_to_h264_rtp_compat(&mut self) -> bool {
+        let has_quic_direct =
+            self.config.quic_endpoint.is_some() && self.config.quic_cert_sha256.is_some();
+        if has_quic_direct || self.preferred_codec.is_some() {
+            return false;
+        }
+        let explicit_non_auto = self
+            .explicit_preferred_transport
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|raw| !raw.eq_ignore_ascii_case("auto"));
+        if explicit_non_auto {
+            return false;
+        }
+
+        let currently_dc = self
+            .config
+            .preferred_transport
+            .as_deref()
+            .is_some_and(|t| t.to_ascii_lowercase().starts_with("data-channel"));
+        let has_non_h264 = self.config.browser_caps.iter().any(|c| {
+            matches!(
+                VideoCodec::from_wire_name(c),
+                Some(codec) if codec != VideoCodec::H264
+            )
+        });
+        if !currently_dc && !has_non_h264 {
+            return false;
+        }
+
+        self.config.preferred_transport = None;
+        self.config.chroma_pref = None;
+        let prev_caps = std::mem::take(&mut self.config.browser_caps);
+        self.config.browser_caps = align_browser_caps_for_transport(prev_caps, None, false);
+        true
     }
 }
 
@@ -174,212 +569,12 @@ pub struct ViewerLaunchGrant {
 
 impl ViewerLaunchGrant {
     /// Validate every field of the launch grant and convert it into a validated
-    /// [`ViewerSessionConfig`] + [`EscapeHotkey`] (compatibility helper).
+    /// [`ViewerSessionConfig`] + [`EscapeHotkey`] without hardware decoder probing
+    /// (compatibility helper).
     #[allow(dead_code)]
     pub fn validate_and_into_session_config(&self) -> Result<(ViewerSessionConfig, EscapeHotkey)> {
-        let launch = self.validate_and_into_launch(&GpuDecodeContext::None)?;
+        let launch = ValidatedViewerLaunch::from_grant(self)?;
         Ok((launch.config, launch.escape_hotkey))
-    }
-
-    /// Validate every field of the launch grant and convert it into a full
-    /// [`ValidatedViewerLaunch`] including redacted session options, defense-in-depth
-    /// cross-account clipboard stripping, and dynamic GPU-probed `browser_caps`.
-    pub fn validate_and_into_launch(
-        &self,
-        gpu_ctx: &GpuDecodeContext,
-    ) -> Result<ValidatedViewerLaunch> {
-        if self.schema_version != LAUNCH_GRANT_SCHEMA_VERSION {
-            bail!(
-                "unsupported launch grant schema_version {} (expected {LAUNCH_GRANT_SCHEMA_VERSION})",
-                self.schema_version
-            );
-        }
-        if self.server_url.trim().is_empty() {
-            bail!("launch grant server_url must not be empty");
-        }
-        if self.ws_token.is_empty() {
-            bail!("launch grant ws_token must not be empty");
-        }
-        let tenant_oid = ObjectId::parse_str(self.tenant_id.trim())
-            .with_context(|| format!("invalid tenant_id {:?}", self.tenant_id))?;
-        let agent_oid = ObjectId::parse_str(self.agent_id.trim())
-            .with_context(|| format!("invalid agent_id {:?}", self.agent_id))?;
-
-        let share_grant_id = match self
-            .share_grant_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => {
-                let oid = ObjectId::parse_str(raw)
-                    .with_context(|| format!("invalid share_grant_id {raw:?}"))?;
-                Some(oid.to_hex())
-            }
-            None => None,
-        };
-
-        let mut permissions = Permissions::from_wire_names(&self.permissions)
-            .with_context(|| format!("invalid permissions wire string {:?}", self.permissions))?;
-        if !permissions.contains(Permissions::VIEW) {
-            bail!("launch grant permissions must include VIEW");
-        }
-        if self.is_cross_account {
-            // Defense-in-depth: cross-account superadmin sessions NEVER share clipboard!
-            permissions.remove(Permissions::CLIPBOARD);
-        }
-
-        let ws_cookie_header = match self.ws_cookie_header.as_ref() {
-            Some(tok) if !tok.is_empty() => {
-                let raw = tok.as_str().trim();
-                if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
-                    bail!("ws_cookie_header contains forbidden control characters");
-                }
-                Some(RedactedToken::new(raw.to_string()))
-            }
-            _ => None,
-        };
-
-        let quic_auth_token = match self.quic_auth_token.as_ref() {
-            Some(tok) if !tok.is_empty() => {
-                let raw = tok.as_str().trim();
-                if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
-                    bail!("quic_auth_token contains forbidden control characters");
-                }
-                Some(RedactedToken::new(raw.to_string()))
-            }
-            _ => None,
-        };
-
-        let preferred_codec = match self
-            .preferred_codec
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => {
-                let codec = VideoCodec::from_wire_name(raw)
-                    .ok_or_else(|| anyhow::anyhow!("invalid preferred_codec {raw:?}"))?;
-                Some(codec.wire_name().to_string())
-            }
-            None => None,
-        };
-
-        let chroma_pref = match self
-            .chroma_pref
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => match raw {
-                "420" | "444" => Some(raw.to_string()),
-                _ => bail!("invalid chroma_pref {raw:?} (expected \"420\" or \"444\")"),
-            },
-            None => None,
-        };
-
-        let escape_hotkey = match self
-            .escape_hotkey
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(spec) => EscapeHotkey::parse(spec)
-                .map_err(|e| anyhow::anyhow!("invalid escape_hotkey: {e}"))?,
-            None => EscapeHotkey::default(),
-        };
-
-        let quic_endpoint = match self
-            .quic_endpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => {
-                let parsed: std::net::SocketAddr = raw
-                    .parse()
-                    .with_context(|| format!("invalid quic_endpoint {raw:?}"))?;
-                Some(parsed.to_string())
-            }
-            None => None,
-        };
-
-        let quic_cert_sha256 = match self
-            .quic_cert_sha256
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => {
-                let digest = parse_cert_sha256_hex(raw)
-                    .map_err(|e| anyhow::anyhow!("invalid quic_cert_sha256: {e}"))?;
-                Some(digest.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            }
-            None => None,
-        };
-
-        let preferred_transport = match self
-            .preferred_transport
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => {
-                if raw.to_ascii_lowercase().starts_with("data-channel") {
-                    Some(raw.to_string())
-                } else {
-                    let parsed = PreferredMediaTransport::parse(raw)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    if parsed == PreferredMediaTransport::QuicDirect
-                        && (quic_endpoint.is_none() || quic_cert_sha256.is_none())
-                    {
-                        bail!(
-                            "preferred_transport=\"quic_direct\" requires both quic_endpoint and quic_cert_sha256"
-                        );
-                    }
-                    Some(parsed.wire_name().to_string())
-                }
-            }
-            None => None,
-        };
-
-        let host_input_caps = HostInputCaps::from_wire_caps(&self.host_caps);
-
-        let browser_caps = build_dynamic_browser_caps(gpu_ctx, preferred_codec.as_deref());
-
-        let config = ViewerSessionConfig {
-            server_url: self.server_url.trim().to_string(),
-            ws_token: self.ws_token.clone(),
-            tenant_id: tenant_oid.to_hex(),
-            agent_id: agent_oid.to_hex(),
-            share_grant_id,
-            permissions,
-            audio_enabled: self.audio_enabled,
-            browser_caps,
-            preferred_transport,
-            quic_endpoint,
-            quic_cert_sha256,
-            chroma_pref,
-            chunk_framing: Some(true),
-            initial_resolution: self.initial_resolution.as_ref().map(|r| r.normalized()),
-        };
-
-        let options = ViewerSessionOptions {
-            ws_cookie_header,
-            quic_auth_token,
-            is_cross_account: self.is_cross_account,
-            gpu_context: gpu_ctx.clone(),
-            host_input_caps,
-        };
-
-        Ok(ValidatedViewerLaunch {
-            config,
-            options,
-            escape_hotkey,
-            preferred_codec,
-            host_input_caps,
-            agent_name: self.agent_name.clone(),
-        })
     }
 }
 
@@ -1115,9 +1310,7 @@ mod tests {
         // Default audio_enabled == true when omitted!
         assert!(grant.audio_enabled);
 
-        let launch = grant
-            .validate_and_into_launch(&GpuDecodeContext::None)
-            .expect("validate launch");
+        let mut launch = ValidatedViewerLaunch::from_grant(&grant).expect("validate launch");
         let dbg_launch = format!("{launch:?}");
         assert!(!dbg_launch.contains("ws-secret-111"));
         assert!(!dbg_launch.contains(cookie_secret));
@@ -1148,7 +1341,14 @@ mod tests {
         assert!(launch.host_input_caps.sas);
         assert!(launch.host_input_caps.mouse_rel);
 
-        // Dynamic browser_caps MUST contain probed codecs AND all 4 native viewer extensions!
+        // Before `bind_gpu_context`, pure grant validation carries ONLY static baseline caps!
+        assert_eq!(
+            launch.config.browser_caps,
+            build_static_baseline_browser_caps()
+        );
+
+        // After `bind_gpu_context`, dynamic browser_caps MUST contain probed codecs AND all 4 native viewer extensions!
+        launch.bind_gpu_context(GpuDecodeContext::None);
         for ext in NATIVE_VIEWER_EXT_CAPS {
             assert!(
                 launch.config.browser_caps.iter().any(|c| c == ext),
@@ -1168,22 +1368,12 @@ mod tests {
         let bad_cookie = r#"{"schema_version":1,"server_url":"https://x","ws_token":"t","ws_cookie_header":"a=1\r\nX-Evil: 1","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"A","permissions":"VIEW"}
 "#;
         let mut rc = BufReader::new(Cursor::new(bad_cookie.as_bytes()));
-        assert!(
-            read_launch_grant(&mut rc)
-                .unwrap()
-                .validate_and_into_launch(&GpuDecodeContext::None)
-                .is_err()
-        );
+        assert!(ValidatedViewerLaunch::from_grant(&read_launch_grant(&mut rc).unwrap()).is_err());
 
         let bad_chroma = r#"{"schema_version":1,"server_url":"https://x","ws_token":"t","chroma_pref":"999","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"A","permissions":"VIEW"}
 "#;
         let mut rch = BufReader::new(Cursor::new(bad_chroma.as_bytes()));
-        assert!(
-            read_launch_grant(&mut rch)
-                .unwrap()
-                .validate_and_into_launch(&GpuDecodeContext::None)
-                .is_err()
-        );
+        assert!(ValidatedViewerLaunch::from_grant(&read_launch_grant(&mut rch).unwrap()).is_err());
 
         // Decoder tier classification covers all 3 tiers accurately.
         assert_eq!(classify_decoder_tier("videotoolbox", true), "VramHw");
@@ -1191,5 +1381,180 @@ mod tests {
         assert_eq!(classify_decoder_tier("vaapi", false), "RamHw");
         assert_eq!(classify_decoder_tier("openh264_sw", false), "RamSw");
         assert_eq!(classify_decoder_tier("ffmpeg_sw", true), "RamSw");
+    }
+
+    #[test]
+    fn zero_flag_launch_negotiates_data_channel_for_hevc_and_prevents_no_common_codec() {
+        // 1. Zero-flag WebRTC launch with H.265 + VP9 + H.264 caps selects `data-channel-hevc`
+        //    so the host's DC pump streams HEVC while the SDP video track stays H.264!
+        let caps_hevc = vec![
+            "h264".into(),
+            "h265".into(),
+            "vp9".into(),
+            "ext:lossless-tiles".into(),
+            "ext:dc-fec".into(),
+        ];
+        let eff_hevc = resolve_effective_transport(None, None, None, &caps_hevc, false);
+        assert_eq!(eff_hevc.as_deref(), Some("data-channel-hevc"));
+        let aligned_dc = align_browser_caps_for_transport(caps_hevc.clone(), eff_hevc.as_deref(), false);
+        assert!(aligned_dc.iter().any(|c| c == "h265"));
+        assert!(aligned_dc.iter().any(|c| c == "ext:dc-fec"));
+
+        // 2. Explicit non-DC `"webrtc"` transport MUST strip H.265/VP9 from `browser_caps`
+        //    so an H.264-only SDP offer NEVER hits `no_common_codec`!
+        let eff_rtp = resolve_effective_transport(Some("webrtc"), None, None, &caps_hevc, false);
+        assert_eq!(eff_rtp.as_deref(), Some("webrtc"));
+        let aligned_rtp = align_browser_caps_for_transport(caps_hevc.clone(), eff_rtp.as_deref(), false);
+        assert!(aligned_rtp.iter().any(|c| c == "h264"));
+        assert!(!aligned_rtp.iter().any(|c| c == "h265"));
+        assert!(!aligned_rtp.iter().any(|c| c == "vp9"));
+        assert!(aligned_rtp.iter().any(|c| c == "ext:dc-fec"));
+
+        // 3. Pinned HarborFabric QUIC endpoint keeps `Auto` (`None`) on zero-flag launch.
+        assert_eq!(
+            resolve_effective_transport(None, None, None, &caps_hevc, true),
+            None
+        );
+
+        // 4. Full zero-flag `ViewerLaunchGrant` (`preferred_codec: None, preferred_transport: None`)
+        //    produces a strictly consistent `(browser_caps, preferred_transport)` pair both before
+        //    and after `bind_gpu_context(...)`!
+        let zero_flag_raw = r#"{"schema_version":1,"server_url":"https://www.itachi.fans/meshharbor","ws_token":"tok","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"Algorithm","permissions":"VIEW | INPUT | CLIPBOARD | FILES | AUDIO | PRIVACY"}
+"#;
+        let mut r = BufReader::new(Cursor::new(zero_flag_raw.as_bytes()));
+        let grant = read_launch_grant(&mut r).unwrap();
+        let mut launch =
+            ValidatedViewerLaunch::from_grant(&grant).expect("zero-flag grant validates");
+        assert_eq!(
+            launch.config.browser_caps,
+            build_static_baseline_browser_caps()
+        );
+        assert_eq!(launch.config.preferred_transport, None);
+        launch.bind_gpu_context(GpuDecodeContext::None);
+        let has_non_h264_video = launch.config.browser_caps.iter().any(|c| {
+            matches!(
+                VideoCodec::from_wire_name(c),
+                Some(VideoCodec::H265 | VideoCodec::Vp9)
+            )
+        });
+        if has_non_h264_video {
+            assert!(
+                launch
+                    .config
+                    .preferred_transport
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("data-channel-")),
+                "when non-H.264 codecs are advertised without QUIC direct, transport must be data-channel-*, got {:?}",
+                launch.config.preferred_transport
+            );
+        } else {
+            assert!(launch.config.browser_caps.iter().any(|c| c == "h264"));
+        }
+    }
+
+    #[test]
+    fn p1_3_bounded_h264_rtp_compat_downgrade_handles_older_hosts_and_preserves_overrides() {
+        let zero_flag_raw = r#"{"schema_version":1,"server_url":"https://www.itachi.fans/meshharbor","ws_token":"tok","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"LegacyHost","permissions":"VIEW | INPUT"}
+"#;
+        let mut r = BufReader::new(Cursor::new(zero_flag_raw.as_bytes()));
+        let grant = read_launch_grant(&mut r).unwrap();
+        let mut launch = ValidatedViewerLaunch::from_grant(&grant).unwrap();
+        // Force a DC-HEVC state to verify deterministic downgrade regardless of host decoders.
+        launch.config.preferred_transport = Some("data-channel-hevc".to_string());
+        launch.config.browser_caps = vec![
+            "h264".into(),
+            "h265".into(),
+            "vp9".into(),
+            "ext:lossless-tiles".into(),
+        ];
+
+        assert!(is_codec_setup_compat_error("no_common_codec", ""));
+        assert!(is_codec_setup_compat_error(
+            "transport_error",
+            "create_answer: RTPSender created with no codecs"
+        ));
+        assert!(!is_codec_setup_compat_error("user_denied", "host declined"));
+
+        // First downgrade succeeds and converts to H.264-only RTP keeping ext:* caps.
+        assert!(launch.downgrade_to_h264_rtp_compat());
+        assert_eq!(launch.config.preferred_transport, None);
+        assert!(launch.config.browser_caps.iter().any(|c| c == "h264"));
+        assert!(!launch.config.browser_caps.iter().any(|c| c == "h265"));
+        assert!(!launch.config.browser_caps.iter().any(|c| c == "vp9"));
+        assert!(launch.config.browser_caps.iter().any(|c| c == "ext:lossless-tiles"));
+        // Strictly bounded: second downgrade is a no-op returning false.
+        assert!(!launch.downgrade_to_h264_rtp_compat());
+
+        // Explicit transport override or pinned QUIC direct must NEVER be rewritten!
+        let mut explicit = launch.clone();
+        explicit.explicit_preferred_transport = Some("data-channel-hevc".into());
+        explicit.config.preferred_transport = Some("data-channel-hevc".into());
+        assert!(!explicit.downgrade_to_h264_rtp_compat());
+
+        let mut quic_pinned = launch.clone();
+        quic_pinned.config.quic_endpoint = Some("100.64.0.9:4433".into());
+        quic_pinned.config.quic_cert_sha256 = Some("a".repeat(64));
+        quic_pinned.config.preferred_transport = Some("data-channel-hevc".into());
+        assert!(!quic_pinned.downgrade_to_h264_rtp_compat());
+    }
+
+    #[test]
+    fn p1_r3_1_from_grant_performs_zero_hardware_codec_probing_until_bind_gpu_context() {
+        DYNAMIC_CODEC_PROBE_CALLS.with(|c| c.set(0));
+
+        let grants = [
+            r#"{"schema_version":1,"server_url":"https://www.itachi.fans/meshharbor","ws_token":"tok","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"ZeroFlag","permissions":"VIEW | INPUT"}"#,
+            r#"{"schema_version":1,"server_url":"https://www.itachi.fans/meshharbor","ws_token":"tok","preferred_codec":"h265","chroma_pref":"444","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"HevcPref","permissions":"VIEW"}"#,
+            r#"{"schema_version":1,"server_url":"https://www.itachi.fans/meshharbor","ws_token":"tok","preferred_codec":"vp9","preferred_transport":"webrtc","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"ExplicitRtp","permissions":"VIEW"}"#,
+            r#"{"schema_version":1,"server_url":"https://www.itachi.fans/meshharbor","ws_token":"tok","quic_endpoint":"100.64.0.9:4433","quic_cert_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","preferred_transport":"quic_direct","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"QuicDirect","permissions":"VIEW"}"#,
+        ];
+
+        let mut launches = Vec::with_capacity(grants.len());
+        for raw in grants {
+            let line = format!("{raw}\n");
+            let mut r = BufReader::new(Cursor::new(line.as_bytes()));
+            let grant = read_launch_grant(&mut r).expect("parse grant");
+            let launch = ValidatedViewerLaunch::from_grant(&grant).expect("validate grant");
+            assert_eq!(
+                launch.config.browser_caps,
+                build_static_baseline_browser_caps(),
+                "P1-R3-1: from_grant must emit only pure static baseline caps without probing"
+            );
+            assert!(
+                !launch.options.gpu_context.is_gpu_enabled(),
+                "P1-R3-1: from_grant must leave gpu_context unbound (None)"
+            );
+            let _ = grant
+                .validate_and_into_session_config()
+                .expect("compat helper must also avoid probing");
+            launches.push(launch);
+        }
+
+        // Pure grant validation across every grant variant MUST perform ZERO codec probes!
+        assert_eq!(
+            DYNAMIC_CODEC_PROBE_CALLS.with(std::cell::Cell::get),
+            0,
+            "P1-R3-1: ValidatedViewerLaunch::from_grant MUST NEVER call probe_supported_codecs"
+        );
+
+        // User preferences remain preserved on `ValidatedViewerLaunch` for deferred probing.
+        assert_eq!(launches[1].preferred_codec.as_deref(), Some("h265"));
+        assert_eq!(launches[1].config.chroma_pref.as_deref(), Some("444"));
+        assert_eq!(
+            launches[2].explicit_preferred_transport.as_deref(),
+            Some("webrtc")
+        );
+        assert_eq!(
+            launches[3].config.preferred_transport.as_deref(),
+            Some("quic_direct")
+        );
+
+        // Live hardware/software probing is strictly deferred to `bind_gpu_context(...)`!
+        launches[0].bind_gpu_context(GpuDecodeContext::None);
+        assert_eq!(
+            DYNAMIC_CODEC_PROBE_CALLS.with(std::cell::Cell::get),
+            1,
+            "P1-R3-1: bind_gpu_context must perform the deferred live codec probe exactly once"
+        );
     }
 }

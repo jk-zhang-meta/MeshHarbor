@@ -7146,7 +7146,7 @@ async fn handle_server_msg(
             // the message order is broken, default to "h264" so the
             // peer still works — that's the universal fallback the
             // browser understands.
-            let chosen_codec = pending_codecs
+            let initial_chosen_codec = pending_codecs
                 .remove(&session_id)
                 .unwrap_or_else(|| "h264".to_string());
             // Y.3: pull the transport stashed in the request handler.
@@ -7155,11 +7155,20 @@ async fn handle_server_msg(
             // preferred_transport.
             let negotiated_transport = pending_transports.remove(&session_id).unwrap_or(None);
             // #2231 — the RTP video track's codec, read from this offer: on a
-            // DataChannel transport it moves to VP8 when the browser cannot
-            // take the pump's codec, so the answer does not fail on a track
-            // that will never carry a frame.
-            let track_codec =
-                crate::peer::rtp_track_codec(&chosen_codec, negotiated_transport.as_deref(), &sdp);
+            // DataChannel transport it moves to H.264 or VP8 when the browser
+            // cannot take the pump's codec, so the answer does not fail on a
+            // track that will never carry a frame.
+            let rtp_codecs = crate::encode::caps::rtp_track_codecs(
+                &crate::encode::caps::cached()
+                    .unwrap_or_else(crate::encode::caps::detect)
+                    .codecs,
+            );
+            let resolved_codecs = crate::peer::resolve_offer_codecs(
+                &initial_chosen_codec,
+                negotiated_transport.as_deref(),
+                &sdp,
+                &rtp_codecs,
+            );
             // rc.62 — pull the per-session chroma override stashed by
             // the Request handler. `None` → AgentPeer falls back to
             // `MESHHARBORD_VP9_CHROMA` env-var default.
@@ -7247,19 +7256,16 @@ async fn handle_server_msg(
             let banner_org = asking_org.unwrap_or_default();
 
             // #2251 — on the RTP transport the track IS the picture, so an
-            // offer that carries none of its codec cannot be answered: that
-            // `create_answer` failed below, the session ended as a bare
-            // `Error`, and the viewer asked again into the same failure.
-            // Refuse before building the peer, naming the cause the viewer
-            // reads as final. Every stash above is already taken.
-            if crate::peer::rtp_track_unanswerable(
-                &track_codec,
-                negotiated_transport.as_deref(),
-                &sdp,
-            ) {
+            // offer that carries none of our encodable RTP codecs cannot be
+            // answered: refuse before building the peer, naming `no_common_codec`.
+            // When `initial_chosen_codec` (e.g., `h265` from `browser_caps`) is
+            // absent from the offer but a common RTP codec exists (e.g., `h264`),
+            // `resolve_offer_codecs` gracefully downgrades instead of killing the
+            // session. Every stash above is already taken.
+            let Some((chosen_codec, track_codec)) = resolved_codecs else {
                 warn!(
                     %session_id,
-                    codec = %track_codec,
+                    codec = %initial_chosen_codec,
                     offered = ?crate::peer::offered_video_codecs(&sdp),
                     "rc:sdp.offer — the browser offers no codec the RTP track can send; refusing"
                 );
@@ -7274,6 +7280,15 @@ async fn handle_server_msg(
                 )
                 .await;
                 return Ok(());
+            };
+            if chosen_codec != initial_chosen_codec {
+                info!(
+                    %session_id,
+                    requested = %initial_chosen_codec,
+                    fallback = %chosen_codec,
+                    offered = ?crate::peer::offered_video_codecs(&sdp),
+                    "rc:sdp.offer — offer lacks chosen RTP codec; gracefully falling back to common RTP codec"
+                );
             }
 
             // FR-130 — a session this connection may keep through its loss

@@ -2261,6 +2261,33 @@ mod native {
             }
             Ok(())
         }
+
+        /// Reset all per-session media state (`stream_gen`, staged zero-copy/CPU frames,
+        /// pending lossless tiles, cursor overlay, and counters) at a session boundary
+        /// while retaining the live D3D11 device, `device_gen`, swapchain, and HUD (`P1-7`).
+        pub fn reset_for_new_session(&mut self) {
+            self.stream_gen = 0;
+            self.staged_zero_copy = None;
+            self.staged_meta = None;
+            self.cpu_plane_banks = [[None, None, None], [None, None, None]];
+            self.cpu_plane_bank = 0;
+            self.tile_tex = None;
+            self.tile_state.reset_for_new_session();
+            self.cursor_state = CursorOverlayState::default();
+            self.cursor_tex = None;
+            self.cursor_dirty = false;
+            self.frames_presented = 0;
+            self.zero_copy_frames = 0;
+            self.staged_unpresented = false;
+            self.staged_zero_copy_pending = false;
+            self.last_yuvj_normalized = false;
+        }
+    }
+
+    impl crate::presenter::SessionResettablePresenter for WinD3d11Presenter {
+        fn reset_for_new_session(&mut self) {
+            WinD3d11Presenter::reset_for_new_session(self);
+        }
     }
 
     impl VideoPresenter for WinD3d11Presenter {

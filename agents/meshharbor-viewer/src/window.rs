@@ -51,7 +51,7 @@ use crate::hotkey_grab::HotkeyGrabController;
 ))]
 use crate::hotkey_grab::HotkeyGrabEvent;
 use crate::hud::actions::{
-    AsyncFilePicker, FileTransferManager, SessionFileTransferSink, apply_hud_action,
+    AsyncFilePicker, FileTransferManager, HudAction, SessionFileTransferSink, apply_hud_action,
 };
 #[cfg(any(
     target_os = "macos",
@@ -71,11 +71,11 @@ use crate::ime_adapter::{
 };
 use crate::ipc::{
     STDOUT_FINAL_FLUSH_TIMEOUT, StdoutEmitter, ValidatedViewerLaunch, ViewerStdoutEvent,
-    classify_decoder_tier,
+    classify_decoder_tier, is_codec_setup_compat_error,
 };
 use crate::presenter::{
-    PlatformSurfaceHandles, RgbaCompositor, ViewportMapping,
-    try_create_platform_gpu_presenter,
+    PlatformSurfaceHandles, RgbaCompositor, SessionResettablePresenter, ViewportMapping,
+    try_create_platform_gpu_session_presenter,
 };
 
 use meshharbor_rc_viewer_core::datachannels::normalize_clipboard_lf;
@@ -891,12 +891,73 @@ fn ewma_present_ms(slot: &mut Option<f64>, elapsed: Duration) {
 }
 
 /// Outcome of draining one bounded batch of viewer events on the UI thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum EventDrainOutcome {
     Continue,
-    /// Session ended cleanly (`ViewerState::Closed`), reported terminal `Error`,
-    /// or disconnected its lifecycle channel -> window must finalize bounded shutdown and exit.
+    /// Session ended cleanly (`ViewerState::Closed` with a clean exit detail or channel
+    /// disconnect without error) -> window must finalize bounded shutdown and exit.
     Terminate,
+    /// Session failed with a fatal handshake, codec, zone, consent, or transport error ->
+    /// keep the interactive native window open showing the Sequoia error card (with Retry
+    /// and Close controls) instead of silently flash-exiting.
+    FatalError { code: String, message: String },
+}
+
+/// Classify a terminal `ViewerState::Closed { detail }` string as either a clean exit
+/// (`None`) or a user-visible session failure (`Some((code, human_message))`).
+fn classify_closed_detail_as_error(detail: &str) -> Option<(String, String)> {
+    let norm = detail.trim();
+    let lower = norm.to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "cancelled"
+                | "session_ended"
+                | "disconnected"
+                | "viewer_closed"
+                | "exited"
+                | "parent_eof"
+                | "window_destroyed"
+                | "user_closed"
+                | "user_closed_error"
+                | "normal"
+                | "host_ended"
+                | "host_disconnect"
+                | "terminated"
+                | "ended"
+                | "replaced"
+        )
+    {
+        return None;
+    }
+    let message = match lower.as_str() {
+        "no_common_codec" | "unsupported_codec" => {
+            "The host and viewer could not agree on a video codec.".to_string()
+        }
+        "zone_requires_mesh_controller" | "zone_blocked" => {
+            "This device is in a restricted network zone that blocked direct connection."
+                .to_string()
+        }
+        "user_denied" | "consent_denied" => {
+            "The remote host declined the remote control request.".to_string()
+        }
+        "consent_timeout" => {
+            "The remote host did not respond to the remote control request in time.".to_string()
+        }
+        "no_prompt_surface" => {
+            "No desktop session was available on the host to approve the request.".to_string()
+        }
+        "agent_offline" => "The remote device is currently offline.".to_string(),
+        "permission_denied" => {
+            "You do not have permission to start this remote control session.".to_string()
+        }
+        "signaling_closed" => {
+            "Connection to the signaling server was closed unexpectedly.".to_string()
+        }
+        "error" => "The remote host terminated the session with an error.".to_string(),
+        _ => format!("Remote control session ended unexpectedly ({norm})."),
+    };
+    Some((norm.to_string(), message))
 }
 
 /// Tracks the earliest instant at which parent-death cancellation was observed (or
@@ -1286,7 +1347,7 @@ fn run_shutdown_and_finalize_within_deadline(
 /// Active presentation surface: platform-native zero-copy GPU presenter (when available)
 /// with seamless automatic fallback to software [`RgbaCompositor`] (`softbuffer` / `x11rb`).
 enum ActivePresenter {
-    Gpu(Box<dyn CoreVideoPresenter>),
+    Gpu(Box<dyn SessionResettablePresenter>),
     Software(RgbaCompositor),
 }
 
@@ -1317,7 +1378,7 @@ impl ActivePresenter {
             scale = handles.scale_factor,
             "probing Linux GPU presenter"
         );
-        match try_create_platform_gpu_presenter(handles) {
+        match try_create_platform_gpu_session_presenter(handles) {
             Ok(gpu) => Self::Gpu(gpu),
             Err(reason) => {
                 debug!(%reason, "using software fallback presenter");
@@ -1364,10 +1425,9 @@ impl ActivePresenter {
     fn present_frame(&mut self, frame: &DecodedVideoFrame) -> PresenterStepOutcome {
         match self {
             Self::Gpu(gpu) => gpu.present_frame(frame),
-            Self::Software(sw) => {
-                sw.present_frame(frame);
-                PresenterStepOutcome::Accepted
-            }
+            // P1-8: Propagate software presenter outcomes verbatim (never swallow GPU-backing
+            // errors or stale-generation drops into `Accepted`!).
+            Self::Software(sw) => sw.present_frame(frame),
         }
     }
 
@@ -1386,14 +1446,25 @@ impl ActivePresenter {
     }
 
     fn set_scaling_mode(&mut self, mode: ScalingMode) {
-        if let Self::Gpu(gpu) = self {
-            gpu.set_scaling_mode(mode);
+        match self {
+            Self::Gpu(gpu) => gpu.set_scaling_mode(mode),
+            Self::Software(sw) => sw.set_scaling_mode(mode),
         }
     }
 
     fn resize(&mut self, physical_w: u32, physical_h: u32, scale_factor: f64) {
-        if let Self::Gpu(gpu) = self {
-            gpu.resize(physical_w, physical_h, scale_factor);
+        match self {
+            Self::Gpu(gpu) => gpu.resize(physical_w, physical_h, scale_factor),
+            Self::Software(sw) => sw.resize(physical_w, physical_h, scale_factor),
+        }
+    }
+
+    /// Reset all per-session media state (`stream_gen`, staged framebuffer, pending tiles,
+    /// cursor overlay) before installing a replacement session after Retry (`P1-7`).
+    fn reset_for_new_session(&mut self) {
+        match self {
+            Self::Gpu(gpu) => gpu.reset_for_new_session(),
+            Self::Software(sw) => sw.reset_for_new_session(),
         }
     }
 
@@ -1402,6 +1473,49 @@ impl ActivePresenter {
             *self = Self::Software(RgbaCompositor::new());
         }
     }
+}
+
+/// Run decoder capability probing (`bind_gpu_context`) inside `tokio::task::spawn_blocking`
+/// so a slow or stalled platform decoder/driver (e.g. Windows MF HEVC or Linux VA-API)
+/// NEVER blocks the native UI event loop and remains instantaneously cancelable on
+/// Close, `Esc`, or parent stdin EOF (`P1-R2-2`).
+async fn bind_gpu_context_cancelable<F>(
+    mut launch: ValidatedViewerLaunch,
+    gpu_ctx: GpuDecodeContext,
+    parent_cancel: &CancellationToken,
+    attempt_cancel: &CancellationToken,
+    rt_handle: &tokio::runtime::Handle,
+    bind_fn: F,
+) -> std::result::Result<ValidatedViewerLaunch, ViewerError>
+where
+    F: FnOnce(&mut ValidatedViewerLaunch, GpuDecodeContext) + Send + 'static,
+{
+    if parent_cancel.is_cancelled() || attempt_cancel.is_cancelled() {
+        return Err(ViewerError::Cancelled);
+    }
+    let handle = rt_handle.spawn_blocking(move || {
+        bind_fn(&mut launch, gpu_ctx);
+        launch
+    });
+    tokio::select! {
+        biased;
+        _ = parent_cancel.cancelled() => Err(ViewerError::Cancelled),
+        _ = attempt_cancel.cancelled() => Err(ViewerError::Cancelled),
+        res = handle => res.map_err(|e| {
+            ViewerError::InvalidConfig(format!("decoder capability probe failed: {e}"))
+        }),
+    }
+}
+
+/// Prepare a single-shot H.264 RTP compatibility launch on the UI thread WITHOUT
+/// performing synchronous decoder probing (`P1-R2-2`): rebinds ONLY the lightweight
+/// live `presenter.gpu_decode_context()` handle and applies `downgrade_to_h264_rtp_compat()`.
+fn prepare_h264_compat_launch_for_presenter(
+    mut base_launch: ValidatedViewerLaunch,
+    presenter: &ActivePresenter,
+) -> Option<ValidatedViewerLaunch> {
+    base_launch.set_gpu_context_only(presenter.gpu_decode_context());
+    base_launch.downgrade_to_h264_rtp_compat().then_some(base_launch)
 }
 
 /// Ordered bounded direct-input sender forwarding `MouseWheel`, `KeyText`, and `MouseRel`
@@ -1568,25 +1682,80 @@ fn dispatch_router_actions(
     }
 }
 
-/// Connect the viewer session with the presenter's [`GpuDecodeContext`] and bind the
-/// resulting handle into `session_slot` (cancelling cleanly within `< 500 ms` on parent EOF).
-fn start_session_with_presenter_gpu(
+/// Outcome of starting a session without a native GUI event loop (displayless X11 CI /
+/// non-desktop fallback targets).
+#[cfg(any(
+    all(target_os = "linux", not(feature = "native-window-gtk")),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+))]
+enum SessionStartOutcome {
+    Started {
+        handle: Arc<ViewerSessionHandle>,
+        event_rx: ViewerEventReceiver,
+    },
+    /// Parent stdin EOF / explicit Shutdown arrived before startup finished.
+    Cancelled,
+    /// Handshake/signaling/decoder startup failed.
+    Failed { code: String, message: String },
+}
+
+/// Active per-attempt session bundle owned by the native window loop (`None` while
+/// initially connecting asynchronously or displaying the centered Sequoia fatal-error
+/// card waiting for Retry or Close).
+struct ActiveWindowSession {
+    handle: Arc<ViewerSessionHandle>,
+    event_rx: ViewerEventReceiver,
+    session_cancel: CancellationToken,
+    clipboard_sync: WindowClipboardSync,
+    direct_input: DirectInputSender,
+    file_transfers: FileTransferManager,
+    launch: Box<ValidatedViewerLaunch>,
+    connected_init_sent: bool,
+}
+
+/// Return `true` if a physical key event should immediately cancel an in-flight initial
+/// session startup and close the viewer window (`Esc` = HID usage 41 pressed) (`P1-R3-1`).
+#[inline]
+fn is_initial_startup_cancel_key(hid_code: u32, down: bool) -> bool {
+    down && hid_code == 41
+}
+
+/// Connect the viewer session without a native event loop (used ONLY for displayless X11 CI
+/// `NoDisplay` and non-desktop fallback targets; both interactive native backends route
+/// initial startup asynchronously through [`PendingSessionAttempt::spawn_rebind`]).
+#[cfg(any(
+    all(target_os = "linux", not(feature = "native-window-gtk")),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+))]
+fn start_session_without_window(
     launch: ValidatedViewerLaunch,
     session_slot: &Arc<parking_lot::Mutex<Option<Arc<ViewerSessionHandle>>>>,
     emitter: &StdoutEmitter,
-    cancel: &CancellationToken,
+    parent_cancel: &CancellationToken,
     rt_handle: &tokio::runtime::Handle,
-) -> std::result::Result<Option<(Arc<ViewerSessionHandle>, ViewerEventReceiver)>, anyhow::Error> {
+) -> std::result::Result<SessionStartOutcome, anyhow::Error> {
+    let session_cancel = parent_cancel.child_token();
     let res = rt_handle.block_on(async {
+        // P1-R3-1: Run live decoder capability probing off-thread AFTER parent-death
+        // watcher is installed so stalled decoder drivers remain cancelable (< 500 ms)!
+        let bound_launch = bind_gpu_context_cancelable(
+            launch,
+            GpuDecodeContext::None,
+            parent_cancel,
+            &session_cancel,
+            rt_handle,
+            ValidatedViewerLaunch::bind_gpu_context,
+        )
+        .await?;
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(ViewerError::Cancelled),
+            _ = parent_cancel.cancelled() => Err(ViewerError::Cancelled),
             r = start_viewer_session_with_options(
-                launch.config,
-                launch.options,
-                launch.escape_hotkey,
+                bound_launch.config.clone(),
+                bound_launch.options.clone(),
+                bound_launch.escape_hotkey.clone(),
                 None,
-                cancel.clone(),
+                session_cancel.clone(),
             ) => r,
         }
     });
@@ -1594,28 +1763,403 @@ fn start_session_with_presenter_gpu(
         Ok((handle, event_rx)) => {
             let handle = Arc::new(handle);
             *session_slot.lock() = Some(handle.clone());
-            Ok(Some((handle, event_rx)))
+            Ok(SessionStartOutcome::Started { handle, event_rx })
         }
-        Err(ViewerError::Cancelled) => {
+        Err(ViewerError::Cancelled) if parent_cancel.is_cancelled() => {
             emitter.emit(&ViewerStdoutEvent::state(ViewerState::Closed, "parent_eof"));
             emitter.finish_and_flush(STDOUT_FINAL_FLUSH_TIMEOUT)?;
             if !emitter.has_emitted_closed() {
                 anyhow::bail!("terminal Closed stdout event was not confirmed flushed");
             }
-            Ok(None)
+            Ok(SessionStartOutcome::Cancelled)
         }
         Err(e) => {
-            emitter.emit(&ViewerStdoutEvent::error(
-                "session_start_failed",
-                e.to_string(),
-            ));
+            let code = match &e {
+                ViewerError::Signaling(_) => "signaling_error",
+                ViewerError::Transport(_) => "transport_error",
+                ViewerError::Timeout(_) => "connect_timeout",
+                ViewerError::InvalidConfig(_) => "invalid_config",
+                _ => "session_start_failed",
+            }
+            .to_string();
+            let message = e.to_string();
+            emitter.emit(&ViewerStdoutEvent::error(&code, &message));
+            Ok(SessionStartOutcome::Failed { code, message })
+        }
+    }
+}
+
+/// Outcome delivered asynchronously by [`PendingSessionAttempt`] once a non-blocking
+/// session Retry / compatibility fallback finishes on the Tokio runtime (`P1-6`).
+enum AsyncSessionAttemptResult<S = ActiveWindowSession> {
+    Started(S),
+    /// Parent stdin EOF / explicit Shutdown arrived before startup finished.
+    ParentCancelled,
+    /// This specific attempt was locally cancelled (e.g. Close or Esc pressed while retrying).
+    AttemptCancelled,
+    /// Handshake/signaling/decoder startup failed — display error card with Retry & Close.
+    Failed {
+        code: String,
+        message: String,
+        attempted_launch: Option<Box<ValidatedViewerLaunch>>,
+    },
+}
+
+/// Strict single in-flight asynchronous session startup / Retry guard (`P1-6`).
+///
+/// Executes decoder capability probing (`spawn_blocking`) and
+/// `start_viewer_session_with_options(...)` on the Tokio runtime without EVER calling
+/// `block_on()` or probing codecs on the native UI event loop thread so repaint, Close,
+/// `Esc`, and parent-EOF cancellation remain 100% instantaneously responsive (`P1-R2-2`).
+///
+/// Ownership invariant (`P1-R2-1`):
+/// - While in flight or abandoned/failed, `Drop` cancels `attempt_cancel`.
+/// - Once `try_poll()` hands off `AsyncSessionAttemptResult::Started(sess)` (transferring
+///   `attempt_cancel` into `ActiveWindowSession::session_cancel`), `disarmed` is set `true`
+///   so dropping the completed guard NEVER cancels the replacement session!
+struct PendingSessionAttempt<S = ActiveWindowSession> {
+    attempt_cancel: CancellationToken,
+    rx: tokio::sync::oneshot::Receiver<AsyncSessionAttemptResult<S>>,
+    disarmed: bool,
+}
+
+impl PendingSessionAttempt<ActiveWindowSession> {
+    /// Spawn a Retry attempt capturing the live `gpu_ctx` from the UI thread and running
+    /// `bind_gpu_context` / decoder capability probing off-thread in `spawn_blocking` (`P1-R2-2`).
+    fn spawn_rebind(
+        launch_template: ValidatedViewerLaunch,
+        gpu_ctx: GpuDecodeContext,
+        session_slot: Arc<parking_lot::Mutex<Option<Arc<ViewerSessionHandle>>>>,
+        emitter: StdoutEmitter,
+        parent_cancel: CancellationToken,
+        rt_handle: tokio::runtime::Handle,
+        wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        Self::spawn_with_binder(
+            launch_template,
+            Some((gpu_ctx, ValidatedViewerLaunch::bind_gpu_context)),
+            session_slot,
+            emitter,
+            parent_cancel,
+            rt_handle,
+            wake_ui,
+        )
+    }
+
+    /// Spawn an already-prepared compatibility attempt (e.g. H.264 RTP fallback) without
+    /// re-running decoder capability probing (`P1-R2-2`).
+    fn spawn_prebound(
+        launch: ValidatedViewerLaunch,
+        session_slot: Arc<parking_lot::Mutex<Option<Arc<ViewerSessionHandle>>>>,
+        emitter: StdoutEmitter,
+        parent_cancel: CancellationToken,
+        rt_handle: tokio::runtime::Handle,
+        wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        Self::spawn_with_binder::<fn(&mut ValidatedViewerLaunch, GpuDecodeContext)>(
+            launch,
+            None,
+            session_slot,
+            emitter,
+            parent_cancel,
+            rt_handle,
+            wake_ui,
+        )
+    }
+
+    fn spawn_with_binder<F>(
+        launch: ValidatedViewerLaunch,
+        rebind: Option<(GpuDecodeContext, F)>,
+        session_slot: Arc<parking_lot::Mutex<Option<Arc<ViewerSessionHandle>>>>,
+        emitter: StdoutEmitter,
+        parent_cancel: CancellationToken,
+        rt_handle: tokio::runtime::Handle,
+        wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self
+    where
+        F: FnOnce(&mut ValidatedViewerLaunch, GpuDecodeContext) + Send + 'static,
+    {
+        let attempt_cancel = parent_cancel.child_token();
+        let task_cancel = attempt_cancel.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let rt_for_session = rt_handle.clone();
+        rt_handle.spawn(async move {
+            let bound_res = match rebind {
+                Some((gpu_ctx, bind_fn)) => {
+                    bind_gpu_context_cancelable(
+                        launch,
+                        gpu_ctx,
+                        &parent_cancel,
+                        &task_cancel,
+                        &rt_for_session,
+                        bind_fn,
+                    )
+                    .await
+                }
+                None => Ok(launch),
+            };
+            let (attempted_launch, res) = match bound_res {
+                Ok(bound_launch) => {
+                    let start_res = tokio::select! {
+                        biased;
+                        _ = parent_cancel.cancelled() => Err(ViewerError::Cancelled),
+                        _ = task_cancel.cancelled() => Err(ViewerError::Cancelled),
+                        r = start_viewer_session_with_options(
+                            bound_launch.config.clone(),
+                            bound_launch.options.clone(),
+                            bound_launch.escape_hotkey.clone(),
+                            None,
+                            task_cancel.clone(),
+                        ) => r,
+                    };
+                    (Some(Box::new(bound_launch)), start_res)
+                }
+                Err(e) => (None, Err(e)),
+            };
+            let outcome = match res {
+                Ok((handle, event_rx)) => {
+                    if task_cancel.is_cancelled() || parent_cancel.is_cancelled() {
+                        handle.cancel();
+                        let _ = handle.shutdown_and_wait(Duration::from_millis(150)).await;
+                        if parent_cancel.is_cancelled() {
+                            AsyncSessionAttemptResult::ParentCancelled
+                        } else {
+                            AsyncSessionAttemptResult::AttemptCancelled
+                        }
+                    } else {
+                        let handle = Arc::new(handle);
+                        *session_slot.lock() = Some(handle.clone());
+                        let clipboard_sync =
+                            start_clipboard_sync(&handle, &task_cancel, &rt_for_session);
+                        let direct_input = DirectInputSender::spawn(
+                            handle.clone(),
+                            task_cancel.clone(),
+                            &rt_for_session,
+                        );
+                        let file_transfers =
+                            FileTransferManager::new(Arc::new(SessionFileTransferSink::new(
+                                handle.clone(),
+                                rt_for_session.clone(),
+                                task_cancel.clone(),
+                            )));
+                        let bound_launch = attempted_launch
+                            .expect("started attempt always carries its bound launch");
+                        AsyncSessionAttemptResult::Started(ActiveWindowSession {
+                            handle,
+                            event_rx,
+                            session_cancel: task_cancel,
+                            clipboard_sync,
+                            direct_input,
+                            file_transfers,
+                            launch: bound_launch,
+                            connected_init_sent: false,
+                        })
+                    }
+                }
+                Err(ViewerError::Cancelled) if parent_cancel.is_cancelled() => {
+                    AsyncSessionAttemptResult::ParentCancelled
+                }
+                Err(ViewerError::Cancelled) => AsyncSessionAttemptResult::AttemptCancelled,
+                Err(e) => {
+                    let code = match &e {
+                        ViewerError::Signaling(_) => "signaling_error",
+                        ViewerError::Transport(_) => "transport_error",
+                        ViewerError::Timeout(_) => "connect_timeout",
+                        ViewerError::InvalidConfig(_) => "invalid_config",
+                        _ => "session_start_failed",
+                    }
+                    .to_string();
+                    let message = e.to_string();
+                    emitter.emit(&ViewerStdoutEvent::error(&code, &message));
+                    AsyncSessionAttemptResult::Failed {
+                        code,
+                        message,
+                        attempted_launch,
+                    }
+                }
+            };
+            if let Err(AsyncSessionAttemptResult::Started(sess)) = tx.send(outcome) {
+                // UI closed/cancelled concurrently while startup completed -> tear down cleanly!
+                let ActiveWindowSession {
+                    handle,
+                    event_rx,
+                    session_cancel,
+                    clipboard_sync,
+                    direct_input,
+                    file_transfers,
+                    ..
+                } = sess;
+                session_cancel.cancel();
+                *session_slot.lock() = None;
+                drop(clipboard_sync);
+                drop(direct_input);
+                drop(file_transfers);
+                drop(event_rx);
+                let _ = handle.shutdown_and_wait(Duration::from_millis(150)).await;
+            }
+            if let Some(wake) = wake_ui {
+                wake();
+            }
+        });
+        Self {
+            attempt_cancel,
+            rx,
+            disarmed: false,
+        }
+    }
+}
+
+impl<S> PendingSessionAttempt<S> {
+    #[cfg(test)]
+    fn from_parts(
+        attempt_cancel: CancellationToken,
+        rx: tokio::sync::oneshot::Receiver<AsyncSessionAttemptResult<S>>,
+    ) -> Self {
+        Self {
+            attempt_cancel,
+            rx,
+            disarmed: false,
+        }
+    }
+
+    fn try_poll(&mut self) -> Option<AsyncSessionAttemptResult<S>> {
+        match self.rx.try_recv() {
+            Ok(res) => {
+                if matches!(res, AsyncSessionAttemptResult::Started(_)) {
+                    // Ownership of `attempt_cancel` has now transferred to the replacement
+                    // session; disarm `Drop` so clearing `pending_retry` NEVER cancels it (`P1-R2-1`)!
+                    self.disarmed = true;
+                }
+                Some(res)
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                Some(AsyncSessionAttemptResult::AttemptCancelled)
+            }
+        }
+    }
+
+    fn cancel_now(mut self) {
+        self.disarmed = false;
+        self.attempt_cancel.cancel();
+    }
+}
+
+impl<S> Drop for PendingSessionAttempt<S> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.attempt_cancel.cancel();
+        }
+    }
+}
+
+/// Restore focus state, synchronize HUD capture ownership, update permissions/capabilities,
+/// and notify the replacement session immediately after a Retry succeeds (`P1-4`).
+#[allow(clippy::too_many_arguments)]
+fn restore_focus_and_hud_capture_for_replacement_session(
+    actual_focused: bool,
+    last_cursor_phys: (f32, f32),
+    perms: Permissions,
+    new_host_caps: HostInputCaps,
+    host_input_caps: &mut HostInputCaps,
+    hotkey_grab: &mut HotkeyGrabController,
+    router: &mut InputRouter,
+    hud: &mut HudController,
+    notify_session_focus: impl FnOnce(bool),
+    now: Instant,
+) {
+    hud.clear_fatal_error(now);
+    *host_input_caps = new_host_caps;
+    hotkey_grab.set_input_permission(perms.contains(Permissions::INPUT));
+    router.set_host_mouse_rel(new_host_caps.mouse_rel);
+    hud.set_permissions(perms);
+    hud.set_host_input_caps(new_host_caps);
+
+    // P1-4: Restore actual native focus state on router, hotkey grabber, and replacement session!
+    hotkey_grab.set_focused(actual_focused);
+    if actual_focused {
+        router.on_focus_gained();
+    } else {
+        let _ = router.on_blur();
+    }
+    notify_session_focus(actual_focused);
+
+    // Synchronize HUD pointer/keyboard capture after clearing the fatal-error card so
+    // stale error-card capture flags never keep remote input muted!
+    let ptr_cap = hud.is_capturing_pointer(last_cursor_phys.0, last_cursor_phys.1);
+    let kbd_cap = hud.is_capturing_keyboard();
+    let _ = router.set_hud_capture(ptr_cap, kbd_cap);
+    hotkey_grab.set_hud_capturing(router.is_hud_capturing());
+}
+
+/// Tear down a failed session attempt cleanly when transitioning to the interactive Sequoia
+/// error card (keeps `parent_cancel` untouched, drops local sync/watchers synchronously,
+/// and runs bounded session teardown asynchronously without blocking the UI loop).
+fn teardown_failed_session_for_error_card(
+    active: ActiveWindowSession,
+    session_slot: &Arc<parking_lot::Mutex<Option<Arc<ViewerSessionHandle>>>>,
+    rt_handle: &tokio::runtime::Handle,
+) {
+    let ActiveWindowSession {
+        handle,
+        event_rx,
+        session_cancel,
+        clipboard_sync,
+        direct_input,
+        file_transfers,
+        ..
+    } = active;
+    session_cancel.cancel();
+    *session_slot.lock() = None;
+    drop(clipboard_sync);
+    drop(direct_input);
+    drop(file_transfers);
+    drop(event_rx);
+    rt_handle.spawn(async move {
+        let _ = handle.shutdown_and_wait(Duration::from_millis(200)).await;
+    });
+}
+
+/// Finalize shutdown within `exit_deadline` whether an active session is running (`Some`)
+/// or the user closed the window directly from the Sequoia error card (`None`).
+#[allow(clippy::too_many_arguments)]
+fn finalize_optional_session_within_deadline(
+    active: &mut Option<ActiveWindowSession>,
+    session_slot: &Arc<parking_lot::Mutex<Option<Arc<ViewerSessionHandle>>>>,
+    rt_handle: &tokio::runtime::Handle,
+    emitter: &StdoutEmitter,
+    present_ms: Option<f64>,
+    fallback_detail: &str,
+    exit_deadline: Instant,
+) -> anyhow::Result<()> {
+    *session_slot.lock() = None;
+    if let Some(mut sess) = active.take() {
+        sess.session_cancel.cancel();
+        run_shutdown_and_finalize_within_deadline(
+            &sess.handle,
+            rt_handle,
+            &mut sess.event_rx,
+            emitter,
+            Some(&sess.clipboard_sync),
+            present_ms,
+            fallback_detail,
+            exit_deadline,
+        )
+    } else {
+        if !emitter.has_queued_closed() {
             emitter.emit(&ViewerStdoutEvent::state(
                 ViewerState::Closed,
-                "start_failed",
+                fallback_detail,
             ));
-            let _ = emitter.finish_and_flush(STDOUT_FINAL_FLUSH_TIMEOUT);
-            Err(anyhow::anyhow!("session_start_failed: {e}"))
         }
+        let flush_budget = exit_deadline
+            .saturating_duration_since(Instant::now())
+            .min(STDOUT_FINAL_FLUSH_TIMEOUT);
+        emitter.finish_and_flush(flush_budget)?;
+        if !emitter.has_emitted_closed() {
+            anyhow::bail!("terminal Closed stdout event was not confirmed flushed");
+        }
+        Ok(())
     }
 }
 
@@ -1661,7 +2205,8 @@ fn sync_hud_capture_and_release(
 
 /// Process the [`PresenterStepOutcome`] returned by `ActivePresenter::present_frame`:
 /// rebind GPU context + request keyframe on `DeviceMismatch`, ignore stale generations,
-/// and escalate 3 consecutive GPU errors to clean CPU fallback!
+/// escalate 3 consecutive GPU errors to clean CPU fallback, and recover if a software
+/// presenter ever receives an incompatible GPU-backed frame (`P1-8`).
 fn handle_present_step_outcome(
     outcome: PresenterStepOutcome,
     presenter: &ActivePresenter,
@@ -1690,15 +2235,51 @@ fn handle_present_step_outcome(
         }
         PresenterStepOutcome::Error(err) => {
             *gpu_present_errors = gpu_present_errors.saturating_add(1);
-            warn!(
-                %err,
-                consecutive = *gpu_present_errors,
-                "GPU presenter present_frame failed"
-            );
-            if *gpu_present_errors >= 3 {
-                *gpu_fallback_requested = true;
+            if presenter.is_gpu() {
+                warn!(
+                    %err,
+                    consecutive = *gpu_present_errors,
+                    "GPU presenter present_frame failed"
+                );
+                if *gpu_present_errors >= 3 {
+                    *gpu_fallback_requested = true;
+                }
+            } else {
+                warn!(
+                    %err,
+                    consecutive = *gpu_present_errors,
+                    "software presenter rejected decoded video frame; rebinding decoder to CPU context"
+                );
+                if (*gpu_present_errors).is_multiple_of(3) || *gpu_present_errors == 1 {
+                    session_handle.rebind_gpu_context(GpuDecodeContext::None);
+                    session_handle.enqueue_control(ControlOutMsg::Keyframe);
+                }
             }
         }
+    }
+}
+
+/// Update interactive drain terminal state on `ViewerState::Closed`, emitting stdout
+/// events appropriately:
+/// - Clean close -> emits `ViewerState::Closed` and sets `should_terminate = true`.
+/// - Error close (when no prior `ViewerEvent::Error` was seen) -> emits `ViewerStdoutEvent::error`
+///   and records `fatal_error` so GUI stays open on the Sequoia error card without premature `Closed`.
+/// - Subsequent `Closed` after an already-recorded `fatal_error` -> suppressed until user closes.
+fn handle_closed_lifecycle_event(
+    detail: String,
+    emitter: &StdoutEmitter,
+    fatal_error: &mut Option<(String, String)>,
+    should_terminate: &mut bool,
+) {
+    if fatal_error.is_some() {
+        return;
+    }
+    if let Some((err_code, err_msg)) = classify_closed_detail_as_error(&detail) {
+        emitter.emit(&ViewerStdoutEvent::error(&err_code, &err_msg));
+        *fatal_error = Some((err_code, err_msg));
+    } else {
+        emitter.emit(&ViewerStdoutEvent::state(ViewerState::Closed, detail));
+        *should_terminate = true;
     }
 }
 
@@ -1724,6 +2305,7 @@ fn drain_viewer_events_bounded(
     clipboard_sync: &WindowClipboardSync,
 ) -> EventDrainOutcome {
     let mut should_terminate = false;
+    let mut fatal_error: Option<(String, String)> = None;
     let now = Instant::now();
     for _ in 0..MAX_LIFECYCLE_EVENTS_PER_TICK {
         match event_rx.try_recv_lifecycle() {
@@ -1745,9 +2327,15 @@ fn drain_viewer_events_bounded(
                     hud.set_stalled(true);
                     *dirty = true;
                 }
-                emitter.emit(&ViewerStdoutEvent::state(state, detail));
                 if state == ViewerState::Closed {
-                    should_terminate = true;
+                    handle_closed_lifecycle_event(
+                        detail,
+                        emitter,
+                        &mut fatal_error,
+                        &mut should_terminate,
+                    );
+                } else {
+                    emitter.emit(&ViewerStdoutEvent::state(state, detail));
                 }
             }
             Ok(ViewerEvent::Stats(s)) => {
@@ -1767,8 +2355,8 @@ fn drain_viewer_events_bounded(
                 ));
             }
             Ok(ViewerEvent::Error { code, message }) => {
-                emitter.emit(&ViewerStdoutEvent::error(code, message));
-                should_terminate = true;
+                emitter.emit(&ViewerStdoutEvent::error(&code, &message));
+                fatal_error = Some((code, message));
             }
             Ok(ViewerEvent::ClipboardText(text)) => {
                 clipboard_sync.apply_remote_text(&text);
@@ -1814,6 +2402,9 @@ fn drain_viewer_events_bounded(
             }
         }
     }
+    if let Some((code, message)) = fatal_error {
+        return EventDrainOutcome::FatalError { code, message };
+    }
     if should_terminate {
         return EventDrainOutcome::Terminate;
     }
@@ -1829,7 +2420,7 @@ fn drain_viewer_events_bounded(
                 if let Some(frame) = latest_frame.take() {
                     let t0 = Instant::now();
                     let outcome = presenter.present_frame(&frame);
-                    if !presenter.is_gpu() {
+                    if !presenter.is_gpu() && outcome == PresenterStepOutcome::Accepted {
                         ewma_present_ms(present_ms, t0.elapsed());
                     }
                     handle_present_step_outcome(
@@ -1858,7 +2449,7 @@ fn drain_viewer_events_bounded(
     if let Some(frame) = latest_frame {
         let t0 = Instant::now();
         let outcome = presenter.present_frame(&frame);
-        if !presenter.is_gpu() {
+        if !presenter.is_gpu() && outcome == PresenterStepOutcome::Accepted {
             ewma_present_ms(present_ms, t0.elapsed());
         }
         handle_present_step_outcome(
@@ -1922,21 +2513,33 @@ pub fn run_native_window_session(
     {
         let _ = (window_title, initial_size);
         let exit_tracker = ExitDeadlineTracker::start(&cancel, &rt_handle);
-        let Some((session_handle, mut event_rx)) =
-            start_session_with_presenter_gpu(launch, &session_slot, &emitter, &cancel, &rt_handle)?
-        else {
-            return Ok(());
-        };
-        run_shutdown_and_finalize_within_deadline(
-            &session_handle,
-            &rt_handle,
-            &mut event_rx,
+        match start_session_without_window(
+            launch,
+            &session_slot,
             &emitter,
-            None,
-            None,
-            "exited",
-            exit_tracker.exit_deadline(),
-        )
+            &cancel,
+            &rt_handle,
+        )? {
+            SessionStartOutcome::Started {
+                handle,
+                mut event_rx,
+            } => run_shutdown_and_finalize_within_deadline(
+                &handle,
+                &rt_handle,
+                &mut event_rx,
+                &emitter,
+                None,
+                None,
+                "exited",
+                exit_tracker.exit_deadline(),
+            ),
+            SessionStartOutcome::Cancelled => Ok(()),
+            SessionStartOutcome::Failed { code, message } => {
+                emitter.emit(&ViewerStdoutEvent::state(ViewerState::Closed, &code));
+                let _ = emitter.finish_and_flush(STDOUT_FINAL_FLUSH_TIMEOUT);
+                Err(anyhow::anyhow!("{code}: {message}"))
+            }
+        }
     }
 }
 
@@ -2197,7 +2800,7 @@ mod tao_backend {
     pub fn run_session(
         window_title: String,
         initial_size: (u32, u32),
-        mut launch: ValidatedViewerLaunch,
+        launch: ValidatedViewerLaunch,
         session_slot: Arc<parking_lot::Mutex<Option<Arc<ViewerSessionHandle>>>>,
         emitter: StdoutEmitter,
         cancel: CancellationToken,
@@ -2238,34 +2841,29 @@ mod tao_backend {
             Some((handles, native_id)) => (ActivePresenter::from_handles(handles), native_id),
             None => (ActivePresenter::Software(RgbaCompositor::new()), 0),
         };
-        launch.bind_gpu_context(presenter.gpu_decode_context());
+        let initial_gpu_ctx = presenter.gpu_decode_context();
+        let mut launch_template = launch.clone();
+        let mut compat_h264_fallback_used = false;
 
         let escape_hotkey = launch.escape_hotkey.clone();
         let initial_audio_enabled = launch.config.audio_enabled;
-
-        // 2. Start the viewer session using the presenter's `GpuDecodeContext`.
-        let Some((session_handle, mut event_rx)) =
-            start_session_with_presenter_gpu(launch, &session_slot, &emitter, &cancel, &rt_handle)?
-        else {
-            return Ok(());
-        };
-        let mut host_input_caps = session_handle.host_input_caps();
-        let clipboard_sync = start_clipboard_sync(&session_handle, &cancel, &rt_handle);
+        let mut host_input_caps = launch.host_input_caps;
+        let initial_permissions = launch.config.permissions;
+        let mut active_session: Option<ActiveWindowSession> = None;
 
         if cancel.is_cancelled() {
-            return run_shutdown_and_finalize_within_deadline(
-                &session_handle,
+            return finalize_optional_session_within_deadline(
+                &mut active_session,
+                &session_slot,
                 &rt_handle,
-                &mut event_rx,
                 &emitter,
-                Some(&clipboard_sync),
                 None,
                 "parent_eof",
                 exit_tracker.exit_deadline(),
             );
         }
 
-        // 3. Prepare lazy softbuffer fallback surface (initialized now if software, or on
+        // 2. Prepare lazy softbuffer fallback surface (initialized now if software, or on
         //    demand later if `PresenterRenderOutcome::FallbackToCpu` triggers).
         let mut sb_context: Option<softbuffer::Context<Arc<Window>>> = None;
         let mut sb_surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>> = None;
@@ -2290,12 +2888,11 @@ mod tao_backend {
             && let Err(e) = ensure_softbuffer(&mut sb_context, &mut sb_surface, &window)
         {
             emitter.emit(&ViewerStdoutEvent::error("surface_create_failed", e.to_string()));
-            let _ = run_shutdown_and_finalize_within_deadline(
-                &session_handle,
+            let _ = finalize_optional_session_within_deadline(
+                &mut active_session,
+                &session_slot,
                 &rt_handle,
-                &mut event_rx,
                 &emitter,
-                Some(&clipboard_sync),
                 None,
                 "surface_create_failed",
                 exit_tracker.exit_deadline(),
@@ -2303,8 +2900,8 @@ mod tao_backend {
             return Err(e);
         }
 
-        // 4. Attach platform IME adapter, opt-in OS hotkey grabber (default OFF),
-        //    single deduplicated InputRouter, Sequoia floating HUD, and FileTransferManager.
+        // 3. Attach platform IME adapter, opt-in OS hotkey grabber (default OFF),
+        //    single deduplicated InputRouter, Sequoia floating HUD, and FilePicker.
         #[cfg(target_os = "windows")]
         let ime_adapter = PlatformImeAdapter::attach_hwnd(target_native_handle);
         #[cfg(target_os = "macos")]
@@ -2316,26 +2913,18 @@ mod tao_backend {
         let mut hotkey_grab = HotkeyGrabController::new(
             escape_hotkey.clone(),
             target_native_handle,
-            session_handle
-                .initial_permissions()
-                .contains(Permissions::INPUT),
+            initial_permissions.contains(Permissions::INPUT),
             Some(Arc::new(move || {
                 let _ = wake_proxy.send_event(());
             })),
         );
         let mut router = InputRouter::new(escape_hotkey.clone(), host_input_caps.mouse_rel);
-        let direct_input = DirectInputSender::spawn(session_handle.clone(), cancel.clone(), &rt_handle);
-        let file_transfers = FileTransferManager::new(Arc::new(SessionFileTransferSink::new(
-            session_handle.clone(),
-            rt_handle.clone(),
-            cancel.clone(),
-        )));
         let file_picker = AsyncFilePicker::new();
 
         let init_phys = window.inner_size();
         let mut scale_factor = window.scale_factor();
         let mut hud = HudController::new(
-            session_handle.initial_permissions(),
+            initial_permissions,
             host_input_caps,
             escape_hotkey.display_label.clone(),
             initial_audio_enabled,
@@ -2347,10 +2936,28 @@ mod tao_backend {
             hud.set_theme(HudThemeMode::Light);
         }
 
+        // 4. P1-R3-1: Route initial session startup through the non-blocking asynchronous
+        //    `PendingSessionAttempt::spawn_rebind` mechanism (identical to Retry!) so the
+        //    native GUI enters its event loop IMMEDIATELY without calling `block_on()` —
+        //    keeping repaint, Close, `Esc`, and parent EOF instantaneously responsive even
+        //    if decoder probing/init or signaling stalls!
+        let wake_initial = proxy.clone();
+        let mut pending_retry: Option<PendingSessionAttempt> =
+            Some(PendingSessionAttempt::spawn_rebind(
+                launch,
+                initial_gpu_ctx,
+                session_slot.clone(),
+                emitter.clone(),
+                cancel.clone(),
+                rt_handle.clone(),
+                Some(Arc::new(move || {
+                    let _ = wake_initial.send_event(());
+                })),
+            ));
+
         let mut dirty = true;
         let mut present_ms: Option<f64> = None;
         let mut zc_tracker = ZeroCopyIntervalTracker::default();
-        let mut connected_init_sent = false;
         let mut gpu_present_errors: u32 = 0;
         let mut sw_present_failures: u32 = 0;
         let mut host_wants_pointer_lock = false;
@@ -2364,16 +2971,15 @@ mod tao_backend {
 
         let finalize_shutdown =
             |shutdown_result: &mut Option<anyhow::Result<()>>,
-             event_rx: &mut ViewerEventReceiver,
+             active_session: &mut Option<ActiveWindowSession>,
              present_ms: Option<f64>,
              fallback_detail: &str| -> ControlFlow {
                 if shutdown_result.is_none() {
-                    let res = run_shutdown_and_finalize_within_deadline(
-                        &session_handle,
+                    let res = finalize_optional_session_within_deadline(
+                        active_session,
+                        &session_slot,
                         &rt_handle,
-                        event_rx,
                         &emitter,
-                        Some(&clipboard_sync),
                         present_ms,
                         fallback_detail,
                         exit_tracker.exit_deadline(),
@@ -2392,26 +2998,121 @@ mod tao_backend {
             if hud.tick(now) {
                 dirty = true;
             }
-            if hud.update_file_transfer(file_transfers.snapshot_banner(now), now) {
-                dirty = true;
-            }
-            if let Some(pick_res) = file_picker.try_poll() {
-                match pick_res {
-                    Ok(paths) => {
-                        if let Some(first) = paths.into_iter().next() {
-                            if let Err(err) =
-                                file_transfers.start_upload(&first, cancel.clone(), &rt_handle)
+
+            // P1-6: Poll any in-flight asynchronous Retry / compat-fallback attempt without
+            // EVER blocking the native event loop!
+            if let Some(attempt_outcome) = pending_retry.as_mut().and_then(PendingSessionAttempt::try_poll) {
+                pending_retry = None;
+                match attempt_outcome {
+                    AsyncSessionAttemptResult::Started(sess) => {
+                        // P1-4: Query authoritative live native focus state right as the
+                        // replacement session is installed!
+                        window_focused = window.is_focused();
+                        // P1-7: Reset presenter generation fence, framebuffer, tiles, and cursor!
+                        presenter.reset_for_new_session();
+                        zc_tracker = ZeroCopyIntervalTracker::default();
+                        gpu_present_errors = 0;
+                        host_wants_pointer_lock = false;
+                        let perms = sess.handle.initial_permissions();
+                        let new_caps = sess.handle.host_input_caps();
+                        restore_focus_and_hud_capture_for_replacement_session(
+                            window_focused,
+                            last_cursor_phys,
+                            perms,
+                            new_caps,
+                            &mut host_input_caps,
+                            &mut hotkey_grab,
+                            &mut router,
+                            &mut hud,
+                            |focused| {
+                                if focused {
+                                    sess.handle.notify_focus_gained();
+                                } else {
+                                    sess.handle.notify_focus_lost();
+                                }
+                            },
+                            now,
+                        );
+                        active_session = Some(sess);
+                        dirty = true;
+                    }
+                    AsyncSessionAttemptResult::ParentCancelled => {
+                        hotkey_grab.set_enabled(false);
+                        *control_flow = finalize_shutdown(
+                            &mut shutdown_result,
+                            &mut active_session,
+                            present_ms,
+                            "parent_eof",
+                        );
+                        return;
+                    }
+                    AsyncSessionAttemptResult::AttemptCancelled => {}
+                    AsyncSessionAttemptResult::Failed {
+                        code,
+                        message,
+                        attempted_launch,
+                    } => {
+                        let mut scheduled_compat = false;
+                        if !compat_h264_fallback_used
+                            && is_codec_setup_compat_error(&code, &message)
+                        {
+                            let base_launch = attempted_launch
+                                .map(|b| *b)
+                                .unwrap_or_else(|| launch_template.clone());
+                            if let Some(compat_launch) =
+                                prepare_h264_compat_launch_for_presenter(base_launch, &presenter)
                             {
-                                hud.show_hint(err, now);
-                            } else {
-                                hud.update_file_transfer(file_transfers.snapshot_banner(now), now);
+                                compat_h264_fallback_used = true;
+                                hud.show_fatal_error(code.clone(), message.clone(), now);
+                                hud.set_fatal_error_retrying(true);
+                                let wake_p = proxy.clone();
+                                pending_retry = Some(PendingSessionAttempt::spawn_prebound(
+                                    compat_launch,
+                                    session_slot.clone(),
+                                    emitter.clone(),
+                                    cancel.clone(),
+                                    rt_handle.clone(),
+                                    Some(Arc::new(move || {
+                                        let _ = wake_p.send_event(());
+                                    })),
+                                ));
+                                scheduled_compat = true;
                             }
+                        }
+                        if !scheduled_compat {
+                            hud.show_fatal_error(code, message, Instant::now());
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+            if let Some(ref sess) = active_session {
+                if hud.update_file_transfer(sess.file_transfers.snapshot_banner(now), now) {
+                    dirty = true;
+                }
+                if let Some(pick_res) = file_picker.try_poll() {
+                    match pick_res {
+                        Ok(paths) => {
+                            if let Some(first) = paths.into_iter().next() {
+                                if let Err(err) = sess.file_transfers.start_upload(
+                                    &first,
+                                    sess.session_cancel.clone(),
+                                    &rt_handle,
+                                ) {
+                                    hud.show_hint(err, now);
+                                } else {
+                                    hud.update_file_transfer(
+                                        sess.file_transfers.snapshot_banner(now),
+                                        now,
+                                    );
+                                }
+                                dirty = true;
+                            }
+                        }
+                        Err(err) => {
+                            hud.show_hint(err, now);
                             dirty = true;
                         }
-                    }
-                    Err(err) => {
-                        hud.show_hint(err, now);
-                        dirty = true;
                     }
                 }
             }
@@ -2424,123 +3125,193 @@ mod tao_backend {
             };
             *control_flow = ControlFlow::WaitUntil(next_wake);
 
-            // Drain async platform IME & OS hotkey grab events first!
-            for ime_ev in ime_adapter.drain_events() {
-                let actions = router.on_ime_event(ime_ev, now);
-                let active_mon = hud.state().active_monitor;
-                dispatch_router_actions(
-                    actions,
-                    &session_handle,
-                    &direct_input,
-                    &mut router,
-                    &mut hotkey_grab,
-                    &mut hud,
-                    &mut dirty,
-                    last_cursor_norm,
-                    active_mon,
-                    |full_escape| {
-                        if full_escape {
-                            host_wants_pointer_lock = false;
-                            if window.fullscreen().is_some() {
-                                window.set_fullscreen(None);
+            // Drain async platform IME & OS hotkey grab events when a session is active.
+            if let Some(ref sess) = active_session {
+                for ime_ev in ime_adapter.drain_events() {
+                    let actions = router.on_ime_event(ime_ev, now);
+                    let active_mon = hud.state().active_monitor;
+                    dispatch_router_actions(
+                        actions,
+                        &sess.handle,
+                        &sess.direct_input,
+                        &mut router,
+                        &mut hotkey_grab,
+                        &mut hud,
+                        &mut dirty,
+                        last_cursor_norm,
+                        active_mon,
+                        |full_escape| {
+                            if full_escape {
+                                host_wants_pointer_lock = false;
+                                if window.fullscreen().is_some() {
+                                    window.set_fullscreen(None);
+                                }
                             }
+                            let _ = window.set_cursor_grab(false);
+                            window.set_cursor_visible(true);
+                        },
+                    );
+                }
+                for hook_ev in hotkey_grab.drain_events() {
+                    let active_mon = hud.state().active_monitor;
+                    match hook_ev {
+                        HotkeyGrabEvent::InterceptedKey { hid_code, down, .. } => {
+                            let actions =
+                                router.on_key(InputSource::OsHotkeyHook, hid_code, down, now);
+                            dispatch_router_actions(
+                                actions,
+                                &sess.handle,
+                                &sess.direct_input,
+                                &mut router,
+                                &mut hotkey_grab,
+                                &mut hud,
+                                &mut dirty,
+                                last_cursor_norm,
+                                active_mon,
+                                |full_escape| {
+                                    if full_escape {
+                                        host_wants_pointer_lock = false;
+                                        if window.fullscreen().is_some() {
+                                            window.set_fullscreen(None);
+                                        }
+                                    }
+                                    let _ = window.set_cursor_grab(false);
+                                    window.set_cursor_visible(true);
+                                },
+                            );
                         }
-                        let _ = window.set_cursor_grab(false);
-                        window.set_cursor_visible(true);
-                    },
-                );
-            }
-            for hook_ev in hotkey_grab.drain_events() {
-                let active_mon = hud.state().active_monitor;
-                match hook_ev {
-                    HotkeyGrabEvent::InterceptedKey { hid_code, down, .. } => {
-                        let actions = router.on_key(InputSource::OsHotkeyHook, hid_code, down, now);
-                        dispatch_router_actions(
-                            actions,
-                            &session_handle,
-                            &direct_input,
-                            &mut router,
-                            &mut hotkey_grab,
-                            &mut hud,
-                            &mut dirty,
-                            last_cursor_norm,
-                            active_mon,
-                            |full_escape| {
-                                if full_escape {
-                                    host_wants_pointer_lock = false;
-                                    if window.fullscreen().is_some() {
-                                        window.set_fullscreen(None);
+                        HotkeyGrabEvent::EscapeHotkeyTriggered => {
+                            let actions = router.on_escape_triggered();
+                            dispatch_router_actions(
+                                actions,
+                                &sess.handle,
+                                &sess.direct_input,
+                                &mut router,
+                                &mut hotkey_grab,
+                                &mut hud,
+                                &mut dirty,
+                                last_cursor_norm,
+                                active_mon,
+                                |full_escape| {
+                                    if full_escape {
+                                        host_wants_pointer_lock = false;
+                                        if window.fullscreen().is_some() {
+                                            window.set_fullscreen(None);
+                                        }
                                     }
-                                }
-                                let _ = window.set_cursor_grab(false);
-                                window.set_cursor_visible(true);
-                            },
-                        );
-                    }
-                    HotkeyGrabEvent::EscapeHotkeyTriggered => {
-                        let actions = router.on_escape_triggered();
-                        dispatch_router_actions(
-                            actions,
-                            &session_handle,
-                            &direct_input,
-                            &mut router,
-                            &mut hotkey_grab,
-                            &mut hud,
-                            &mut dirty,
-                            last_cursor_norm,
-                            active_mon,
-                            |full_escape| {
-                                if full_escape {
-                                    host_wants_pointer_lock = false;
-                                    if window.fullscreen().is_some() {
-                                        window.set_fullscreen(None);
-                                    }
-                                }
-                                let _ = window.set_cursor_grab(false);
-                                window.set_cursor_visible(true);
-                            },
-                        );
-                    }
-                    HotkeyGrabEvent::PermissionRequired(hint) => {
-                        hud.update_hotkey_grab(false);
-                        hud.show_hint(hint, now);
-                        dirty = true;
+                                    let _ = window.set_cursor_grab(false);
+                                    window.set_cursor_visible(true);
+                                },
+                            );
+                        }
+                        HotkeyGrabEvent::PermissionRequired(hint) => {
+                            hud.update_hotkey_grab(false);
+                            hud.show_hint(hint, now);
+                            dirty = true;
+                        }
                     }
                 }
+            } else {
+                let _ = ime_adapter.drain_events();
+                let _ = hotkey_grab.drain_events();
             }
 
             // R3-P1-13: ALWAYS drain lifecycle events BEFORE checking `cancel.is_cancelled()`!
             let mut gpu_fallback_requested = false;
             let mut pointer_clip_request: Option<bool> = None;
-            if matches!(
+            let drain_outcome = if let Some(ref mut sess) = active_session {
                 drain_viewer_events_bounded(
-                    &mut event_rx,
+                    &mut sess.event_rx,
                     &mut presenter,
                     &mut hud,
                     &mut hotkey_grab,
                     &mut router,
                     &mut host_input_caps,
-                    &session_handle,
+                    &sess.handle,
                     &mut dirty,
                     &mut present_ms,
                     &mut zc_tracker,
-                    &mut connected_init_sent,
+                    &mut sess.connected_init_sent,
                     &mut gpu_present_errors,
                     &mut gpu_fallback_requested,
                     &mut pointer_clip_request,
                     &emitter,
-                    &clipboard_sync,
-                ),
-                EventDrainOutcome::Terminate
-            ) || cancel.is_cancelled()
-            {
+                    &sess.clipboard_sync,
+                )
+            } else {
+                EventDrainOutcome::Continue
+            };
+            if cancel.is_cancelled() || matches!(drain_outcome, EventDrainOutcome::Terminate) {
+                if let Some(pending) = pending_retry.take() {
+                    pending.cancel_now();
+                }
                 hotkey_grab.set_enabled(false);
-                *control_flow =
-                    finalize_shutdown(&mut shutdown_result, &mut event_rx, present_ms, "exited");
+                *control_flow = finalize_shutdown(
+                    &mut shutdown_result,
+                    &mut active_session,
+                    present_ms,
+                    if cancel.is_cancelled() {
+                        "parent_eof"
+                    } else {
+                        "exited"
+                    },
+                );
                 return;
+            }
+            if let EventDrainOutcome::FatalError { code, message } = drain_outcome {
+                let was_connected = active_session
+                    .as_ref()
+                    .is_some_and(|s| s.connected_init_sent);
+                hotkey_grab.set_enabled(false);
+                host_wants_pointer_lock = false;
+                if window.fullscreen().is_some() {
+                    window.set_fullscreen(None);
+                }
+                let _ = window.set_cursor_grab(false);
+                window.set_cursor_visible(true);
+                let _ = router.on_disconnect();
+                let failed_launch = active_session.take().map(|failed| {
+                    let launch = (*failed.launch).clone();
+                    teardown_failed_session_for_error_card(failed, &session_slot, &rt_handle);
+                    launch
+                });
+                let mut scheduled_compat = false;
+                if !was_connected
+                    && !compat_h264_fallback_used
+                    && pending_retry.is_none()
+                    && is_codec_setup_compat_error(&code, &message)
+                {
+                    let base_launch = failed_launch.unwrap_or_else(|| launch_template.clone());
+                    if let Some(compat_launch) =
+                        prepare_h264_compat_launch_for_presenter(base_launch, &presenter)
+                    {
+                        compat_h264_fallback_used = true;
+                        hud.show_fatal_error(code.clone(), message.clone(), now);
+                        hud.set_fatal_error_retrying(true);
+                        let wake_p = proxy.clone();
+                        pending_retry = Some(PendingSessionAttempt::spawn_prebound(
+                            compat_launch,
+                            session_slot.clone(),
+                            emitter.clone(),
+                            cancel.clone(),
+                            rt_handle.clone(),
+                            Some(Arc::new(move || {
+                                let _ = wake_p.send_event(());
+                            })),
+                        ));
+                        scheduled_compat = true;
+                    }
+                }
+                if !scheduled_compat {
+                    hud.show_fatal_error(code, message, now);
+                }
+                dirty = true;
             }
             if gpu_fallback_requested {
                 if let Err(err) = ensure_softbuffer(&mut sb_context, &mut sb_surface, &window) {
+                    if let Some(pending) = pending_retry.take() {
+                        pending.cancel_now();
+                    }
                     let msg = format!("CPU fallback surface creation failed: {err}");
                     emitter.emit(&ViewerStdoutEvent::error("surface_create_failed", &msg));
                     fatal_present_error = Some(msg);
@@ -2548,7 +3319,7 @@ mod tao_backend {
                     cancel.cancel();
                     let _ = finalize_shutdown(
                         &mut shutdown_result,
-                        &mut event_rx,
+                        &mut active_session,
                         present_ms,
                         "surface_create_failed",
                     );
@@ -2556,12 +3327,17 @@ mod tao_backend {
                     return;
                 }
                 presenter.switch_to_software();
+                launch_template.set_gpu_context_only(presenter.gpu_decode_context());
                 gpu_present_errors = 0;
-                session_handle.rebind_gpu_context(GpuDecodeContext::None);
-                session_handle.enqueue_control(ControlOutMsg::Keyframe);
+                if let Some(ref sess) = active_session {
+                    sess.handle.rebind_gpu_context(GpuDecodeContext::None);
+                    sess.handle.enqueue_control(ControlOutMsg::Keyframe);
+                }
                 dirty = true;
             }
-            if let Some(confined) = pointer_clip_request {
+            if let Some(confined) = pointer_clip_request
+                && active_session.is_some()
+            {
                 host_wants_pointer_lock = confined;
                 if confined
                     && host_input_caps.mouse_rel
@@ -2581,44 +3357,62 @@ mod tao_backend {
                 }
             }
 
+            let mut retry_requested = false;
+            let mut close_from_error = false;
+            let mut close_from_startup = false;
+
             match event {
                 Event::WindowEvent {
                     event: WindowEvent::CloseRequested,
                     ..
                 } => {
+                    if let Some(pending) = pending_retry.take() {
+                        pending.cancel_now();
+                    }
                     hotkey_grab.set_enabled(false);
                     let active_mon = hud.state().active_monitor;
                     let rel = router.on_disconnect();
-                    dispatch_router_actions(
-                        rel,
-                        &session_handle,
-                        &direct_input,
-                        &mut router,
-                        &mut hotkey_grab,
-                        &mut hud,
-                        &mut dirty,
-                        last_cursor_norm,
-                        active_mon,
-                        |_| {},
-                    );
-                    session_handle.notify_focus_lost();
+                    if let Some(ref sess) = active_session {
+                        dispatch_router_actions(
+                            rel,
+                            &sess.handle,
+                            &sess.direct_input,
+                            &mut router,
+                            &mut hotkey_grab,
+                            &mut hud,
+                            &mut dirty,
+                            last_cursor_norm,
+                            active_mon,
+                            |_| {},
+                        );
+                        sess.handle.notify_focus_lost();
+                    }
                     *control_flow = finalize_shutdown(
                         &mut shutdown_result,
-                        &mut event_rx,
+                        &mut active_session,
                         present_ms,
-                        "exited",
+                        if hud.has_fatal_error() {
+                            "user_closed_error"
+                        } else {
+                            "exited"
+                        },
                     );
                 }
                 Event::WindowEvent {
                     event: WindowEvent::Destroyed,
                     ..
                 } => {
+                    if let Some(pending) = pending_retry.take() {
+                        pending.cancel_now();
+                    }
                     hotkey_grab.set_enabled(false);
                     let _ = router.on_disconnect();
-                    session_handle.notify_focus_lost();
+                    if let Some(ref sess) = active_session {
+                        sess.handle.notify_focus_lost();
+                    }
                     *control_flow = finalize_shutdown(
                         &mut shutdown_result,
-                        &mut event_rx,
+                        &mut active_session,
                         present_ms,
                         "window_destroyed",
                     );
@@ -2629,40 +3423,42 @@ mod tao_backend {
                 } => {
                     window_focused = focused;
                     hotkey_grab.set_focused(focused);
-                    if focused {
-                        router.on_focus_gained();
-                        session_handle.notify_focus_gained();
-                        if host_wants_pointer_lock
-                            && host_input_caps.mouse_rel
-                            && !router.is_hud_capturing()
-                            && !router.is_pointer_locked()
-                            && router.set_pointer_locked(true)
-                        {
-                            if window.set_cursor_grab(true).is_ok() {
-                                window.set_cursor_visible(false);
-                            } else {
-                                router.set_pointer_locked(false);
+                    if let Some(ref sess) = active_session {
+                        if focused {
+                            router.on_focus_gained();
+                            sess.handle.notify_focus_gained();
+                            if host_wants_pointer_lock
+                                && host_input_caps.mouse_rel
+                                && !router.is_hud_capturing()
+                                && !router.is_pointer_locked()
+                                && router.set_pointer_locked(true)
+                            {
+                                if window.set_cursor_grab(true).is_ok() {
+                                    window.set_cursor_visible(false);
+                                } else {
+                                    router.set_pointer_locked(false);
+                                }
                             }
+                        } else {
+                            host_wants_pointer_lock = false;
+                            let active_mon = hud.state().active_monitor;
+                            let rel = router.on_blur();
+                            let _ = window.set_cursor_grab(false);
+                            window.set_cursor_visible(true);
+                            dispatch_router_actions(
+                                rel,
+                                &sess.handle,
+                                &sess.direct_input,
+                                &mut router,
+                                &mut hotkey_grab,
+                                &mut hud,
+                                &mut dirty,
+                                last_cursor_norm,
+                                active_mon,
+                                |_| {},
+                            );
+                            sess.handle.notify_focus_lost();
                         }
-                    } else {
-                        host_wants_pointer_lock = false;
-                        let active_mon = hud.state().active_monitor;
-                        let rel = router.on_blur();
-                        let _ = window.set_cursor_grab(false);
-                        window.set_cursor_visible(true);
-                        dispatch_router_actions(
-                            rel,
-                            &session_handle,
-                            &direct_input,
-                            &mut router,
-                            &mut hotkey_grab,
-                            &mut hud,
-                            &mut dirty,
-                            last_cursor_norm,
-                            active_mon,
-                            |_| {},
-                        );
-                        session_handle.notify_focus_lost();
                     }
                 }
                 Event::WindowEvent {
@@ -2675,26 +3471,28 @@ mod tao_backend {
                     event: WindowEvent::ReceivedImeText(text),
                     ..
                 } => {
-                    let actions = router.on_ime_event(
-                        ImeEvent::Commit {
-                            text,
-                            source: ImeCommitSource::WindowImeText,
-                        },
-                        now,
-                    );
-                    let active_mon = hud.state().active_monitor;
-                    dispatch_router_actions(
-                        actions,
-                        &session_handle,
-                        &direct_input,
-                        &mut router,
-                        &mut hotkey_grab,
-                        &mut hud,
-                        &mut dirty,
-                        last_cursor_norm,
-                        active_mon,
-                        |_| {},
-                    );
+                    if let Some(ref sess) = active_session {
+                        let actions = router.on_ime_event(
+                            ImeEvent::Commit {
+                                text,
+                                source: ImeCommitSource::WindowImeText,
+                            },
+                            now,
+                        );
+                        let active_mon = hud.state().active_monitor;
+                        dispatch_router_actions(
+                            actions,
+                            &sess.handle,
+                            &sess.direct_input,
+                            &mut router,
+                            &mut hotkey_grab,
+                            &mut hud,
+                            &mut dirty,
+                            last_cursor_norm,
+                            active_mon,
+                            |_| {},
+                        );
+                    }
                 }
                 Event::WindowEvent {
                     event:
@@ -2707,85 +3505,97 @@ mod tao_backend {
                 } => {
                     if let Some(hid) = tao_keycode_to_hid(key_ev.physical_key) {
                         let down = key_ev.state == ElementState::Pressed;
-                        let active_mon = hud.state().active_monitor;
-
-                        // Check if live platform IME reports active marked text (macOS TSM).
-                        if ime_adapter.is_composing() && !router.is_ime_composing() {
-                            let _ = router.on_ime_event(ImeEvent::StartComposition, now);
-                        } else if !ime_adapter.is_composing() && router.is_ime_composing() {
-                            let _ = router.on_ime_event(ImeEvent::EndComposition, now);
-                        }
-
-                        // Always let InputRouter evaluate un-interceptable escape & HUD shortcut FIRST!
-                        let actions = router.on_key(InputSource::NativeWindow, hid, down, now);
-                        let handled_global = actions.iter().any(|a| {
-                            matches!(
-                                a,
-                                InputRouterAction::EscapeTriggered
-                                    | InputRouterAction::ToggleHudFocus
-                            )
-                        });
-                        dispatch_router_actions(
-                            actions,
-                            &session_handle,
-                            &direct_input,
-                            &mut router,
-                            &mut hotkey_grab,
-                            &mut hud,
-                            &mut dirty,
-                            last_cursor_norm,
-                            active_mon,
-                            |full_escape| {
-                                if full_escape {
-                                    host_wants_pointer_lock = false;
-                                    if window.fullscreen().is_some() {
-                                        window.set_fullscreen(None);
-                                    }
-                                }
-                                let _ = window.set_cursor_grab(false);
-                                window.set_cursor_visible(true);
-                            },
-                        );
-
-                        // While HUD holds keyboard focus, route navigation keys to HUD!
-                        if !handled_global && hud.is_capturing_keyboard() {
-                            let shift = (router.modifier_mask() & MOD_SHIFT) != 0;
-                            if let Some(hud_act) = hud.on_keyboard_nav(hid, down, shift, now) {
-                                apply_hud_action(
-                                    hud_act,
-                                    &session_handle,
-                                    &mut hotkey_grab,
-                                    &file_transfers,
-                                    &file_picker,
-                                    (window.inner_size().width, window.inner_size().height),
-                                    |mode| {
-                                        presenter.set_scaling_mode(mode);
-                                    },
-                                    |hint| hud.show_hint(hint, now),
-                                    &cancel,
-                                    &rt_handle,
-                                );
-                                hud.update_hotkey_grab(hotkey_grab.is_enabled());
+                        if hud.has_fatal_error() {
+                            match hud.on_keyboard_nav(hid, down, false, now) {
+                                Some(HudAction::RetrySession) => retry_requested = true,
+                                Some(HudAction::Disconnect) => close_from_error = true,
+                                _ => {}
                             }
-                            let ptr_cap =
-                                hud.is_capturing_pointer(last_cursor_phys.0, last_cursor_phys.1);
-                            sync_hud_capture_and_release(
-                                ptr_cap,
-                                hud.is_capturing_keyboard(),
+                        } else if let Some(ref sess) = active_session {
+                            let active_mon = hud.state().active_monitor;
+
+                            // Check if live platform IME reports active marked text (macOS TSM).
+                            if ime_adapter.is_composing() && !router.is_ime_composing() {
+                                let _ = router.on_ime_event(ImeEvent::StartComposition, now);
+                            } else if !ime_adapter.is_composing() && router.is_ime_composing() {
+                                let _ = router.on_ime_event(ImeEvent::EndComposition, now);
+                            }
+
+                            // Always let InputRouter evaluate un-interceptable escape & HUD shortcut FIRST!
+                            let actions = router.on_key(InputSource::NativeWindow, hid, down, now);
+                            let handled_global = actions.iter().any(|a| {
+                                matches!(
+                                    a,
+                                    InputRouterAction::EscapeTriggered
+                                        | InputRouterAction::ToggleHudFocus
+                                )
+                            });
+                            dispatch_router_actions(
+                                actions,
+                                &sess.handle,
+                                &sess.direct_input,
                                 &mut router,
                                 &mut hotkey_grab,
-                                &session_handle,
-                                &direct_input,
                                 &mut hud,
                                 &mut dirty,
                                 last_cursor_norm,
                                 active_mon,
-                                || {
+                                |full_escape| {
+                                    if full_escape {
+                                        host_wants_pointer_lock = false;
+                                        if window.fullscreen().is_some() {
+                                            window.set_fullscreen(None);
+                                        }
+                                    }
                                     let _ = window.set_cursor_grab(false);
                                     window.set_cursor_visible(true);
                                 },
                             );
-                            dirty = true;
+
+                            // While HUD holds keyboard focus, route navigation keys to HUD!
+                            if !handled_global && hud.is_capturing_keyboard() {
+                                let shift = (router.modifier_mask() & MOD_SHIFT) != 0;
+                                if let Some(hud_act) = hud.on_keyboard_nav(hid, down, shift, now) {
+                                    apply_hud_action(
+                                        hud_act,
+                                        &sess.handle,
+                                        &mut hotkey_grab,
+                                        &sess.file_transfers,
+                                        &file_picker,
+                                        (window.inner_size().width, window.inner_size().height),
+                                        |mode| {
+                                            presenter.set_scaling_mode(mode);
+                                        },
+                                        |hint| hud.show_hint(hint, now),
+                                        &sess.session_cancel,
+                                        &rt_handle,
+                                    );
+                                    hud.update_hotkey_grab(hotkey_grab.is_enabled());
+                                }
+                                let ptr_cap = hud.is_capturing_pointer(
+                                    last_cursor_phys.0,
+                                    last_cursor_phys.1,
+                                );
+                                sync_hud_capture_and_release(
+                                    ptr_cap,
+                                    hud.is_capturing_keyboard(),
+                                    &mut router,
+                                    &mut hotkey_grab,
+                                    &sess.handle,
+                                    &sess.direct_input,
+                                    &mut hud,
+                                    &mut dirty,
+                                    last_cursor_norm,
+                                    active_mon,
+                                    || {
+                                        let _ = window.set_cursor_grab(false);
+                                        window.set_cursor_visible(true);
+                                    },
+                                );
+                                dirty = true;
+                            }
+                        } else if is_initial_startup_cancel_key(hid, down) {
+                            close_from_startup = true;
                         }
                     }
                 }
@@ -2798,74 +3608,78 @@ mod tao_backend {
                     last_cursor_phys = (px, py);
 
                     let (hud_captured, maybe_act) = hud.on_pointer_move(px, py, now);
-                    if let Some(act) = maybe_act {
-                        apply_hud_action(
-                            act,
-                            &session_handle,
-                            &mut hotkey_grab,
-                            &file_transfers,
-                            &file_picker,
-                            (window.inner_size().width, window.inner_size().height),
-                            |mode| presenter.set_scaling_mode(mode),
-                            |hint| hud.show_hint(hint, now),
-                            &cancel,
-                            &rt_handle,
-                        );
+                    if hud.has_fatal_error() {
                         dirty = true;
-                    }
-                    let active_mon = hud.state().active_monitor;
-                    sync_hud_capture_and_release(
-                        hud_captured,
-                        hud.is_capturing_keyboard(),
-                        &mut router,
-                        &mut hotkey_grab,
-                        &session_handle,
-                        &direct_input,
-                        &mut hud,
-                        &mut dirty,
-                        last_cursor_norm,
-                        active_mon,
-                        || {
-                            let _ = window.set_cursor_grab(false);
-                            window.set_cursor_visible(true);
-                        },
-                    );
-                    if !router.is_hud_capturing()
-                        && host_wants_pointer_lock
-                        && window_focused
-                        && host_input_caps.mouse_rel
-                        && !router.is_pointer_locked()
-                        && router.set_pointer_locked(true)
-                    {
-                        if window.set_cursor_grab(true).is_ok() {
-                            window.set_cursor_visible(false);
-                        } else {
-                            router.set_pointer_locked(false);
+                    } else if let Some(ref sess) = active_session {
+                        if let Some(act) = maybe_act {
+                            apply_hud_action(
+                                act,
+                                &sess.handle,
+                                &mut hotkey_grab,
+                                &sess.file_transfers,
+                                &file_picker,
+                                (window.inner_size().width, window.inner_size().height),
+                                |mode| presenter.set_scaling_mode(mode),
+                                |hint| hud.show_hint(hint, now),
+                                &sess.session_cancel,
+                                &rt_handle,
+                            );
+                            dirty = true;
                         }
-                    }
-                    if hud.is_visible() || hud.is_animating() {
-                        dirty = true;
-                    }
+                        let active_mon = hud.state().active_monitor;
+                        sync_hud_capture_and_release(
+                            hud_captured,
+                            hud.is_capturing_keyboard(),
+                            &mut router,
+                            &mut hotkey_grab,
+                            &sess.handle,
+                            &sess.direct_input,
+                            &mut hud,
+                            &mut dirty,
+                            last_cursor_norm,
+                            active_mon,
+                            || {
+                                let _ = window.set_cursor_grab(false);
+                                window.set_cursor_visible(true);
+                            },
+                        );
+                        if !router.is_hud_capturing()
+                            && host_wants_pointer_lock
+                            && window_focused
+                            && host_input_caps.mouse_rel
+                            && !router.is_pointer_locked()
+                            && router.set_pointer_locked(true)
+                        {
+                            if window.set_cursor_grab(true).is_ok() {
+                                window.set_cursor_visible(false);
+                            } else {
+                                router.set_pointer_locked(false);
+                            }
+                        }
+                        if hud.is_visible() || hud.is_animating() {
+                            dirty = true;
+                        }
 
-                    if !hud_captured {
-                        let size = window.inner_size();
-                        let (fw, fh) = presenter.dimensions();
-                        let map = ViewportMapping::compute(size.width, size.height, fw, fh);
-                        if let Some((nx, ny)) = map.window_to_remote_norm(px, py) {
-                            last_cursor_norm = (nx, ny);
-                            if let Some(act) = router.on_mouse_move(nx, ny, active_mon) {
-                                dispatch_router_actions(
-                                    vec![act],
-                                    &session_handle,
-                                    &direct_input,
-                                    &mut router,
-                                    &mut hotkey_grab,
-                                    &mut hud,
-                                    &mut dirty,
-                                    last_cursor_norm,
-                                    active_mon,
-                                    |_| {},
-                                );
+                        if !hud_captured {
+                            let size = window.inner_size();
+                            let (fw, fh) = presenter.dimensions();
+                            let map = ViewportMapping::compute(size.width, size.height, fw, fh);
+                            if let Some((nx, ny)) = map.window_to_remote_norm(px, py) {
+                                last_cursor_norm = (nx, ny);
+                                if let Some(act) = router.on_mouse_move(nx, ny, active_mon) {
+                                    dispatch_router_actions(
+                                        vec![act],
+                                        &sess.handle,
+                                        &sess.direct_input,
+                                        &mut router,
+                                        &mut hotkey_grab,
+                                        &mut hud,
+                                        &mut dirty,
+                                        last_cursor_norm,
+                                        active_mon,
+                                        |_| {},
+                                    );
+                                }
                             }
                         }
                     }
@@ -2874,12 +3688,14 @@ mod tao_backend {
                     event: DeviceEvent::MouseMotion { delta: (dx, dy), .. },
                     ..
                 } => {
-                    if let Some(act) = router.on_relative_mouse_motion(dx, dy) {
+                    if let Some(ref sess) = active_session
+                        && let Some(act) = router.on_relative_mouse_motion(dx, dy)
+                    {
                         let active_mon = hud.state().active_monitor;
                         dispatch_router_actions(
                             vec![act],
-                            &session_handle,
-                            &direct_input,
+                            &sess.handle,
+                            &sess.direct_input,
                             &mut router,
                             &mut hotkey_grab,
                             &mut hud,
@@ -2902,51 +3718,68 @@ mod tao_backend {
                             last_cursor_phys.1,
                             now,
                         );
-                        if let Some(act) = maybe_act {
-                            apply_hud_action(
-                                act,
-                                &session_handle,
-                                &mut hotkey_grab,
-                                &file_transfers,
-                                &file_picker,
-                                (window.inner_size().width, window.inner_size().height),
-                                |mode| {
-                                    presenter.set_scaling_mode(mode);
-                                },
-                                |hint| hud.show_hint(hint, now),
-                                &cancel,
-                                &rt_handle,
-                            );
-                            hud.update_hotkey_grab(hotkey_grab.is_enabled());
-                        }
-                        if consumed {
-                            let ptr_cap = hud
-                                .is_capturing_pointer(last_cursor_phys.0, last_cursor_phys.1);
-                            let active_mon = hud.state().active_monitor;
-                            sync_hud_capture_and_release(
-                                ptr_cap,
-                                hud.is_capturing_keyboard(),
-                                &mut router,
-                                &mut hotkey_grab,
-                                &session_handle,
-                                &direct_input,
-                                &mut hud,
-                                &mut dirty,
-                                last_cursor_norm,
-                                active_mon,
-                                || {
-                                    let _ = window.set_cursor_grab(false);
-                                    window.set_cursor_visible(true);
-                                },
-                            );
+                        if hud.has_fatal_error() {
+                            match maybe_act {
+                                Some(HudAction::RetrySession) => retry_requested = true,
+                                Some(HudAction::Disconnect) => close_from_error = true,
+                                _ => {}
+                            }
                             dirty = true;
-                            return;
+                        } else if let Some(ref sess) = active_session {
+                            if let Some(act) = maybe_act {
+                                apply_hud_action(
+                                    act,
+                                    &sess.handle,
+                                    &mut hotkey_grab,
+                                    &sess.file_transfers,
+                                    &file_picker,
+                                    (window.inner_size().width, window.inner_size().height),
+                                    |mode| {
+                                        presenter.set_scaling_mode(mode);
+                                    },
+                                    |hint| hud.show_hint(hint, now),
+                                    &sess.session_cancel,
+                                    &rt_handle,
+                                );
+                                hud.update_hotkey_grab(hotkey_grab.is_enabled());
+                            }
+                            if consumed {
+                                let ptr_cap = hud.is_capturing_pointer(
+                                    last_cursor_phys.0,
+                                    last_cursor_phys.1,
+                                );
+                                let active_mon = hud.state().active_monitor;
+                                sync_hud_capture_and_release(
+                                    ptr_cap,
+                                    hud.is_capturing_keyboard(),
+                                    &mut router,
+                                    &mut hotkey_grab,
+                                    &sess.handle,
+                                    &sess.direct_input,
+                                    &mut hud,
+                                    &mut dirty,
+                                    last_cursor_norm,
+                                    active_mon,
+                                    || {
+                                        let _ = window.set_cursor_grab(false);
+                                        window.set_cursor_visible(true);
+                                    },
+                                );
+                                dirty = true;
+                                return;
+                            }
+                        } else if matches!(maybe_act, Some(HudAction::Disconnect)) {
+                            close_from_startup = true;
+                            dirty = true;
                         }
                     } else if hud.is_capturing_pointer(last_cursor_phys.0, last_cursor_phys.1) {
                         return;
                     }
 
-                    if let Some(btn) = map_tao_mouse_button(button) {
+                    if !hud.has_fatal_error()
+                        && let Some(ref sess) = active_session
+                        && let Some(btn) = map_tao_mouse_button(button)
+                    {
                         let active_mon = hud.state().active_monitor;
                         if let Some(act) = router.on_mouse_button(
                             btn,
@@ -2957,8 +3790,8 @@ mod tao_backend {
                         ) {
                             dispatch_router_actions(
                                 vec![act],
-                                &session_handle,
-                                &direct_input,
+                                &sess.handle,
+                                &sess.direct_input,
                                 &mut router,
                                 &mut hotkey_grab,
                                 &mut hud,
@@ -2985,14 +3818,15 @@ mod tao_backend {
                         }
                         _ => None,
                     };
-                    if let Some((dx, dy, mode)) = converted
+                    if let Some(ref sess) = active_session
+                        && let Some((dx, dy, mode)) = converted
                         && let Some(act) = router.on_mouse_wheel(dx, dy, mode)
                     {
                         let active_mon = hud.state().active_monitor;
                         dispatch_router_actions(
                             vec![act],
-                            &session_handle,
-                            &direct_input,
+                            &sess.handle,
+                            &sess.direct_input,
                             &mut router,
                             &mut hotkey_grab,
                             &mut hud,
@@ -3007,18 +3841,28 @@ mod tao_backend {
                     event: WindowEvent::DroppedFile(path),
                     ..
                 } => {
-                    if hud.state().permissions.contains(Permissions::FILES) {
-                        if let Err(err) =
-                            file_transfers.start_upload(&path, cancel.clone(), &rt_handle)
-                        {
-                            hud.show_hint(format!("Cannot send file: {err}"), now);
+                    if let Some(ref sess) = active_session {
+                        if hud.state().permissions.contains(Permissions::FILES) {
+                            if let Err(err) = sess.file_transfers.start_upload(
+                                &path,
+                                sess.session_cancel.clone(),
+                                &rt_handle,
+                            ) {
+                                hud.show_hint(format!("Cannot send file: {err}"), now);
+                            } else {
+                                hud.update_file_transfer(
+                                    sess.file_transfers.snapshot_banner(now),
+                                    now,
+                                );
+                            }
+                            dirty = true;
                         } else {
-                            hud.update_file_transfer(file_transfers.snapshot_banner(now), now);
+                            hud.show_hint(
+                                "File transfer is disabled for this session".into(),
+                                now,
+                            );
+                            dirty = true;
                         }
-                        dirty = true;
-                    } else {
-                        hud.show_hint("File transfer is disabled for this session".into(), now);
-                        dirty = true;
                     }
                 }
                 Event::WindowEvent {
@@ -3054,22 +3898,24 @@ mod tao_backend {
                     presenter.resize(size.width, size.height, scale_factor);
                     hud.resize((size.width.max(1), size.height.max(1)), scale_factor);
                     dirty = true;
-                    match hud.state().scaling_mode {
-                        ScalingMode::MatchDisplay => {
-                            session_handle.enqueue_control(ControlOutMsg::DisplayMatch {
-                                enable: true,
-                                width: Some(size.width),
-                                height: Some(size.height),
-                            });
+                    if let Some(ref sess) = active_session {
+                        match hud.state().scaling_mode {
+                            ScalingMode::MatchDisplay => {
+                                sess.handle.enqueue_control(ControlOutMsg::DisplayMatch {
+                                    enable: true,
+                                    width: Some(size.width),
+                                    height: Some(size.height),
+                                });
+                            }
+                            ScalingMode::Fit => {
+                                sess.handle.enqueue_control(ControlOutMsg::Resolution {
+                                    mode: ResolutionMode::Fit,
+                                    width: Some(size.width),
+                                    height: Some(size.height),
+                                });
+                            }
+                            ScalingMode::OneToOne => {}
                         }
-                        ScalingMode::Fit => {
-                            session_handle.enqueue_control(ControlOutMsg::Resolution {
-                                mode: ResolutionMode::Fit,
-                                width: Some(size.width),
-                                height: Some(size.height),
-                            });
-                        }
-                        ScalingMode::OneToOne => {}
                     }
                 }
                 Event::RedrawRequested(_) | Event::MainEventsCleared if dirty => {
@@ -3090,8 +3936,11 @@ mod tao_backend {
                                 warn!(
                                     "GPU presenter reported DeviceLost; rebinding decoder context & requesting keyframe"
                                 );
-                                session_handle.rebind_gpu_context(new_ctx);
-                                session_handle.enqueue_control(ControlOutMsg::Keyframe);
+                                launch_template.set_gpu_context_only(new_ctx.clone());
+                                if let Some(ref sess) = active_session {
+                                    sess.handle.rebind_gpu_context(new_ctx);
+                                    sess.handle.enqueue_control(ControlOutMsg::Keyframe);
+                                }
                             }
                             PresenterRenderOutcome::FallbackToCpu(reason) => {
                                 warn!(
@@ -3151,7 +4000,7 @@ mod tao_backend {
                                             cancel.cancel();
                                             let _ = finalize_shutdown(
                                                 &mut shutdown_result,
-                                                &mut event_rx,
+                                                &mut active_session,
                                                 present_ms,
                                                 "software_present_failed",
                                             );
@@ -3169,6 +4018,9 @@ mod tao_backend {
                         if let Err(err) =
                             ensure_softbuffer(&mut sb_context, &mut sb_surface, &window)
                         {
+                            if let Some(pending) = pending_retry.take() {
+                                pending.cancel_now();
+                            }
                             let msg = format!("CPU fallback surface creation failed: {err}");
                             emitter.emit(&ViewerStdoutEvent::error("surface_create_failed", &msg));
                             fatal_present_error = Some(msg);
@@ -3176,7 +4028,7 @@ mod tao_backend {
                             cancel.cancel();
                             let _ = finalize_shutdown(
                                 &mut shutdown_result,
-                                &mut event_rx,
+                                &mut active_session,
                                 present_ms,
                                 "surface_create_failed",
                             );
@@ -3184,39 +4036,94 @@ mod tao_backend {
                             return;
                         }
                         presenter.switch_to_software();
-                        session_handle.rebind_gpu_context(GpuDecodeContext::None);
-                        session_handle.enqueue_control(ControlOutMsg::Keyframe);
+                        launch_template.set_gpu_context_only(presenter.gpu_decode_context());
+                        if let Some(ref sess) = active_session {
+                            sess.handle.rebind_gpu_context(GpuDecodeContext::None);
+                            sess.handle.enqueue_control(ControlOutMsg::Keyframe);
+                        }
                         dirty = true;
                     } else {
                         dirty = false;
                     }
                 }
                 Event::LoopDestroyed => {
+                    if let Some(pending) = pending_retry.take() {
+                        pending.cancel_now();
+                    }
                     hotkey_grab.set_enabled(false);
                     ime_adapter.set_ime_enabled(false);
                     let _ = finalize_shutdown(
                         &mut shutdown_result,
-                        &mut event_rx,
+                        &mut active_session,
                         present_ms,
-                        "exited",
+                        if hud.has_fatal_error() {
+                            "user_closed_error"
+                        } else {
+                            "exited"
+                        },
                     );
                 }
                 _ => {}
             }
+
+            if close_from_error || close_from_startup {
+                if let Some(pending) = pending_retry.take() {
+                    pending.cancel_now();
+                }
+                hotkey_grab.set_enabled(false);
+                *control_flow = finalize_shutdown(
+                    &mut shutdown_result,
+                    &mut active_session,
+                    present_ms,
+                    if close_from_error {
+                        "user_closed_error"
+                    } else {
+                        "user_cancelled_startup"
+                    },
+                );
+                return;
+            }
+            // P1-6, P1-8 & P1-R2-2: Capture lightweight live `gpu_ctx` on the UI thread and
+            // run decoder capability probing (`bind_gpu_context`) + session startup off-thread!
+            if retry_requested && pending_retry.is_none() && active_session.is_none() {
+                compat_h264_fallback_used = false;
+                hud.set_fatal_error_retrying(true);
+                dirty = true;
+                let gpu_ctx = presenter.gpu_decode_context();
+                let wake_p = proxy.clone();
+                pending_retry = Some(PendingSessionAttempt::spawn_rebind(
+                    launch_template.clone(),
+                    gpu_ctx,
+                    session_slot.clone(),
+                    emitter.clone(),
+                    cancel.clone(),
+                    rt_handle.clone(),
+                    Some(Arc::new(move || {
+                        let _ = wake_p.send_event(());
+                    })),
+                ));
+            }
         });
 
+        if let Some(pending) = pending_retry.take() {
+            pending.cancel_now();
+        }
         hotkey_grab.set_enabled(false);
         ime_adapter.set_ime_enabled(false);
 
         if shutdown_result.is_none() {
             let _ = router.on_disconnect();
-            session_handle.notify_focus_lost();
+            if let Some(ref sess) = active_session {
+                sess.handle.notify_focus_lost();
+            }
             let _ = finalize_shutdown(
                 &mut shutdown_result,
-                &mut event_rx,
+                &mut active_session,
                 present_ms,
                 if exit_code != 0 {
                     "display_disconnected"
+                } else if hud.has_fatal_error() {
+                    "user_closed_error"
                 } else {
                     "exited"
                 },
@@ -3268,6 +4175,46 @@ mod x11_backend {
             }
             Ok(Some(ev)) => X11PollOutcome::Event(Box::new(ev)),
             Err(err) => X11PollOutcome::ConnectionLost(err.to_string()),
+        }
+    }
+
+    /// Release any active X11 pointer grab cancelably and flush BEFORE clearing
+    /// `x11_pointer_confined` so fatal-error, focus-loss, and clip-disable transitions
+    /// can NEVER trap the local pointer inside the viewer window (`P1-5`).
+    pub(super) fn release_x11_pointer_confinement_with<F>(
+        x11_pointer_confined: &mut bool,
+        x11_rel_anchor: &mut Option<(f32, f32)>,
+        router: &mut InputRouter,
+        ungrab_and_flush: F,
+    ) -> X11LiveOpOutcome<()>
+    where
+        F: FnOnce() -> X11LiveOpOutcome<()>,
+    {
+        router.set_pointer_locked(false);
+        *x11_rel_anchor = None;
+        if !*x11_pointer_confined {
+            return X11LiveOpOutcome::Ok(());
+        }
+        let outcome = ungrab_and_flush();
+        if matches!(outcome, X11LiveOpOutcome::Ok(())) {
+            *x11_pointer_confined = false;
+        }
+        outcome
+    }
+
+    /// Resolve authoritative live X11 window focus state from a `GetInputFocus` reply
+    /// combined with tracked `FocusIn`/`FocusOut` state (`P1-4`).
+    pub(super) fn resolve_x11_focus_state(
+        reply_focus: u32,
+        win_id: u32,
+        tracked_focused: bool,
+    ) -> bool {
+        if reply_focus == win_id {
+            true
+        } else if reply_focus == 1 /* InputFocus::POINTER_ROOT */ {
+            tracked_focused
+        } else {
+            false
         }
     }
 
@@ -3984,7 +4931,7 @@ mod x11_backend {
     pub fn run_session(
         window_title: String,
         initial_size: (u32, u32),
-        mut launch: ValidatedViewerLaunch,
+        launch: ValidatedViewerLaunch,
         session_slot: Arc<parking_lot::Mutex<Option<Arc<ViewerSessionHandle>>>>,
         emitter: StdoutEmitter,
         cancel: CancellationToken,
@@ -4023,31 +4970,40 @@ mod x11_backend {
             CancelableOpOutcome::Completed(Err(X11InitError::NoDisplay)) => {
                 // Headless/displayless CI: still attempt session startup first so parent-death
                 // during stalled signaling exits cleanly with `closed`/`parent_eof` (< 500 ms)!
-                let Some((session_handle, mut event_rx)) = start_session_with_presenter_gpu(
+                match start_session_without_window(
                     launch,
                     &session_slot,
                     &emitter,
                     &cancel,
                     &rt_handle,
-                )?
-                else {
-                    return Ok(());
-                };
-                emitter.emit(&ViewerStdoutEvent::error(
-                    "no_display",
-                    "unable to connect to X11 DISPLAY; use --headless-test in displayless CI",
-                ));
-                let _ = run_shutdown_and_finalize_within_deadline(
-                    &session_handle,
-                    &rt_handle,
-                    &mut event_rx,
-                    &emitter,
-                    None,
-                    None,
-                    "no_display",
-                    exit_tracker.exit_deadline(),
-                );
-                return Err(anyhow::anyhow!("unable to connect to X11 DISPLAY"));
+                )? {
+                    SessionStartOutcome::Cancelled => return Ok(()),
+                    SessionStartOutcome::Started {
+                        handle,
+                        mut event_rx,
+                    } => {
+                        emitter.emit(&ViewerStdoutEvent::error(
+                            "no_display",
+                            "unable to connect to X11 DISPLAY; use --headless-test in displayless CI",
+                        ));
+                        let _ = run_shutdown_and_finalize_within_deadline(
+                            &handle,
+                            &rt_handle,
+                            &mut event_rx,
+                            &emitter,
+                            None,
+                            None,
+                            "no_display",
+                            exit_tracker.exit_deadline(),
+                        );
+                        return Err(anyhow::anyhow!("unable to connect to X11 DISPLAY"));
+                    }
+                    SessionStartOutcome::Failed { code, message } => {
+                        emitter.emit(&ViewerStdoutEvent::state(ViewerState::Closed, &code));
+                        let _ = emitter.finish_and_flush(STDOUT_FINAL_FLUSH_TIMEOUT);
+                        return Err(anyhow::anyhow!("{code}: {message}"));
+                    }
+                }
             }
             CancelableOpOutcome::Completed(Err(X11InitError::WindowCreateFailed(msg))) => {
                 emitter.emit(&ViewerStdoutEvent::error("window_create_failed", msg));
@@ -4104,27 +5060,22 @@ mod x11_backend {
             physical_h: u32::from(cur_h),
             scale_factor: 1.0,
         });
-        launch.bind_gpu_context(presenter.gpu_decode_context());
+        let initial_gpu_ctx = presenter.gpu_decode_context();
+        let mut launch_template = launch.clone();
+        let mut compat_h264_fallback_used = false;
 
         let escape_hotkey = launch.escape_hotkey.clone();
         let initial_audio_enabled = launch.config.audio_enabled;
-
-        // 2. Open the viewer session using the presenter's `GpuDecodeContext`.
-        let Some((session_handle, mut event_rx)) =
-            start_session_with_presenter_gpu(launch, &session_slot, &emitter, &cancel, &rt_handle)?
-        else {
-            return Ok(());
-        };
-        let mut host_input_caps = session_handle.host_input_caps();
-        let clipboard_sync = start_clipboard_sync(&session_handle, &cancel, &rt_handle);
+        let mut host_input_caps = launch.host_input_caps;
+        let initial_permissions = launch.config.permissions;
+        let mut active_session: Option<ActiveWindowSession> = None;
 
         if cancel.is_cancelled() {
-            return run_shutdown_and_finalize_within_deadline(
-                &session_handle,
+            return finalize_optional_session_within_deadline(
+                &mut active_session,
+                &session_slot,
                 &rt_handle,
-                &mut event_rx,
                 &emitter,
-                Some(&clipboard_sync),
                 None,
                 "parent_eof",
                 exit_tracker.exit_deadline(),
@@ -4138,12 +5089,11 @@ mod x11_backend {
                     let msg = format!("failed to spawn cancelable X11 I/O worker: {err}");
                     emitter.emit(&ViewerStdoutEvent::error("window_create_failed", &msg));
                     cancel.cancel();
-                    let final_res = run_shutdown_and_finalize_within_deadline(
-                        &session_handle,
+                    let final_res = finalize_optional_session_within_deadline(
+                        &mut active_session,
+                        &session_slot,
                         &rt_handle,
-                        &mut event_rx,
                         &emitter,
-                        Some(&clipboard_sync),
                         None,
                         "window_create_failed",
                         exit_tracker.exit_deadline(),
@@ -4160,22 +5110,13 @@ mod x11_backend {
         let mut hotkey_grab = HotkeyGrabController::new(
             escape_hotkey.clone(),
             win_id as isize,
-            session_handle
-                .initial_permissions()
-                .contains(Permissions::INPUT),
+            initial_permissions.contains(Permissions::INPUT),
             None,
         );
         let mut router = InputRouter::new(escape_hotkey.clone(), host_input_caps.mouse_rel);
-        let direct_input =
-            DirectInputSender::spawn(session_handle.clone(), cancel.clone(), &rt_handle);
-        let file_transfers = FileTransferManager::new(Arc::new(SessionFileTransferSink::new(
-            session_handle.clone(),
-            rt_handle.clone(),
-            cancel.clone(),
-        )));
         let file_picker = AsyncFilePicker::new();
         let mut hud = HudController::new(
-            session_handle.initial_permissions(),
+            initial_permissions,
             host_input_caps,
             escape_hotkey.display_label.clone(),
             initial_audio_enabled,
@@ -4184,12 +5125,27 @@ mod x11_backend {
             Instant::now(),
         );
 
+        // 2. P1-R3-1: Route initial session startup through the non-blocking asynchronous
+        //    `PendingSessionAttempt::spawn_rebind` mechanism (identical to Retry!) so the
+        //    X11 backend enters its event loop IMMEDIATELY without calling `block_on()` —
+        //    keeping repaint, Close, `Esc`, and parent EOF instantaneously responsive even
+        //    if decoder probing/init or signaling stalls!
+        let mut pending_retry: Option<PendingSessionAttempt> =
+            Some(PendingSessionAttempt::spawn_rebind(
+                launch,
+                initial_gpu_ctx,
+                session_slot.clone(),
+                emitter.clone(),
+                cancel.clone(),
+                rt_handle.clone(),
+                None,
+            ));
+
         let mut scratch_xrgb: Vec<u32> = Vec::new();
         let mut scratch_bgrx: Vec<u8> = Vec::new();
         let mut dirty = true;
         let mut present_ms: Option<f64> = None;
         let mut zc_tracker = ZeroCopyIntervalTracker::default();
-        let mut connected_init_sent = false;
         let mut gpu_present_errors: u32 = 0;
         let mut host_wants_pointer_clip = false;
         let mut x11_pointer_confined = false;
@@ -4200,6 +5156,7 @@ mod x11_backend {
         let mut last_cursor_norm: (f32, f32) = (0.5, 0.5);
         let mut last_cursor_phys: (f32, f32) = (0.0, 0.0);
         let mut x11_window_destroyed = false;
+        let mut x11_window_close_requested = false;
         let mut fatal_present_error: Option<String> = None;
 
         loop {
@@ -4207,45 +5164,161 @@ mod x11_backend {
             if hud.tick(now) {
                 dirty = true;
             }
-            if hud.update_file_transfer(file_transfers.snapshot_banner(now), now) {
-                dirty = true;
-            }
-            if let Some(pick_res) = file_picker.try_poll() {
-                match pick_res {
-                    Ok(paths) => {
-                        if let Some(first) = paths.into_iter().next() {
-                            if let Err(err) =
-                                file_transfers.start_upload(&first, cancel.clone(), &rt_handle)
-                            {
-                                hud.show_hint(err, now);
-                            } else {
-                                hud.update_file_transfer(file_transfers.snapshot_banner(now), now);
+
+            // P1-6: Poll any in-flight asynchronous Retry / compat-fallback attempt without
+            // EVER blocking the X11 event loop!
+            if let Some(attempt_outcome) =
+                pending_retry.as_mut().and_then(PendingSessionAttempt::try_poll)
+            {
+                pending_retry = None;
+                match attempt_outcome {
+                    AsyncSessionAttemptResult::Started(sess) => {
+                        // P1-4: Query live X11 input focus cancelably before restoring router/session focus.
+                        let conn_io = conn.clone();
+                        match execute_cancelable_x11_live_op(
+                            &mut x11_io,
+                            move || match XprotoExt::get_input_focus(conn_io.as_ref()) {
+                                Ok(c) => match c.reply() {
+                                    Ok(r) => (Some(r.focus), Ok(())),
+                                    Err(e) => (None, Err(e.to_string())),
+                                },
+                                Err(e) => (None, Err(e.to_string())),
+                            },
+                            &mut mod_tracker,
+                            || sess.handle.notify_focus_lost(),
+                            &emitter,
+                            &mut x11_connection_lost,
+                            &mut exit_fallback_detail,
+                            &cancel,
+                        ) {
+                            X11LiveOpOutcome::Ok(Some(focus_win)) => {
+                                x11_focused =
+                                    resolve_x11_focus_state(focus_win, win_id, x11_focused);
                             }
-                            dirty = true;
+                            X11LiveOpOutcome::Ok(None) => {}
+                            X11LiveOpOutcome::FlushError(_) | X11LiveOpOutcome::Cancelled => {
+                                active_session = Some(sess);
+                                break;
+                            }
                         }
+
+                        // P1-7: Reset presenter generation fence, framebuffer, tiles, and cursor!
+                        presenter.reset_for_new_session();
+                        zc_tracker = ZeroCopyIntervalTracker::default();
+                        gpu_present_errors = 0;
+                        host_wants_pointer_clip = false;
+                        x11_rel_anchor = None;
+                        let perms = sess.handle.initial_permissions();
+                        let new_caps = sess.handle.host_input_caps();
+                        restore_focus_and_hud_capture_for_replacement_session(
+                            x11_focused,
+                            last_cursor_phys,
+                            perms,
+                            new_caps,
+                            &mut host_input_caps,
+                            &mut hotkey_grab,
+                            &mut router,
+                            &mut hud,
+                            |focused| {
+                                if focused {
+                                    sess.handle.notify_focus_gained();
+                                } else {
+                                    sess.handle.notify_focus_lost();
+                                }
+                            },
+                            now,
+                        );
+                        active_session = Some(sess);
+                        dirty = true;
                     }
-                    Err(err) => {
-                        hud.show_hint(err, now);
+                    AsyncSessionAttemptResult::ParentCancelled => {
+                        exit_fallback_detail = "parent_eof";
+                        break;
+                    }
+                    AsyncSessionAttemptResult::AttemptCancelled => {}
+                    AsyncSessionAttemptResult::Failed {
+                        code,
+                        message,
+                        attempted_launch,
+                    } => {
+                        let mut scheduled_compat = false;
+                        if !compat_h264_fallback_used
+                            && is_codec_setup_compat_error(&code, &message)
+                        {
+                            let base_launch = attempted_launch
+                                .map(|b| *b)
+                                .unwrap_or_else(|| launch_template.clone());
+                            if let Some(compat_launch) =
+                                prepare_h264_compat_launch_for_presenter(base_launch, &presenter)
+                            {
+                                compat_h264_fallback_used = true;
+                                hud.show_fatal_error(code.clone(), message.clone(), now);
+                                hud.set_fatal_error_retrying(true);
+                                pending_retry = Some(PendingSessionAttempt::spawn_prebound(
+                                    compat_launch,
+                                    session_slot.clone(),
+                                    emitter.clone(),
+                                    cancel.clone(),
+                                    rt_handle.clone(),
+                                    None,
+                                ));
+                                scheduled_compat = true;
+                            }
+                        }
+                        if !scheduled_compat {
+                            hud.show_fatal_error(code, message, Instant::now());
+                        }
                         dirty = true;
                     }
                 }
             }
-
-            for ime_ev in ime_adapter.drain_events() {
-                let actions = router.on_ime_event(ime_ev, now);
-                let active_mon = hud.state().active_monitor;
-                dispatch_router_actions(
-                    actions,
-                    &session_handle,
-                    &direct_input,
-                    &mut router,
-                    &mut hotkey_grab,
-                    &mut hud,
-                    &mut dirty,
-                    last_cursor_norm,
-                    active_mon,
-                    |_| {},
-                );
+            if let Some(ref sess) = active_session {
+                if hud.update_file_transfer(sess.file_transfers.snapshot_banner(now), now) {
+                    dirty = true;
+                }
+                if let Some(pick_res) = file_picker.try_poll() {
+                    match pick_res {
+                        Ok(paths) => {
+                            if let Some(first) = paths.into_iter().next() {
+                                if let Err(err) = sess.file_transfers.start_upload(
+                                    &first,
+                                    sess.session_cancel.clone(),
+                                    &rt_handle,
+                                ) {
+                                    hud.show_hint(err, now);
+                                } else {
+                                    hud.update_file_transfer(
+                                        sess.file_transfers.snapshot_banner(now),
+                                        now,
+                                    );
+                                }
+                                dirty = true;
+                            }
+                        }
+                        Err(err) => {
+                            hud.show_hint(err, now);
+                            dirty = true;
+                        }
+                    }
+                }
+                for ime_ev in ime_adapter.drain_events() {
+                    let actions = router.on_ime_event(ime_ev, now);
+                    let active_mon = hud.state().active_monitor;
+                    dispatch_router_actions(
+                        actions,
+                        &sess.handle,
+                        &sess.direct_input,
+                        &mut router,
+                        &mut hotkey_grab,
+                        &mut hud,
+                        &mut dirty,
+                        last_cursor_norm,
+                        active_mon,
+                        |_| {},
+                    );
+                }
+            } else {
+                let _ = ime_adapter.drain_events();
             }
 
             // Synchronize focus-scoped X11 keyboard grab / ungrab cleanly on cancelable I/O worker,
@@ -4283,7 +5356,11 @@ mod x11_backend {
                         }
                     },
                     &mut mod_tracker,
-                    || session_handle.notify_focus_lost(),
+                    || {
+                        if let Some(ref sess) = active_session {
+                            sess.handle.notify_focus_lost();
+                        }
+                    },
                     &emitter,
                     &mut x11_connection_lost,
                     &mut exit_fallback_detail,
@@ -4306,29 +5383,109 @@ mod x11_backend {
             // R3-P1-13: ALWAYS drain lifecycle events BEFORE checking `cancel.is_cancelled()`!
             let mut gpu_fallback_requested = false;
             let mut pointer_clip_request: Option<bool> = None;
-            if matches!(
+            let drain_outcome = if let Some(ref mut sess) = active_session {
                 drain_viewer_events_bounded(
-                    &mut event_rx,
+                    &mut sess.event_rx,
                     &mut presenter,
                     &mut hud,
                     &mut hotkey_grab,
                     &mut router,
                     &mut host_input_caps,
-                    &session_handle,
+                    &sess.handle,
                     &mut dirty,
                     &mut present_ms,
                     &mut zc_tracker,
-                    &mut connected_init_sent,
+                    &mut sess.connected_init_sent,
                     &mut gpu_present_errors,
                     &mut gpu_fallback_requested,
                     &mut pointer_clip_request,
                     &emitter,
-                    &clipboard_sync,
-                ),
-                EventDrainOutcome::Terminate
-            ) {
-                cancel.cancel();
-                break;
+                    &sess.clipboard_sync,
+                )
+            } else {
+                EventDrainOutcome::Continue
+            };
+            match drain_outcome {
+                EventDrainOutcome::Continue => {}
+                EventDrainOutcome::Terminate => {
+                    break;
+                }
+                EventDrainOutcome::FatalError { code, message } => {
+                    let was_connected = active_session
+                        .as_ref()
+                        .is_some_and(|s| s.connected_init_sent);
+                    hotkey_grab.set_enabled(false);
+                    host_wants_pointer_clip = false;
+                    // P1-5: Always perform native X11 ungrab + flush BEFORE clearing `x11_pointer_confined`!
+                    let ungrab_out = release_x11_pointer_confinement_with(
+                        &mut x11_pointer_confined,
+                        &mut x11_rel_anchor,
+                        &mut router,
+                        || {
+                            let conn_io = conn.clone();
+                            execute_cancelable_x11_live_op(
+                                &mut x11_io,
+                                move || {
+                                    let res = XprotoExt::ungrab_pointer(
+                                        conn_io.as_ref(),
+                                        x11rb::CURRENT_TIME,
+                                    )
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|_| conn_io.flush().map_err(|e| e.to_string()));
+                                    ((), res)
+                                },
+                                &mut mod_tracker,
+                                || {
+                                    if let Some(ref sess) = active_session {
+                                        sess.handle.notify_focus_lost();
+                                    }
+                                },
+                                &emitter,
+                                &mut x11_connection_lost,
+                                &mut exit_fallback_detail,
+                                &cancel,
+                            )
+                        },
+                    );
+                    if !matches!(ungrab_out, X11LiveOpOutcome::Ok(())) {
+                        break;
+                    }
+                    let _ = router.on_disconnect();
+                    let failed_launch = active_session.take().map(|failed| {
+                        let launch = (*failed.launch).clone();
+                        teardown_failed_session_for_error_card(failed, &session_slot, &rt_handle);
+                        launch
+                    });
+                    let mut scheduled_compat = false;
+                    if !was_connected
+                        && !compat_h264_fallback_used
+                        && pending_retry.is_none()
+                        && is_codec_setup_compat_error(&code, &message)
+                    {
+                        let base_launch =
+                            failed_launch.unwrap_or_else(|| launch_template.clone());
+                        if let Some(compat_launch) =
+                            prepare_h264_compat_launch_for_presenter(base_launch, &presenter)
+                        {
+                            compat_h264_fallback_used = true;
+                            hud.show_fatal_error(code.clone(), message.clone(), now);
+                            hud.set_fatal_error_retrying(true);
+                            pending_retry = Some(PendingSessionAttempt::spawn_prebound(
+                                compat_launch,
+                                session_slot.clone(),
+                                emitter.clone(),
+                                cancel.clone(),
+                                rt_handle.clone(),
+                                None,
+                            ));
+                            scheduled_compat = true;
+                        }
+                    }
+                    if !scheduled_compat {
+                        hud.show_fatal_error(code, message, now);
+                    }
+                    dirty = true;
+                }
             }
             if gpu_fallback_requested {
                 if screen_root_depth < 24 {
@@ -4342,15 +5499,21 @@ mod x11_backend {
                     break;
                 }
                 presenter.switch_to_software();
+                launch_template.set_gpu_context_only(presenter.gpu_decode_context());
                 gpu_present_errors = 0;
-                session_handle.rebind_gpu_context(GpuDecodeContext::None);
-                session_handle.enqueue_control(ControlOutMsg::Keyframe);
+                if let Some(ref sess) = active_session {
+                    sess.handle.rebind_gpu_context(GpuDecodeContext::None);
+                    sess.handle.enqueue_control(ControlOutMsg::Keyframe);
+                }
                 dirty = true;
             }
-            if let Some(confined) = pointer_clip_request {
+            if let Some(confined) = pointer_clip_request
+                && active_session.is_some()
+            {
                 host_wants_pointer_clip = confined;
             }
-            let want_x11_confine = host_wants_pointer_clip
+            let want_x11_confine = active_session.is_some()
+                && host_wants_pointer_clip
                 && host_input_caps.mouse_rel
                 && x11_focused
                 && !router.is_hud_capturing();
@@ -4382,7 +5545,11 @@ mod x11_backend {
                                 Err(e) => (false, Err(e.to_string())),
                             },
                             &mut mod_tracker,
-                            || session_handle.notify_focus_lost(),
+                            || {
+                                if let Some(ref sess) = active_session {
+                                    sess.handle.notify_focus_lost();
+                                }
+                            },
                             &emitter,
                             &mut x11_connection_lost,
                             &mut exit_fallback_detail,
@@ -4405,36 +5572,48 @@ mod x11_backend {
                         }
                     }
                 } else {
-                    router.set_pointer_locked(false);
-                    x11_rel_anchor = None;
-                    let conn_io = conn.clone();
-                    let ungrab_res = execute_cancelable_x11_live_op(
-                        &mut x11_io,
-                        move || {
-                            let res =
-                                XprotoExt::ungrab_pointer(conn_io.as_ref(), x11rb::CURRENT_TIME)
+                    let ungrab_out = release_x11_pointer_confinement_with(
+                        &mut x11_pointer_confined,
+                        &mut x11_rel_anchor,
+                        &mut router,
+                        || {
+                            let conn_io = conn.clone();
+                            execute_cancelable_x11_live_op(
+                                &mut x11_io,
+                                move || {
+                                    let res = XprotoExt::ungrab_pointer(
+                                        conn_io.as_ref(),
+                                        x11rb::CURRENT_TIME,
+                                    )
                                     .map_err(|e| e.to_string())
                                     .and_then(|_| conn_io.flush().map_err(|e| e.to_string()));
-                            ((), res)
+                                    ((), res)
+                                },
+                                &mut mod_tracker,
+                                || {
+                                    if let Some(ref sess) = active_session {
+                                        sess.handle.notify_focus_lost();
+                                    }
+                                },
+                                &emitter,
+                                &mut x11_connection_lost,
+                                &mut exit_fallback_detail,
+                                &cancel,
+                            )
                         },
-                        &mut mod_tracker,
-                        || session_handle.notify_focus_lost(),
-                        &emitter,
-                        &mut x11_connection_lost,
-                        &mut exit_fallback_detail,
-                        &cancel,
                     );
-                    match ungrab_res {
-                        X11LiveOpOutcome::Ok(()) => {
-                            x11_pointer_confined = false;
-                        }
-                        X11LiveOpOutcome::FlushError(_) | X11LiveOpOutcome::Cancelled => break,
+                    if !matches!(ungrab_out, X11LiveOpOutcome::Ok(())) {
+                        break;
                     }
                 }
             }
             if cancel.is_cancelled() {
                 break;
             }
+
+            let mut retry_requested = false;
+            let mut close_from_error = false;
+            let mut close_from_startup = false;
 
             // Bound X11 event batching per tick so continuous pointer motion cannot starve
             // cancellation checks or frame presentation.
@@ -4449,7 +5628,9 @@ mod x11_backend {
                         mod_tracker.clear();
                         hotkey_grab.set_enabled(false);
                         let _ = router.on_disconnect();
-                        session_handle.notify_focus_lost();
+                        if let Some(ref sess) = active_session {
+                            sess.handle.notify_focus_lost();
+                        }
                         x11_window_destroyed = true;
                         exit_fallback_detail = "window_destroyed";
                         cancel.cancel();
@@ -4459,7 +5640,9 @@ mod x11_backend {
                         mod_tracker.clear();
                         hotkey_grab.set_enabled(false);
                         let _ = router.on_disconnect();
-                        session_handle.notify_focus_lost();
+                        if let Some(ref sess) = active_session {
+                            sess.handle.notify_focus_lost();
+                        }
                         emitter.emit(&ViewerStdoutEvent::error(
                             "x11_connection_lost",
                             format!("X11 display connection lost: {err_msg}"),
@@ -4475,7 +5658,13 @@ mod x11_backend {
                         mod_tracker.clear();
                         hotkey_grab.set_enabled(false);
                         let _ = router.on_disconnect();
-                        session_handle.notify_focus_lost();
+                        if let Some(ref sess) = active_session {
+                            sess.handle.notify_focus_lost();
+                        }
+                        if hud.has_fatal_error() {
+                            exit_fallback_detail = "user_closed_error";
+                        }
+                        x11_window_close_requested = true;
                         cancel.cancel();
                         break;
                     }
@@ -4483,67 +5672,92 @@ mod x11_backend {
                         x11_focused = true;
                         router.on_focus_gained();
                         hotkey_grab.set_focused(true);
-                        session_handle.notify_focus_gained();
+                        if let Some(ref sess) = active_session {
+                            sess.handle.notify_focus_gained();
+                        }
                     }
                     XEvent::FocusOut(_) => {
                         x11_focused = false;
                         host_wants_pointer_clip = false;
-                        if x11_pointer_confined {
-                            let conn_io = conn.clone();
-                            match execute_cancelable_x11_live_op(
-                                &mut x11_io,
-                                move || {
-                                    let res = XprotoExt::ungrab_pointer(
-                                        conn_io.as_ref(),
-                                        x11rb::CURRENT_TIME,
-                                    )
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|_| conn_io.flush().map_err(|e| e.to_string()));
-                                    ((), res)
-                                },
-                                &mut mod_tracker,
-                                || session_handle.notify_focus_lost(),
-                                &emitter,
-                                &mut x11_connection_lost,
-                                &mut exit_fallback_detail,
-                                &cancel,
-                            ) {
-                                X11LiveOpOutcome::Ok(()) => {
-                                    x11_pointer_confined = false;
-                                }
-                                X11LiveOpOutcome::FlushError(()) | X11LiveOpOutcome::Cancelled => {
-                                    break;
-                                }
-                            }
+                        let ungrab_out = release_x11_pointer_confinement_with(
+                            &mut x11_pointer_confined,
+                            &mut x11_rel_anchor,
+                            &mut router,
+                            || {
+                                let conn_io = conn.clone();
+                                execute_cancelable_x11_live_op(
+                                    &mut x11_io,
+                                    move || {
+                                        let res = XprotoExt::ungrab_pointer(
+                                            conn_io.as_ref(),
+                                            x11rb::CURRENT_TIME,
+                                        )
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|_| conn_io.flush().map_err(|e| e.to_string()));
+                                        ((), res)
+                                    },
+                                    &mut mod_tracker,
+                                    || {
+                                        if let Some(ref sess) = active_session {
+                                            sess.handle.notify_focus_lost();
+                                        }
+                                    },
+                                    &emitter,
+                                    &mut x11_connection_lost,
+                                    &mut exit_fallback_detail,
+                                    &cancel,
+                                )
+                            },
+                        );
+                        if !matches!(ungrab_out, X11LiveOpOutcome::Ok(())) {
+                            break;
                         }
                         ime_adapter.reset_linux_state();
                         mod_tracker.clear();
                         hotkey_grab.set_focused(false);
                         let active_mon = hud.state().active_monitor;
                         let rel = router.on_blur();
-                        dispatch_router_actions(
-                            rel,
-                            &session_handle,
-                            &direct_input,
-                            &mut router,
-                            &mut hotkey_grab,
-                            &mut hud,
-                            &mut dirty,
-                            last_cursor_norm,
-                            active_mon,
-                            |_| {},
-                        );
-                        session_handle.notify_focus_lost();
+                        if let Some(ref sess) = active_session {
+                            dispatch_router_actions(
+                                rel,
+                                &sess.handle,
+                                &sess.direct_input,
+                                &mut router,
+                                &mut hotkey_grab,
+                                &mut hud,
+                                &mut dirty,
+                                last_cursor_norm,
+                                active_mon,
+                                |_| {},
+                            );
+                            sess.handle.notify_focus_lost();
+                        }
                     }
                     XEvent::KeyPress(k) => {
+                        let hid_opt = x11_keycode_to_hid(k.detail);
+                        if hud.has_fatal_error() {
+                            if let Some(hid) = hid_opt {
+                                match hud.on_keyboard_nav(hid, true, false, now) {
+                                    Some(HudAction::RetrySession) => retry_requested = true,
+                                    Some(HudAction::Disconnect) => close_from_error = true,
+                                    _ => {}
+                                }
+                            }
+                            continue;
+                        }
+                        let Some(ref sess) = active_session else {
+                            if hid_opt.is_some_and(|hid| is_initial_startup_cancel_key(hid, true)) {
+                                close_from_startup = true;
+                            }
+                            continue;
+                        };
                         let pre_mods = x11_state_to_mods(k.state);
                         let shortcut_mods = (pre_mods & (MOD_CTRL | MOD_ALT | MOD_META)) != 0;
-                        let hid_opt = x11_keycode_to_hid(k.detail);
                         let candidate_mods = hid_opt
                             .map(|h| pre_mods | hid_modifier_bit(h))
                             .unwrap_or(pre_mods);
                         let is_global_shortcut = hid_opt.is_some_and(|h| {
-                            session_handle.is_escape_hotkey(h, candidate_mods)
+                            sess.handle.is_escape_hotkey(h, candidate_mods)
                                 || router.is_local_global_hotkey(h, candidate_mods)
                         });
 
@@ -4569,8 +5783,8 @@ mod x11_backend {
                                 let actions = router.on_ime_event(ime_ev, now);
                                 dispatch_router_actions(
                                     actions,
-                                    &session_handle,
-                                    &direct_input,
+                                    &sess.handle,
+                                    &sess.direct_input,
                                     &mut router,
                                     &mut hotkey_grab,
                                     &mut hud,
@@ -4587,7 +5801,7 @@ mod x11_backend {
                             let mods = mod_tracker.on_key(hid, true);
                             router.sync_x11_pre_event_modifiers(pre_mods, None);
 
-                            if session_handle.is_escape_hotkey(hid, mods) {
+                            if sess.handle.is_escape_hotkey(hid, mods) {
                                 host_wants_pointer_clip = false;
                                 x11_pointer_confined = false;
                                 hotkey_grab.force_disable_on_escape();
@@ -4606,7 +5820,7 @@ mod x11_backend {
                                         ((), res)
                                     },
                                     &mut mod_tracker,
-                                    || session_handle.notify_focus_lost(),
+                                    || sess.handle.notify_focus_lost(),
                                     &emitter,
                                     &mut x11_connection_lost,
                                     &mut exit_fallback_detail,
@@ -4629,8 +5843,8 @@ mod x11_backend {
                             });
                             dispatch_router_actions(
                                 actions,
-                                &session_handle,
-                                &direct_input,
+                                &sess.handle,
+                                &sess.direct_input,
                                 &mut router,
                                 &mut hotkey_grab,
                                 &mut hud,
@@ -4644,16 +5858,16 @@ mod x11_backend {
                                 if let Some(hud_act) = hud.on_keyboard_nav(hid, true, shift, now) {
                                     apply_hud_action(
                                         hud_act,
-                                        &session_handle,
+                                        &sess.handle,
                                         &mut hotkey_grab,
-                                        &file_transfers,
+                                        &sess.file_transfers,
                                         &file_picker,
                                         (u32::from(cur_w), u32::from(cur_h)),
                                         |mode| {
                                             presenter.set_scaling_mode(mode);
                                         },
                                         |hint| hud.show_hint(hint, now),
-                                        &cancel,
+                                        &sess.session_cancel,
                                         &rt_handle,
                                     );
                                     hud.update_hotkey_grab(hotkey_grab.is_enabled());
@@ -4665,8 +5879,8 @@ mod x11_backend {
                                     hud.is_capturing_keyboard(),
                                     &mut router,
                                     &mut hotkey_grab,
-                                    &session_handle,
-                                    &direct_input,
+                                    &sess.handle,
+                                    &sess.direct_input,
                                     &mut hud,
                                     &mut dirty,
                                     last_cursor_norm,
@@ -4678,6 +5892,12 @@ mod x11_backend {
                         }
                     }
                     XEvent::KeyRelease(k) => {
+                        if hud.has_fatal_error() {
+                            continue;
+                        }
+                        let Some(ref sess) = active_session else {
+                            continue;
+                        };
                         // Consume key-up ONLY when its matching KeyPress was consumed by X11
                         // compose/IME — prevents BOTH swallowing previously held keys AND
                         // leaking unmatched releases of composed base characters!
@@ -4693,8 +5913,8 @@ mod x11_backend {
                             let actions = router.on_key(InputSource::NativeWindow, hid, false, now);
                             dispatch_router_actions(
                                 actions,
-                                &session_handle,
-                                &direct_input,
+                                &sess.handle,
+                                &sess.direct_input,
                                 &mut router,
                                 &mut hotkey_grab,
                                 &mut hud,
@@ -4727,7 +5947,11 @@ mod x11_backend {
                                     Err(e) => (None, Err(e.to_string())),
                                 },
                                 &mut mod_tracker,
-                                || session_handle.notify_focus_lost(),
+                                || {
+                                    if let Some(ref sess) = active_session {
+                                        sess.handle.notify_focus_lost();
+                                    }
+                                },
                                 &emitter,
                                 &mut x11_connection_lost,
                                 &mut exit_fallback_detail,
@@ -4749,6 +5973,14 @@ mod x11_backend {
                         let py = m.event_y as f32;
                         last_cursor_phys = (px, py);
 
+                        if hud.has_fatal_error() {
+                            let _ = hud.on_pointer_move(px, py, now);
+                            dirty = true;
+                            continue;
+                        }
+                        let Some(ref sess) = active_session else {
+                            continue;
+                        };
                         if x11_pointer_confined && router.is_pointer_locked() {
                             if let Some((ax, ay)) = x11_rel_anchor.replace((px, py)) {
                                 let dx = f64::from(px - ax);
@@ -4757,8 +5989,8 @@ mod x11_backend {
                                     let active_mon = hud.state().active_monitor;
                                     dispatch_router_actions(
                                         vec![act],
-                                        &session_handle,
-                                        &direct_input,
+                                        &sess.handle,
+                                        &sess.direct_input,
                                         &mut router,
                                         &mut hotkey_grab,
                                         &mut hud,
@@ -4776,14 +6008,14 @@ mod x11_backend {
                         if let Some(act) = maybe_act {
                             apply_hud_action(
                                 act,
-                                &session_handle,
+                                &sess.handle,
                                 &mut hotkey_grab,
-                                &file_transfers,
+                                &sess.file_transfers,
                                 &file_picker,
                                 (u32::from(cur_w), u32::from(cur_h)),
                                 |mode| presenter.set_scaling_mode(mode),
                                 |hint| hud.show_hint(hint, now),
-                                &cancel,
+                                &sess.session_cancel,
                                 &rt_handle,
                             );
                             dirty = true;
@@ -4794,8 +6026,8 @@ mod x11_backend {
                             hud.is_capturing_keyboard(),
                             &mut router,
                             &mut hotkey_grab,
-                            &session_handle,
-                            &direct_input,
+                            &sess.handle,
+                            &sess.direct_input,
                             &mut hud,
                             &mut dirty,
                             last_cursor_norm,
@@ -4814,8 +6046,8 @@ mod x11_backend {
                                 if let Some(act) = router.on_mouse_move(nx, ny, active_mon) {
                                     dispatch_router_actions(
                                         vec![act],
-                                        &session_handle,
-                                        &direct_input,
+                                        &sess.handle,
+                                        &sess.direct_input,
                                         &mut router,
                                         &mut hotkey_grab,
                                         &mut hud,
@@ -4833,6 +6065,28 @@ mod x11_backend {
                         let py = b.event_y as f32;
                         last_cursor_phys = (px, py);
 
+                        if hud.has_fatal_error() {
+                            if b.detail == 1 {
+                                let (_, maybe_act) = hud.on_pointer_button(true, px, py, now);
+                                match maybe_act {
+                                    Some(HudAction::RetrySession) => retry_requested = true,
+                                    Some(HudAction::Disconnect) => close_from_error = true,
+                                    _ => {}
+                                }
+                                dirty = true;
+                            }
+                            continue;
+                        }
+                        let Some(ref sess) = active_session else {
+                            if b.detail == 1 {
+                                let (_, maybe_act) = hud.on_pointer_button(true, px, py, now);
+                                if matches!(maybe_act, Some(HudAction::Disconnect)) {
+                                    close_from_startup = true;
+                                }
+                                dirty = true;
+                            }
+                            continue;
+                        };
                         // X11 wheel buttons 4/5/6/7 (DOM polarity: dy > 0 DOWN, dx > 0 RIGHT).
                         if let Some((dx, dy, mode)) = x11_button_to_wheel(b.detail) {
                             if !hud.is_capturing_pointer(px, py)
@@ -4841,8 +6095,8 @@ mod x11_backend {
                                 let active_mon = hud.state().active_monitor;
                                 dispatch_router_actions(
                                     vec![act],
-                                    &session_handle,
-                                    &direct_input,
+                                    &sess.handle,
+                                    &sess.direct_input,
                                     &mut router,
                                     &mut hotkey_grab,
                                     &mut hud,
@@ -4860,16 +6114,16 @@ mod x11_backend {
                             if let Some(act) = maybe_act {
                                 apply_hud_action(
                                     act,
-                                    &session_handle,
+                                    &sess.handle,
                                     &mut hotkey_grab,
-                                    &file_transfers,
+                                    &sess.file_transfers,
                                     &file_picker,
                                     (u32::from(cur_w), u32::from(cur_h)),
                                     |mode| {
                                         presenter.set_scaling_mode(mode);
                                     },
                                     |hint| hud.show_hint(hint, now),
-                                    &cancel,
+                                    &sess.session_cancel,
                                     &rt_handle,
                                 );
                                 hud.update_hotkey_grab(hotkey_grab.is_enabled());
@@ -4882,8 +6136,8 @@ mod x11_backend {
                                     hud.is_capturing_keyboard(),
                                     &mut router,
                                     &mut hotkey_grab,
-                                    &session_handle,
-                                    &direct_input,
+                                    &sess.handle,
+                                    &sess.direct_input,
                                     &mut hud,
                                     &mut dirty,
                                     last_cursor_norm,
@@ -4909,8 +6163,8 @@ mod x11_backend {
                                 {
                                     dispatch_router_actions(
                                         vec![act],
-                                        &session_handle,
-                                        &direct_input,
+                                        &sess.handle,
+                                        &sess.direct_input,
                                         &mut router,
                                         &mut hotkey_grab,
                                         &mut hud,
@@ -4924,6 +6178,20 @@ mod x11_backend {
                         }
                     }
                     XEvent::ButtonRelease(b) => {
+                        if hud.has_fatal_error() {
+                            if b.detail == 1 {
+                                let _ = hud.on_pointer_button(
+                                    false,
+                                    b.event_x as f32,
+                                    b.event_y as f32,
+                                    now,
+                                );
+                            }
+                            continue;
+                        }
+                        let Some(ref sess) = active_session else {
+                            continue;
+                        };
                         if x11_button_to_wheel(b.detail).is_some() {
                             continue;
                         }
@@ -4948,8 +6216,8 @@ mod x11_backend {
                                 {
                                     dispatch_router_actions(
                                         vec![act],
-                                        &session_handle,
-                                        &direct_input,
+                                        &sess.handle,
+                                        &sess.direct_input,
                                         &mut router,
                                         &mut hotkey_grab,
                                         &mut hud,
@@ -4968,22 +6236,24 @@ mod x11_backend {
                         presenter.resize(u32::from(cur_w), u32::from(cur_h), 1.0);
                         hud.resize((u32::from(cur_w), u32::from(cur_h)), 1.0);
                         dirty = true;
-                        match hud.state().scaling_mode {
-                            ScalingMode::MatchDisplay => {
-                                session_handle.enqueue_control(ControlOutMsg::DisplayMatch {
-                                    enable: true,
-                                    width: Some(cur_w as u32),
-                                    height: Some(cur_h as u32),
-                                });
+                        if let Some(ref sess) = active_session {
+                            match hud.state().scaling_mode {
+                                ScalingMode::MatchDisplay => {
+                                    sess.handle.enqueue_control(ControlOutMsg::DisplayMatch {
+                                        enable: true,
+                                        width: Some(cur_w as u32),
+                                        height: Some(cur_h as u32),
+                                    });
+                                }
+                                ScalingMode::Fit => {
+                                    sess.handle.enqueue_control(ControlOutMsg::Resolution {
+                                        mode: ResolutionMode::Fit,
+                                        width: Some(cur_w as u32),
+                                        height: Some(cur_h as u32),
+                                    });
+                                }
+                                ScalingMode::OneToOne => {}
                             }
-                            ScalingMode::Fit => {
-                                session_handle.enqueue_control(ControlOutMsg::Resolution {
-                                    mode: ResolutionMode::Fit,
-                                    width: Some(cur_w as u32),
-                                    height: Some(cur_h as u32),
-                                });
-                            }
-                            ScalingMode::OneToOne => {}
                         }
                     }
                     XEvent::Expose(_) => {
@@ -4993,36 +6263,147 @@ mod x11_backend {
                 }
             }
 
+            if close_from_error || close_from_startup {
+                if let Some(pending) = pending_retry.take() {
+                    pending.cancel_now();
+                }
+                exit_fallback_detail = if close_from_error {
+                    "user_closed_error"
+                } else {
+                    "user_cancelled_startup"
+                };
+                break;
+            }
+            // P1-6, P1-8 & P1-R2-2: Capture lightweight live `gpu_ctx` on the UI thread and
+            // run decoder capability probing (`bind_gpu_context`) + session startup off-thread!
+            if retry_requested && pending_retry.is_none() && active_session.is_none() {
+                compat_h264_fallback_used = false;
+                hud.set_fatal_error_retrying(true);
+                dirty = true;
+                let gpu_ctx = presenter.gpu_decode_context();
+                pending_retry = Some(PendingSessionAttempt::spawn_rebind(
+                    launch_template.clone(),
+                    gpu_ctx,
+                    session_slot.clone(),
+                    emitter.clone(),
+                    cancel.clone(),
+                    rt_handle.clone(),
+                    None,
+                ));
+            }
+
             if cancel.is_cancelled() {
                 break;
             }
             let mut gpu_fallback_requested2 = false;
             let mut pointer_clip_request2: Option<bool> = None;
-            if matches!(
+            let drain_outcome2 = if let Some(ref mut sess) = active_session {
                 drain_viewer_events_bounded(
-                    &mut event_rx,
+                    &mut sess.event_rx,
                     &mut presenter,
                     &mut hud,
                     &mut hotkey_grab,
                     &mut router,
                     &mut host_input_caps,
-                    &session_handle,
+                    &sess.handle,
                     &mut dirty,
                     &mut present_ms,
                     &mut zc_tracker,
-                    &mut connected_init_sent,
+                    &mut sess.connected_init_sent,
                     &mut gpu_present_errors,
                     &mut gpu_fallback_requested2,
                     &mut pointer_clip_request2,
                     &emitter,
-                    &clipboard_sync,
-                ),
-                EventDrainOutcome::Terminate
-            ) {
-                cancel.cancel();
-                break;
+                    &sess.clipboard_sync,
+                )
+            } else {
+                EventDrainOutcome::Continue
+            };
+            match drain_outcome2 {
+                EventDrainOutcome::Continue => {}
+                EventDrainOutcome::Terminate => {
+                    break;
+                }
+                EventDrainOutcome::FatalError { code, message } => {
+                    let was_connected = active_session
+                        .as_ref()
+                        .is_some_and(|s| s.connected_init_sent);
+                    hotkey_grab.set_enabled(false);
+                    host_wants_pointer_clip = false;
+                    // P1-5: Always perform native X11 ungrab + flush BEFORE clearing `x11_pointer_confined`!
+                    let ungrab_out = release_x11_pointer_confinement_with(
+                        &mut x11_pointer_confined,
+                        &mut x11_rel_anchor,
+                        &mut router,
+                        || {
+                            let conn_io = conn.clone();
+                            execute_cancelable_x11_live_op(
+                                &mut x11_io,
+                                move || {
+                                    let res = XprotoExt::ungrab_pointer(
+                                        conn_io.as_ref(),
+                                        x11rb::CURRENT_TIME,
+                                    )
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|_| conn_io.flush().map_err(|e| e.to_string()));
+                                    ((), res)
+                                },
+                                &mut mod_tracker,
+                                || {
+                                    if let Some(ref sess) = active_session {
+                                        sess.handle.notify_focus_lost();
+                                    }
+                                },
+                                &emitter,
+                                &mut x11_connection_lost,
+                                &mut exit_fallback_detail,
+                                &cancel,
+                            )
+                        },
+                    );
+                    if !matches!(ungrab_out, X11LiveOpOutcome::Ok(())) {
+                        break;
+                    }
+                    let _ = router.on_disconnect();
+                    let failed_launch = active_session.take().map(|failed| {
+                        let launch = (*failed.launch).clone();
+                        teardown_failed_session_for_error_card(failed, &session_slot, &rt_handle);
+                        launch
+                    });
+                    let mut scheduled_compat = false;
+                    if !was_connected
+                        && !compat_h264_fallback_used
+                        && pending_retry.is_none()
+                        && is_codec_setup_compat_error(&code, &message)
+                    {
+                        let base_launch =
+                            failed_launch.unwrap_or_else(|| launch_template.clone());
+                        if let Some(compat_launch) =
+                            prepare_h264_compat_launch_for_presenter(base_launch, &presenter)
+                        {
+                            compat_h264_fallback_used = true;
+                            hud.show_fatal_error(code.clone(), message.clone(), now);
+                            hud.set_fatal_error_retrying(true);
+                            pending_retry = Some(PendingSessionAttempt::spawn_prebound(
+                                compat_launch,
+                                session_slot.clone(),
+                                emitter.clone(),
+                                cancel.clone(),
+                                rt_handle.clone(),
+                                None,
+                            ));
+                            scheduled_compat = true;
+                        }
+                    }
+                    if !scheduled_compat {
+                        hud.show_fatal_error(code, message, now);
+                    }
+                    dirty = true;
+                }
             }
-            if let Some(confined) = pointer_clip_request2 {
+            if let Some(confined) = pointer_clip_request2
+                && active_session.is_some()
+            {
                 host_wants_pointer_clip = confined;
             }
             if gpu_fallback_requested2 {
@@ -5037,9 +6418,12 @@ mod x11_backend {
                     break;
                 }
                 presenter.switch_to_software();
+                launch_template.set_gpu_context_only(presenter.gpu_decode_context());
                 gpu_present_errors = 0;
-                session_handle.rebind_gpu_context(GpuDecodeContext::None);
-                session_handle.enqueue_control(ControlOutMsg::Keyframe);
+                if let Some(ref sess) = active_session {
+                    sess.handle.rebind_gpu_context(GpuDecodeContext::None);
+                    sess.handle.enqueue_control(ControlOutMsg::Keyframe);
+                }
                 dirty = true;
             }
             if cancel.is_cancelled() {
@@ -5064,8 +6448,11 @@ mod x11_backend {
                             warn!(
                                 "GPU presenter reported DeviceLost; rebinding decoder context & requesting keyframe"
                             );
-                            session_handle.rebind_gpu_context(new_ctx);
-                            session_handle.enqueue_control(ControlOutMsg::Keyframe);
+                            launch_template.set_gpu_context_only(new_ctx.clone());
+                            if let Some(ref sess) = active_session {
+                                sess.handle.rebind_gpu_context(new_ctx);
+                                sess.handle.enqueue_control(ControlOutMsg::Keyframe);
+                            }
                             dirty = false;
                         }
                         PresenterRenderOutcome::FallbackToCpu(reason) => {
@@ -5114,7 +6501,11 @@ mod x11_backend {
                                 (buf, res)
                             },
                             &mut mod_tracker,
-                            || session_handle.notify_focus_lost(),
+                            || {
+                                if let Some(ref sess) = active_session {
+                                    sess.handle.notify_focus_lost();
+                                }
+                            },
                             &emitter,
                             &mut x11_connection_lost,
                             &mut exit_fallback_detail,
@@ -5154,8 +6545,11 @@ mod x11_backend {
                         break;
                     }
                     presenter.switch_to_software();
-                    session_handle.rebind_gpu_context(GpuDecodeContext::None);
-                    session_handle.enqueue_control(ControlOutMsg::Keyframe);
+                    launch_template.set_gpu_context_only(presenter.gpu_decode_context());
+                    if let Some(ref sess) = active_session {
+                        sess.handle.rebind_gpu_context(GpuDecodeContext::None);
+                        sess.handle.enqueue_control(ControlOutMsg::Keyframe);
+                    }
                     dirty = true;
                 }
             }
@@ -5173,17 +6567,22 @@ mod x11_backend {
             x11_io.sleep_or_cancel(sleep_dur);
         }
 
+        if let Some(pending) = pending_retry.take() {
+            pending.cancel_now();
+        }
         hotkey_grab.set_enabled(false);
         ime_adapter.set_ime_enabled(false);
 
         let exit_deadline = exit_tracker.exit_deadline();
         let was_cancelled = cancel.is_cancelled();
-        let final_res = run_shutdown_and_finalize_within_deadline(
-            &session_handle,
+        if was_cancelled && !x11_window_close_requested && exit_fallback_detail == "exited" {
+            exit_fallback_detail = "parent_eof";
+        }
+        let final_res = finalize_optional_session_within_deadline(
+            &mut active_session,
+            &session_slot,
             &rt_handle,
-            &mut event_rx,
             &emitter,
-            Some(&clipboard_sync),
             present_ms,
             exit_fallback_detail,
             exit_deadline,
@@ -5192,6 +6591,7 @@ mod x11_backend {
             exit_deadline,
             was_cancelled || cancel.is_cancelled() || x11_connection_lost || x11_window_destroyed,
             move || {
+                let _ = XprotoExt::ungrab_pointer(conn.as_ref(), x11rb::CURRENT_TIME);
                 let _ = XprotoExt::ungrab_keyboard(conn.as_ref(), x11rb::CURRENT_TIME);
                 let _ = XprotoExt::destroy_window(conn.as_ref(), win_id);
                 let _ = conn.flush();
@@ -6583,5 +7983,828 @@ mod tests {
                 t0.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn fatal_handshake_errors_trigger_error_card_instead_of_silent_exit() {
+        // Error close details map to user-visible errors, while normal exits stay clean!
+        assert!(classify_closed_detail_as_error("no_common_codec").is_some());
+        assert!(classify_closed_detail_as_error("zone_requires_mesh_controller").is_some());
+        assert!(classify_closed_detail_as_error("user_denied").is_some());
+        assert!(classify_closed_detail_as_error("consent_timeout").is_some());
+        assert!(classify_closed_detail_as_error("error").is_some());
+        assert!(classify_closed_detail_as_error("cancelled").is_none());
+        assert!(classify_closed_detail_as_error("session_ended").is_none());
+        assert!(classify_closed_detail_as_error("exited").is_none());
+        assert!(classify_closed_detail_as_error("parent_eof").is_none());
+
+        // Interactive GUI mode keeps the window open on FatalError (and emits stdout error
+        // without premature `Closed`!).
+        let shared = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        struct SharedBuf(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let emitter = StdoutEmitter::from_writer(SharedBuf(shared.clone()));
+        let mut should_terminate = false;
+
+        // 1. Error followed by Closed("no_common_codec") keeps window on error card without
+        //    premature Closed emission!
+        emitter.emit(&ViewerStdoutEvent::error(
+            "no_common_codec",
+            "offered [H264] vs h265",
+        ));
+        let mut fatal_error: Option<(String, String)> = Some((
+            "no_common_codec".into(),
+            "offered [H264] vs h265".into(),
+        ));
+        handle_closed_lifecycle_event(
+            "no_common_codec".into(),
+            &emitter,
+            &mut fatal_error,
+            &mut should_terminate,
+        );
+        assert!(!should_terminate);
+        assert_eq!(
+            fatal_error.as_ref().map(|(c, _)| c.as_str()),
+            Some("no_common_codec")
+        );
+        assert!(
+            !emitter.has_queued_closed(),
+            "fatal error displayed in GUI error card must not prematurely emit Closed"
+        );
+        emitter.flush(Duration::from_millis(200));
+        let out = String::from_utf8(shared.lock().clone()).unwrap();
+        assert!(out.contains("\"event\":\"error\""));
+        assert!(out.contains("\"code\":\"no_common_codec\""));
+
+        // 2. Closed-only `no_common_codec` (as emitted by `rc:terminate` without prior `rc:error`)
+        //    also enters FatalError instead of silent Terminate!
+        let shared2 = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let emitter2 = StdoutEmitter::from_writer(SharedBuf(shared2.clone()));
+        let mut fatal2 = None;
+        let mut term2 = false;
+        handle_closed_lifecycle_event(
+            "no_common_codec".into(),
+            &emitter2,
+            &mut fatal2,
+            &mut term2,
+        );
+        assert!(!term2);
+        assert_eq!(
+            fatal2.as_ref().map(|(c, _)| c.as_str()),
+            Some("no_common_codec")
+        );
+        assert!(!emitter2.has_queued_closed());
+
+        // 3. Clean `Closed("cancelled")` exits normally with `should_terminate == true`.
+        let shared3 = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let emitter3 = StdoutEmitter::from_writer(SharedBuf(shared3));
+        let mut fatal3 = None;
+        let mut term3 = false;
+        handle_closed_lifecycle_event("cancelled".into(), &emitter3, &mut fatal3, &mut term3);
+        assert!(term3);
+        assert!(fatal3.is_none());
+        assert!(emitter3.has_queued_closed());
+    }
+
+    #[test]
+    fn p1_4_retry_restores_native_focus_syncs_hud_capture_and_notifies_replacement_session() {
+        let now = Instant::now();
+        let esc = EscapeHotkey::default();
+        let mut router = InputRouter::new(esc.clone(), true);
+        let mut hotkey_grab = HotkeyGrabController::new(esc.clone(), 0, true, None);
+        let mut host_caps = HostInputCaps {
+            sas: false,
+            mouse_rel: true,
+        };
+        let mut hud = HudController::new(
+            Permissions::VIEW | Permissions::INPUT,
+            host_caps,
+            esc.display_label.clone(),
+            true,
+            (1280, 720),
+            1.0,
+            now,
+        );
+
+        // User starts focused; disconnect clears router focus AND fatal error card captures HUD.
+        router.on_focus_gained();
+        assert!(router.is_focused());
+        let _ = router.on_disconnect();
+        assert!(!router.is_focused());
+        hud.show_fatal_error("transport_disconnected", "dropped", now);
+        let _ = router.set_hud_capture(true, true);
+        assert!(router.is_hud_capturing());
+        // While disconnected/unfocused, keyboard and mouse input are dropped!
+        assert!(router.on_key(InputSource::NativeWindow, 4, true, now).is_empty());
+        assert!(router.on_mouse_move(0.5, 0.5, 0).is_none());
+
+        // Retry succeeds while the native window is STILL focused (`actual_focused == true`),
+        // with cursor away from the top HUD capsule `(640, 400)`.
+        let mut notified_focus: Option<bool> = None;
+        restore_focus_and_hud_capture_for_replacement_session(
+            true,
+            (640.0, 400.0),
+            Permissions::VIEW | Permissions::INPUT,
+            HostInputCaps {
+                sas: true,
+                mouse_rel: true,
+            },
+            &mut host_caps,
+            &mut hotkey_grab,
+            &mut router,
+            &mut hud,
+            |focused| notified_focus = Some(focused),
+            now + Duration::from_millis(50),
+        );
+
+        assert_eq!(notified_focus, Some(true));
+        assert!(router.is_focused());
+        assert!(!router.is_hud_capturing());
+        assert!(!hud.has_fatal_error());
+        assert!(host_caps.sas);
+        // Keyboard & mouse events forward immediately without requiring a focus toggle!
+        assert!(
+            !router
+                .on_key(InputSource::NativeWindow, 4, true, now + Duration::from_millis(60))
+                .is_empty()
+        );
+        assert!(router.on_mouse_move(0.5, 0.5, 0).is_some());
+
+        // Conversely, if the user alt-tabbed away during async Retry (`actual_focused == false`),
+        // focus remains off and the replacement session is notified with `false`.
+        let mut notified_unfocused: Option<bool> = None;
+        restore_focus_and_hud_capture_for_replacement_session(
+            false,
+            (640.0, 400.0),
+            Permissions::VIEW | Permissions::INPUT,
+            host_caps,
+            &mut host_caps,
+            &mut hotkey_grab,
+            &mut router,
+            &mut hud,
+            |focused| notified_unfocused = Some(focused),
+            now + Duration::from_millis(100),
+        );
+        assert_eq!(notified_unfocused, Some(false));
+        assert!(!router.is_focused());
+        assert!(router.on_mouse_move(0.5, 0.5, 0).is_none());
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "native-window-gtk")))]
+    #[test]
+    fn p1_5_x11_fatal_error_ungrabs_pointer_before_clearing_confinement_state() {
+        let esc = EscapeHotkey::default();
+        let mut router = InputRouter::new(esc, true);
+        router.on_focus_gained();
+        assert!(router.set_pointer_locked(true));
+
+        let mut confined = true;
+        let mut anchor = Some((120.0, 240.0));
+        let mut ungrab_called = false;
+        let out = x11_backend::release_x11_pointer_confinement_with(
+            &mut confined,
+            &mut anchor,
+            &mut router,
+            || {
+                ungrab_called = true;
+                x11_backend::X11LiveOpOutcome::Ok(())
+            },
+        );
+        assert_eq!(out, x11_backend::X11LiveOpOutcome::Ok(()));
+        assert!(ungrab_called, "P1-5: native X11 ungrab MUST run before clearing confinement");
+        assert!(!confined);
+        assert_eq!(anchor, None);
+        assert!(!router.is_pointer_locked());
+
+        // When ungrab is cancelled or fails to flush, confinement stays true (never falsely cleared)
+        // and the failure outcome propagates so the loop breaks cleanly.
+        let mut confined2 = true;
+        let mut anchor2 = Some((10.0, 20.0));
+        let out2 = x11_backend::release_x11_pointer_confinement_with(
+            &mut confined2,
+            &mut anchor2,
+            &mut router,
+            || x11_backend::X11LiveOpOutcome::Cancelled,
+        );
+        assert_eq!(out2, x11_backend::X11LiveOpOutcome::Cancelled);
+        assert!(confined2);
+        assert_eq!(anchor2, None);
+
+        // X11 focus resolution helper handles direct match, PointerRoot, and unfocused windows.
+        assert!(x11_backend::resolve_x11_focus_state(42, 42, false));
+        assert!(x11_backend::resolve_x11_focus_state(1, 42, true));
+        assert!(!x11_backend::resolve_x11_focus_state(1, 42, false));
+        assert!(!x11_backend::resolve_x11_focus_state(99, 42, true));
+        assert!(!x11_backend::resolve_x11_focus_state(0, 42, true));
+    }
+
+    #[tokio::test]
+    async fn p1_6_async_retry_attempt_is_non_blocking_and_cancels_instantly_on_close_or_parent_eof() {
+        use std::io::BufReader;
+        use std::io::Cursor;
+        use tokio::net::TcpListener;
+
+        // Bind a local listener that accepts TCP connections and intentionally stalls the
+        // WebSocket upgrade (simulating a 15-30 s signaling hang!).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stall_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let raw_grant = format!(
+            "{{\"schema_version\":1,\"server_url\":\"http://{addr}\",\"ws_token\":\"tok\",\"tenant_id\":\"65f100000000000000000001\",\"agent_id\":\"65f100000000000000000002\",\"agent_name\":\"StalledHost\",\"permissions\":\"VIEW\"}}\n"
+        );
+        let mut reader = BufReader::new(Cursor::new(raw_grant.as_bytes()));
+        let grant = crate::ipc::read_launch_grant(&mut reader).unwrap();
+        let launch = ValidatedViewerLaunch::from_grant(&grant).unwrap();
+
+        struct SinkBuf;
+        impl std::io::Write for SinkBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let parent_cancel = CancellationToken::new();
+        let session_slot = Arc::new(parking_lot::Mutex::new(None));
+        let emitter = StdoutEmitter::from_writer(SinkBuf);
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_clone = woken.clone();
+
+        // Spawning a Retry against a stalled signaling server returns immediately (0 ms block!).
+        let t0 = Instant::now();
+        let mut pending = PendingSessionAttempt::spawn_rebind(
+            launch.clone(),
+            GpuDecodeContext::None,
+            session_slot.clone(),
+            emitter.clone(),
+            parent_cancel.clone(),
+            tokio::runtime::Handle::current(),
+            Some(Arc::new(move || woken_clone.store(true, Ordering::Release))),
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "PendingSessionAttempt::spawn_rebind must never block the UI thread"
+        );
+        // Polling while stalled returns None immediately without blocking!
+        assert!(pending.try_poll().is_none());
+
+        // Cancelling on user Close aborts the in-flight attempt instantaneously (< 50 ms)
+        // WITHOUT cancelling `parent_cancel`!
+        let t_cancel = Instant::now();
+        pending.cancel_now();
+        assert!(t_cancel.elapsed() < Duration::from_millis(50));
+        assert!(!parent_cancel.is_cancelled());
+
+        // Spawning a second Retry and firing parent EOF (`parent_cancel.cancel()`) delivers
+        // `ParentCancelled` rapidly (< 250 ms) and triggers the UI wakeup callback!
+        woken.store(false, Ordering::Release);
+        let woken_clone2 = woken.clone();
+        let mut pending2 = PendingSessionAttempt::spawn_rebind(
+            launch,
+            GpuDecodeContext::None,
+            session_slot,
+            emitter,
+            parent_cancel.clone(),
+            tokio::runtime::Handle::current(),
+            Some(Arc::new(move || woken_clone2.store(true, Ordering::Release))),
+        );
+        let t_eof = Instant::now();
+        parent_cancel.cancel();
+        let outcome = loop {
+            if let Some(res) = pending2.try_poll() {
+                break res;
+            }
+            assert!(
+                t_eof.elapsed() < Duration::from_millis(400),
+                "parent EOF must abort in-flight Retry well within 450 ms SLA"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(matches!(outcome, AsyncSessionAttemptResult::ParentCancelled));
+        assert!(woken.load(Ordering::Acquire));
+
+        stall_server.abort();
+    }
+
+    #[test]
+    fn p1_r2_1_pending_session_attempt_disarms_cancel_on_successful_handoff_and_cancels_abandoned() {
+        let parent_cancel = CancellationToken::new();
+
+        // 1. Successful handoff: `try_poll()` extracts `Started(session_cancel)` and disarms
+        //    `PendingSessionAttempt` so clearing `pending_retry = None` (Drop) keeps the
+        //    replacement session's cancellation token UNCANCELLED!
+        let attempt_cancel = parent_cancel.child_token();
+        let session_cancel = attempt_cancel.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(AsyncSessionAttemptResult::Started(session_cancel.clone()))
+            .ok();
+        let mut pending_retry = Some(PendingSessionAttempt::from_parts(attempt_cancel, rx));
+        let outcome = pending_retry
+            .as_mut()
+            .and_then(PendingSessionAttempt::try_poll)
+            .expect("completed attempt must deliver Started");
+        // Exact native event-loop pattern: clear `pending_retry` immediately after polling!
+        drop(pending_retry.take());
+        assert!(pending_retry.is_none());
+        let handed_off_token = match outcome {
+            AsyncSessionAttemptResult::Started(tok) => tok,
+            _ => panic!("expected Started outcome"),
+        };
+        assert!(
+            !handed_off_token.is_cancelled(),
+            "P1-R2-1: dropping PendingSessionAttempt after Started handoff MUST NOT cancel replacement session"
+        );
+        assert!(!parent_cancel.is_cancelled());
+
+        // 2. Abandoned in-flight attempt: dropping without `Started` handoff MUST cancel it!
+        let abandoned_cancel = parent_cancel.child_token();
+        let (_tx2, rx2) =
+            tokio::sync::oneshot::channel::<AsyncSessionAttemptResult<CancellationToken>>();
+        let pending_abandoned = PendingSessionAttempt::from_parts(abandoned_cancel.clone(), rx2);
+        assert!(!abandoned_cancel.is_cancelled());
+        drop(pending_abandoned);
+        assert!(
+            abandoned_cancel.is_cancelled(),
+            "P1-R2-1: dropping an in-flight/abandoned PendingSessionAttempt MUST cancel its token"
+        );
+        assert!(
+            !handed_off_token.is_cancelled(),
+            "dropping an unrelated abandoned attempt must not affect the live replacement session"
+        );
+
+        // 3. Unpolled completed attempt dropped on close/shutdown MUST still cancel its token!
+        let unpolled_cancel = parent_cancel.child_token();
+        let (tx3, rx3) = tokio::sync::oneshot::channel();
+        tx3.send(AsyncSessionAttemptResult::Started(unpolled_cancel.clone()))
+            .ok();
+        let pending_unpolled = PendingSessionAttempt::from_parts(unpolled_cancel.clone(), rx3);
+        drop(pending_unpolled);
+        assert!(
+            unpolled_cancel.is_cancelled(),
+            "dropping an unpolled attempt before ownership transfer must still cancel its token"
+        );
+
+        // 4. Parent-EOF cancellation STILL cascades cleanly to the handed-off replacement session!
+        parent_cancel.cancel();
+        assert!(
+            handed_off_token.is_cancelled(),
+            "parent cancellation must still cascade to the handed-off replacement session"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p1_r2_2_retry_probe_runs_off_ui_thread_and_cancels_cleanly_while_probe_stalls() {
+        use std::io::{BufReader, Cursor};
+
+        struct SinkBuf;
+        impl std::io::Write for SinkBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let raw_grant = "{\"schema_version\":1,\"server_url\":\"http://127.0.0.1:9\",\"ws_token\":\"tok\",\"tenant_id\":\"65f100000000000000000001\",\"agent_id\":\"65f100000000000000000002\",\"agent_name\":\"SlowProbeHost\",\"permissions\":\"VIEW\"}\n";
+        let mut reader = BufReader::new(Cursor::new(raw_grant.as_bytes()));
+        let grant = crate::ipc::read_launch_grant(&mut reader).unwrap();
+        let launch = ValidatedViewerLaunch::from_grant(&grant).unwrap();
+
+        let parent_cancel = CancellationToken::new();
+        let session_slot = Arc::new(parking_lot::Mutex::new(None));
+        let emitter = StdoutEmitter::from_writer(SinkBuf);
+
+        // 1. Stall the decoder capability probe synchronously inside `spawn_blocking`:
+        //    spawning Retry MUST return immediately (never blocking the caller/UI thread!),
+        //    and Close (`cancel_now`) MUST cancel immediately without waiting for the probe!
+        let (probe_entered_tx, probe_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_probe_tx, release_probe_rx) = std::sync::mpsc::channel::<()>();
+        let t0 = Instant::now();
+        let mut pending = PendingSessionAttempt::spawn_with_binder(
+            launch.clone(),
+            Some((
+                GpuDecodeContext::None,
+                move |l: &mut ValidatedViewerLaunch, ctx: GpuDecodeContext| {
+                    let _ = probe_entered_tx.send(());
+                    let _ = release_probe_rx.recv();
+                    l.set_gpu_context_only(ctx);
+                },
+            )),
+            session_slot.clone(),
+            emitter.clone(),
+            parent_cancel.clone(),
+            tokio::runtime::Handle::current(),
+            None,
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "P1-R2-2: Retry startup MUST return immediately even when decoder probe stalls"
+        );
+        tokio::time::timeout(Duration::from_secs(2), probe_entered_rx)
+            .await
+            .expect("probe must begin on spawn_blocking worker")
+            .unwrap();
+        assert!(pending.try_poll().is_none());
+
+        let t_close = Instant::now();
+        pending.cancel_now();
+        assert!(
+            t_close.elapsed() < Duration::from_millis(50),
+            "P1-R2-2: Close/Esc cancel must never block on a stalled decoder probe"
+        );
+        assert!(!parent_cancel.is_cancelled());
+
+        // 2. Parent EOF during a stalled probe MUST deliver `ParentCancelled` rapidly and
+        //    trigger the UI wakeup callback even while the probe thread is STILL blocked!
+        let (probe2_entered_tx, probe2_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_probe2_tx, release_probe2_rx) = std::sync::mpsc::channel::<()>();
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_c = woken.clone();
+        let mut pending2 = PendingSessionAttempt::spawn_with_binder(
+            launch,
+            Some((
+                GpuDecodeContext::None,
+                move |l: &mut ValidatedViewerLaunch, ctx: GpuDecodeContext| {
+                    let _ = probe2_entered_tx.send(());
+                    let _ = release_probe2_rx.recv();
+                    l.set_gpu_context_only(ctx);
+                },
+            )),
+            session_slot,
+            emitter,
+            parent_cancel.clone(),
+            tokio::runtime::Handle::current(),
+            Some(Arc::new(move || woken_c.store(true, Ordering::Release))),
+        );
+        tokio::time::timeout(Duration::from_secs(2), probe2_entered_rx)
+            .await
+            .expect("second probe must begin on spawn_blocking worker")
+            .unwrap();
+
+        let t_eof = Instant::now();
+        parent_cancel.cancel();
+        let outcome = loop {
+            if let Some(res) = pending2.try_poll() {
+                break res;
+            }
+            assert!(
+                t_eof.elapsed() < Duration::from_millis(400),
+                "P1-R2-2: parent EOF must deliver ParentCancelled immediately even while probe stalls"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(matches!(outcome, AsyncSessionAttemptResult::ParentCancelled));
+        assert!(woken.load(Ordering::Acquire));
+
+        // Unblock both test probe threads so the runtime shuts down cleanly.
+        let _ = release_probe_tx.send(());
+        let _ = release_probe2_tx.send(());
+    }
+
+    #[test]
+    fn p1_r2_3_closed_no_common_codec_triggers_one_shot_h264_rtp_compat_downgrade() {
+        use std::io::{BufReader, Cursor};
+
+        let raw_grant = "{\"schema_version\":1,\"server_url\":\"https://www.itachi.fans/meshharbor\",\"ws_token\":\"tok\",\"tenant_id\":\"65f100000000000000000001\",\"agent_id\":\"65f100000000000000000002\",\"agent_name\":\"OlderDaemonHost\",\"permissions\":\"VIEW\"}\n";
+        let mut reader = BufReader::new(Cursor::new(raw_grant.as_bytes()));
+        let grant = crate::ipc::read_launch_grant(&mut reader).unwrap();
+        let mut launch = ValidatedViewerLaunch::from_grant(&grant).unwrap();
+        // Simulate an implicit zero-flag HEVC DataChannel launch against an older daemon.
+        launch.config.preferred_transport = Some("data-channel-hevc".to_string());
+        launch.config.browser_caps = vec![
+            "h265".to_string(),
+            "h264".to_string(),
+            "ext:lossless-tiles".to_string(),
+        ];
+
+        // Older daemon sent `Terminate { reason: "error", limit: Some("no_common_codec") }`,
+        // which `rc-viewer-core::session` preserves as `ViewerState::Closed { detail: "no_common_codec" }`.
+        let (code, message) = classify_closed_detail_as_error("no_common_codec")
+            .expect("no_common_codec must classify as a fatal error");
+        assert!(
+            is_codec_setup_compat_error(&code, &message),
+            "P1-R2-3: preserved no_common_codec detail must match is_codec_setup_compat_error"
+        );
+        let presenter = ActivePresenter::Software(RgbaCompositor::new());
+        let compat_launch = prepare_h264_compat_launch_for_presenter(launch, &presenter)
+            .expect("P1-R2-3: implicit DC-HEVC launch must downgrade to H.264 RTP compat");
+        assert_eq!(compat_launch.config.preferred_transport, None);
+        assert!(
+            compat_launch
+                .config
+                .browser_caps
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("h264"))
+        );
+        assert!(
+            !compat_launch
+                .config
+                .browser_caps
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("h265"))
+        );
+        // Bounded 1-shot: an already-downgraded H.264 RTP launch does NOT downgrade again.
+        assert!(
+            prepare_h264_compat_launch_for_presenter(compat_launch, &presenter).is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn p1_7_and_p1_8_gpu_fallback_rebinds_retry_launch_and_software_propagates_rejections() {
+        use std::io::{BufReader, Cursor};
+        use meshharbor_rc_viewer_core::decode::{
+            ColorRange, ColorSpace, DecodedFrameBacking, DmaBufSurfaceLease, PixelLayout,
+            RawPixelFormat, RawPlaneView,
+        };
+        use meshharbor_rc_viewer_core::{HudRenderPacket, PresentedFrameSummary};
+
+        struct MockGpuPresenter {
+            stream_gen: u64,
+            resets: u32,
+        }
+        impl CoreVideoPresenter for MockGpuPresenter {
+            fn gpu_decode_context(&self) -> GpuDecodeContext {
+                GpuDecodeContext::EglDmaBuf {
+                    supported_modifiers: Arc::new(Vec::new()),
+                }
+            }
+            fn present_frame(&mut self, frame: &DecodedVideoFrame) -> PresenterStepOutcome {
+                if frame.stream_gen < self.stream_gen {
+                    return PresenterStepOutcome::DroppedStaleGeneration {
+                        expected: self.stream_gen,
+                        got: frame.stream_gen,
+                    };
+                }
+                self.stream_gen = frame.stream_gen;
+                PresenterStepOutcome::Accepted
+            }
+            fn apply_lossless_tiles(&mut self, _batch: &LosslessTileBatch) {}
+            fn update_cursor(&mut self, _msg: CursorMsg) {}
+            fn set_scaling_mode(&mut self, _mode: ScalingMode) {}
+            fn resize(&mut self, _w: u32, _h: u32, _s: f64) {}
+            fn render(&mut self, _hud: Option<&HudRenderPacket>) -> PresenterRenderOutcome {
+                PresenterRenderOutcome::Presented { present_ms: 0.1 }
+            }
+            fn summary(&self) -> PresentedFrameSummary {
+                PresentedFrameSummary {
+                    stream_gen: self.stream_gen,
+                    ..Default::default()
+                }
+            }
+        }
+        impl SessionResettablePresenter for MockGpuPresenter {
+            fn reset_for_new_session(&mut self) {
+                self.stream_gen = 0;
+                self.resets += 1;
+            }
+        }
+
+        let raw_grant = r#"{"schema_version":1,"server_url":"https://www.itachi.fans/meshharbor","ws_token":"tok","tenant_id":"65f100000000000000000001","agent_id":"65f100000000000000000002","agent_name":"GpuBox","permissions":"VIEW"}
+"#;
+        let mut r = BufReader::new(Cursor::new(raw_grant.as_bytes()));
+        let grant = crate::ipc::read_launch_grant(&mut r).unwrap();
+        let launch_template = ValidatedViewerLaunch::from_grant(&grant).unwrap();
+        let parent_cancel = CancellationToken::new();
+        let attempt_cancel = parent_cancel.child_token();
+        let rt_handle = tokio::runtime::Handle::current();
+
+        // 1. Start on GPU presenter -> async cancelable bind attaches live GPU decode context.
+        let mut presenter = ActivePresenter::Gpu(Box::new(MockGpuPresenter {
+            stream_gen: 3,
+            resets: 0,
+        }));
+        let initial_launch = bind_gpu_context_cancelable(
+            launch_template.clone(),
+            presenter.gpu_decode_context(),
+            &parent_cancel,
+            &attempt_cancel,
+            &rt_handle,
+            ValidatedViewerLaunch::bind_gpu_context,
+        )
+        .await
+        .unwrap();
+        assert!(initial_launch.options.gpu_context.is_gpu_enabled());
+
+        // 2. Session-boundary reset clears `stream_gen` fence (`3 -> 0`) on GPU presenter!
+        presenter.reset_for_new_session();
+        let rgba = [0u8, 255, 0, 255].repeat(4 * 4);
+        let gen1_cpu = DecodedVideoFrame::from_raw_planes(
+            RawPixelFormat::Rgba,
+            ColorSpace::Bt709,
+            ColorRange::Full,
+            4,
+            4,
+            1000,
+            &[RawPlaneView {
+                data: &rgba,
+                offset: 0,
+                stride: 16,
+            }],
+        )
+        .unwrap()
+        .with_stream_gen(1);
+        assert_eq!(presenter.present_frame(&gen1_cpu), PresenterStepOutcome::Accepted);
+
+        // 3. Mid-session fallback to software presenter: async Retry MUST rebind launch
+        //    to `GpuDecodeContext::None` instead of reusing the obsolete GPU context (`P1-8`)!
+        presenter.switch_to_software();
+        assert!(!presenter.is_gpu());
+        let retry_launch = bind_gpu_context_cancelable(
+            initial_launch,
+            presenter.gpu_decode_context(),
+            &parent_cancel,
+            &attempt_cancel,
+            &rt_handle,
+            ValidatedViewerLaunch::bind_gpu_context,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !retry_launch.options.gpu_context.is_gpu_enabled(),
+            "P1-8: Retry after GPU->software fallback must rebind launch to GpuDecodeContext::None"
+        );
+
+        // 4. Software wrapper MUST propagate BOTH GPU-backing errors and stale-generation
+        //    drops instead of discarding them and returning `Accepted` (`P1-8`)!
+        let gen2_cpu = gen1_cpu.clone().with_stream_gen(2);
+        assert_eq!(presenter.present_frame(&gen2_cpu), PresenterStepOutcome::Accepted);
+        assert_eq!(
+            presenter.present_frame(&gen1_cpu),
+            PresenterStepOutcome::DroppedStaleGeneration {
+                expected: 2,
+                got: 1,
+            }
+        );
+
+        let lease = DmaBufSurfaceLease::new(
+            u32::from_le_bytes(*b"NV12"),
+            0,
+            4,
+            4,
+            0,
+            0,
+            4,
+            4,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let gpu_only_frame = DecodedVideoFrame::from_gpu_backing(
+            4,
+            4,
+            PixelLayout::Nv12,
+            ColorSpace::Bt709,
+            ColorRange::Limited,
+            2000,
+            0,
+            DecodedFrameBacking::DmaBuf(lease),
+        )
+        .with_stream_gen(2);
+        assert!(
+            matches!(
+                presenter.present_frame(&gpu_only_frame),
+                PresenterStepOutcome::Error(_)
+            ),
+            "P1-8: ActivePresenter::Software must propagate GPU-backing Error instead of Accepted"
+        );
+
+        // 5. After `reset_for_new_session()`, ActivePresenter::Software accepts gen=1 again (`P1-7`)!
+        presenter.reset_for_new_session();
+        assert_eq!(presenter.dimensions(), (0, 0));
+        assert_eq!(presenter.present_frame(&gen1_cpu), PresenterStepOutcome::Accepted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p1_r3_1_initial_startup_is_non_blocking_while_decoder_stalls_and_cancels_on_close_esc_or_parent_eof()
+    {
+        use std::io::{BufReader, Cursor};
+
+        struct SinkBuf;
+        impl std::io::Write for SinkBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Verify `Esc` key cancellation predicate used by BOTH `tao_backend` and `x11_backend`
+        // during non-blocking initial startup before `active_session` is installed.
+        assert!(is_initial_startup_cancel_key(41, true));
+        assert!(!is_initial_startup_cancel_key(41, false));
+        assert!(!is_initial_startup_cancel_key(40, true));
+
+        let raw_grant = "{\"schema_version\":1,\"server_url\":\"http://127.0.0.1:9\",\"ws_token\":\"tok\",\"tenant_id\":\"65f100000000000000000001\",\"agent_id\":\"65f100000000000000000002\",\"agent_name\":\"InitialStartupStallHost\",\"permissions\":\"VIEW\"}\n";
+        let mut reader = BufReader::new(Cursor::new(raw_grant.as_bytes()));
+        let grant = crate::ipc::read_launch_grant(&mut reader).unwrap();
+        let launch = ValidatedViewerLaunch::from_grant(&grant).unwrap();
+
+        let parent_cancel = CancellationToken::new();
+        let session_slot = Arc::new(parking_lot::Mutex::new(None));
+        let emitter = StdoutEmitter::from_writer(SinkBuf);
+
+        // 1. Initial startup enters the UI loop asynchronously without blocking while
+        //    decoder probing/init stalls, and cancels instantaneously on Close / `Esc`
+        //    without cancelling `parent_cancel`!
+        let (probe_entered_tx, probe_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_probe_tx, release_probe_rx) = std::sync::mpsc::channel::<()>();
+        let t0 = Instant::now();
+        let mut initial_attempt = PendingSessionAttempt::spawn_with_binder(
+            launch.clone(),
+            Some((
+                GpuDecodeContext::None,
+                move |l: &mut ValidatedViewerLaunch, ctx: GpuDecodeContext| {
+                    let _ = probe_entered_tx.send(());
+                    let _ = release_probe_rx.recv();
+                    l.set_gpu_context_only(ctx);
+                },
+            )),
+            session_slot.clone(),
+            emitter.clone(),
+            parent_cancel.clone(),
+            tokio::runtime::Handle::current(),
+            None,
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "P1-R3-1: initial startup MUST return immediately into the UI event loop even while decoder init stalls"
+        );
+        tokio::time::timeout(Duration::from_secs(2), probe_entered_rx)
+            .await
+            .expect("initial startup decoder probe must run on spawn_blocking worker")
+            .unwrap();
+        assert!(initial_attempt.try_poll().is_none());
+
+        let t_close = Instant::now();
+        initial_attempt.cancel_now();
+        assert!(
+            t_close.elapsed() < Duration::from_millis(50),
+            "P1-R3-1: Close / Esc during stalled initial startup must cancel instantaneously"
+        );
+        assert!(!parent_cancel.is_cancelled());
+
+        // 2. Parent EOF during stalled initial startup delivers `ParentCancelled`
+        //    immediately and triggers the UI wakeup callback!
+        let (probe2_entered_tx, probe2_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_probe2_tx, release_probe2_rx) = std::sync::mpsc::channel::<()>();
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_c = woken.clone();
+        let mut initial_attempt2 = PendingSessionAttempt::spawn_with_binder(
+            launch,
+            Some((
+                GpuDecodeContext::None,
+                move |l: &mut ValidatedViewerLaunch, ctx: GpuDecodeContext| {
+                    let _ = probe2_entered_tx.send(());
+                    let _ = release_probe2_rx.recv();
+                    l.set_gpu_context_only(ctx);
+                },
+            )),
+            session_slot,
+            emitter,
+            parent_cancel.clone(),
+            tokio::runtime::Handle::current(),
+            Some(Arc::new(move || woken_c.store(true, Ordering::Release))),
+        );
+        tokio::time::timeout(Duration::from_secs(2), probe2_entered_rx)
+            .await
+            .expect("second initial startup probe must enter spawn_blocking worker")
+            .unwrap();
+
+        let t_eof = Instant::now();
+        parent_cancel.cancel();
+        let outcome = loop {
+            if let Some(res) = initial_attempt2.try_poll() {
+                break res;
+            }
+            assert!(
+                t_eof.elapsed() < Duration::from_millis(400),
+                "P1-R3-1: parent EOF must abort stalled initial startup within 450 ms SLA"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(matches!(outcome, AsyncSessionAttemptResult::ParentCancelled));
+        assert!(woken.load(Ordering::Acquire));
+
+        let _ = release_probe_tx.send(());
+        let _ = release_probe2_tx.send(());
     }
 }

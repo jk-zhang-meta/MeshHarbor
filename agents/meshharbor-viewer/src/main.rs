@@ -28,8 +28,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use meshharbor_rc_viewer_core::datachannels::WheelMode;
 use meshharbor_rc_viewer_core::decode::{
-    ColorRange, ColorSpace, DecodedVideoFrame, DecoderBackendId, GpuDecodeContext, RawPixelFormat,
-    RawPlaneView,
+    ColorRange, ColorSpace, DecodedVideoFrame, DecoderBackendId, RawPixelFormat, RawPlaneView,
 };
 use meshharbor_rc_viewer_core::input_state::{InputFocusState, InputStateMachine, MOD_CTRL};
 use meshharbor_rc_viewer_core::session::{ViewerState, ViewerStatsSnapshot};
@@ -97,8 +96,10 @@ fn main() -> ExitCode {
         }
     };
 
-    // Fail fast on malformed grants before touching OS windows or network sockets.
-    let launch = match grant.validate_and_into_launch(&GpuDecodeContext::None) {
+    // Fail fast on malformed grants BEFORE touching OS windows, GPU/decoder drivers,
+    // or network sockets (`P1-R3-1`: ZERO hardware decoder probing before parent-death
+    // watcher is installed!).
+    let launch = match ValidatedViewerLaunch::from_grant(&grant) {
         Ok(v) => v,
         Err(e) => {
             emitter.emit(&ViewerStdoutEvent::error("invalid_grant", e.to_string()));

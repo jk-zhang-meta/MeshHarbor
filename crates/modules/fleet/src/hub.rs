@@ -3171,6 +3171,11 @@ impl Hub {
         superadmin_override: bool,
     ) -> Result<ObjectId> {
         let early_agent_os = self.inner.agents.get(&agent_id).map(|a| a.os);
+        // Server-attested platform superadmin / target-scoped superadmin
+        // management device bypasses cross-zone controller candidate blocking
+        // (Rule 8, matching SSH `d71438a46`), while mobile targets still keep
+        // on-device consent (`superadmin_override` clamped below).
+        let is_superadmin_zone_bypass = superadmin_override;
         let superadmin_override =
             superadmin_override && !matches!(early_agent_os, Some(OsKind::Ios | OsKind::Android));
         if matches!(early_agent_os, Some(OsKind::Ios | OsKind::Android)) {
@@ -3726,12 +3731,19 @@ impl Hub {
         // agent TURN descriptor so `forward_offer` can hand the REMOTE agent a
         // relay it reaches over the overlay. Validated at use, not here.
         // FR-121 — the zone route, from the controller's local agent when its
-        // descriptor names one.
+        // descriptor names one. Verified superadmin sessions bypass controller
+        // cross-zone blocking (`ZoneRoute::Open`) so a superadmin management
+        // device in a strict zone can reach overseas devices directly while
+        // target-only `zone_local_ice` still honors strict target residency.
         let ctrl_agent = local_relay
             .as_ref()
             .and_then(|lr| lr.agent_id.as_deref())
             .and_then(|a| ObjectId::parse_str(a).ok());
-        live.zone_route = self.zone_route_for(agent_id, ctrl_agent);
+        live.zone_route = if is_superadmin_zone_bypass {
+            ZoneRoute::Open
+        } else {
+            self.zone_route_for(agent_id, ctrl_agent)
+        };
         let zone_route = live.zone_route;
         live.local_relay = local_relay;
         live.rc_overlay = rc_overlay;
@@ -12159,6 +12171,74 @@ mod tests {
         assert!(!hub.zone_admits_trickle(agent_id, sid, Role::Controller, &srflx));
         assert!(!hub.zone_admits_trickle(agent_id, sid, Role::Controller, &srflx));
         assert_eq!(advisories(&mut ctl_rx), 1);
+
+        // Verified superadmin (`superadmin_override = true`) bypasses controller cross-zone
+        // blocking (`ZoneRoute::Open`): public srflx candidate is admitted and ZERO
+        // `zone_requires_mesh_controller` advisories are emitted!
+        let (sa_tx, mut sa_rx) = mpsc::channel(16);
+        let sa_ctx = DispatchCtx {
+            role: Role::Controller,
+            user_id: Some(ObjectId::new()),
+            agent_id: None,
+            controller_name: Some("superadmin".into()),
+            controller_tx: Some(sa_tx),
+            consent_mode: ConsentMode::Auto,
+            override_reason: None,
+            input_mode: None,
+            tenant_name: None,
+            may_record: true,
+            rc_overlay: false,
+            session_policy: OrgPolicy::Read(SessionPolicy::default()),
+            max_duration: None,
+            idle_secs: None,
+            lock_on_end: None,
+            org_session_cap: None,
+            slot: None,
+            share_files_account: None,
+            continues: None,
+            silent_monitor: false,
+            superadmin_override: true,
+        };
+        let mut sa_sid = None;
+        hub.dispatch_capturing_session(
+            &sa_ctx,
+            ClientMsg::SessionRequest {
+                agent_id,
+                permissions: Permissions::default(),
+                browser_caps: Vec::new(),
+                preferred_transport: None,
+                chroma_pref: None,
+                chunk_framing: None,
+                audio_enabled: false,
+                local_relay: None,
+                override_reason: None,
+                two_factor_code: None,
+                share_grant_id: None,
+                initial_resolution: None,
+                replaces: None,
+                continues_from: None,
+                silent_monitor: false,
+                monitor_target_session_id: None,
+            },
+            &mut sa_sid,
+        )
+        .expect("superadmin session request succeeds");
+        let sa_sid = sa_sid.expect("session id captured");
+        assert_eq!(
+            hub.session_zone(sa_sid).0,
+            ZoneRoute::Open,
+            "verified superadmin cross-zone RC session must use ZoneRoute::Open"
+        );
+        grant_and_await_ready(&hub, sa_sid, &mut sa_rx).await;
+        assert!(
+            hub.zone_admits_trickle(agent_id, sa_sid, Role::Controller, &srflx),
+            "superadmin public candidate must not be dropped by zone route"
+        );
+        assert_eq!(
+            advisories(&mut sa_rx),
+            0,
+            "superadmin session must never receive zone_requires_mesh_controller"
+        );
 
         // A public candidate that passed first: no advisory.
         let (ctl_tx2, mut ctl_rx2) = mpsc::channel(16);

@@ -17,6 +17,15 @@ pub use meshharbor_rc_viewer_core::{
     PresenterStepOutcome, ScalingMode, VideoPresenter,
 };
 
+/// Viewer-local presenter extension adding session-boundary media state reset (`P1-7`)
+/// while preserving the frozen `meshharbor_rc_viewer_core::VideoPresenter` trait seam.
+#[allow(dead_code)]
+pub trait SessionResettablePresenter: VideoPresenter {
+    /// Reset monotonic `stream_gen` back to `0`, clear staged frame/framebuffer, pending
+    /// lossless tiles, and remote cursor overlay before installing a replacement session.
+    fn reset_for_new_session(&mut self);
+}
+
 /// Transform between local window pixels and normalized remote desktop coordinates (`0.0..=1.0`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportMapping {
@@ -207,6 +216,23 @@ impl RgbaCompositor {
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Reset all per-session media state (`stream_gen`, framebuffer, frame sequence,
+    /// cursor overlay, and counters) while preserving window viewport & scaling mode (`P1-7`).
+    pub fn reset_for_new_session(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.current_frame_seq = None;
+        self.base_rgba.clear();
+        self.xrgb.clear();
+        self.cursor = CursorOverlayState::default();
+        self.frames_presented = 0;
+        self.tiles_applied = 0;
+        self.stale_tiles_dropped = 0;
+        self.last_yuvj_normalized = false;
+        self.stream_gen = 0;
+        self.device_gen = 0;
     }
 
     #[cfg(test)]
@@ -470,6 +496,12 @@ impl VideoPresenter for RgbaCompositor {
     }
 }
 
+impl SessionResettablePresenter for RgbaCompositor {
+    fn reset_for_new_session(&mut self) {
+        RgbaCompositor::reset_for_new_session(self);
+    }
+}
+
 /// Offscreen / CI presenter requiring zero display server (`--headless-test`).
 #[derive(Debug, Default)]
 pub struct HeadlessPresenter {
@@ -511,6 +543,12 @@ impl VideoPresenter for HeadlessPresenter {
 
     fn summary(&self) -> PresentedFrameSummary {
         self.compositor.summary()
+    }
+}
+
+impl SessionResettablePresenter for HeadlessPresenter {
+    fn reset_for_new_session(&mut self) {
+        self.compositor.reset_for_new_session();
     }
 }
 
@@ -575,6 +613,15 @@ impl SoftwareVideoPresenter {
 
     pub fn compositor_mut(&mut self) -> &mut RgbaCompositor {
         &mut self.compositor
+    }
+
+    /// Reset all per-session media state (`stream_gen`, framebuffer, output buffer, tiles,
+    /// cursor overlay, and counters) while preserving window viewport & scaling mode (`P1-7`).
+    pub fn reset_for_new_session(&mut self) {
+        self.compositor.reset_for_new_session();
+        self.output_xrgb.fill(0x0010_1216);
+        self.staged_unpresented = false;
+        self.frames_presented = 0;
     }
 
     fn composite_hud_over_xrgb(&mut self, hud: &HudRenderPacket) {
@@ -702,6 +749,12 @@ impl VideoPresenter for SoftwareVideoPresenter {
     }
 }
 
+impl SessionResettablePresenter for SoftwareVideoPresenter {
+    fn reset_for_new_session(&mut self) {
+        SoftwareVideoPresenter::reset_for_new_session(self);
+    }
+}
+
 /// Platform-native window handles passed to [`try_create_platform_gpu_presenter`].
 /// Frozen shared seam between Track V2 (GPU presenters) and Track V3 (window/HUD).
 ///
@@ -755,6 +808,34 @@ pub fn try_create_platform_gpu_presenter(
         // `LinuxEglPresenter::new` validates non-zero aligned pointers before EGL initialization.
         unsafe { gpu::linux_egl::LinuxEglPresenter::new(handles) }
             .map(|p| Box::new(p) as Box<dyn meshharbor_rc_viewer_core::VideoPresenter>)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = handles;
+        Err("native GPU presenter backend not available on this target".to_string())
+    }
+}
+
+/// Construct the platform-native zero-copy GPU presenter supporting session-boundary
+/// reset (`P1-7`) for interactive window loops (`ActivePresenter`).
+#[allow(dead_code)]
+pub fn try_create_platform_gpu_session_presenter(
+    handles: PlatformSurfaceHandles,
+) -> Result<Box<dyn SessionResettablePresenter>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        unsafe { gpu::win_d3d11::WinD3d11Presenter::new(handles) }
+            .map(|p| Box::new(p) as Box<dyn SessionResettablePresenter>)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { gpu::macos_metal::MacosMetalPresenter::new(handles) }
+            .map(|p| Box::new(p) as Box<dyn SessionResettablePresenter>)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { gpu::linux_egl::LinuxEglPresenter::new(handles) }
+            .map(|p| Box::new(p) as Box<dyn SessionResettablePresenter>)
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -1161,5 +1242,97 @@ mod tests {
             scale_factor: 1.0,
         });
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn p1_7_reset_for_new_session_clears_stream_gen_fence_tiles_framebuffer_and_cursor() {
+        let mut sw = SoftwareVideoPresenter::new(8, 8, 1.0);
+        let red = [255u8, 0, 0, 255].repeat(8 * 8);
+        let gen3_frame = DecodedVideoFrame::from_raw_planes(
+            RawPixelFormat::Rgba,
+            ColorSpace::Bt709,
+            ColorRange::Full,
+            8,
+            8,
+            1000,
+            &[RawPlaneView {
+                data: &red,
+                offset: 0,
+                stride: 8 * 4,
+            }],
+        )
+        .unwrap()
+        .with_frame_seq(42)
+        .with_stream_gen(3);
+
+        // Previous session advanced past a monitor switch (`stream_gen == 3`), applied a
+        // tile, and drew a custom cursor.
+        assert_eq!(sw.present_frame(&gen3_frame), PresenterStepOutcome::Accepted);
+        sw.apply_lossless_tiles(&LosslessTileBatch {
+            base_frame_seq: 42,
+            tiles: vec![LosslessTile {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+                rgba: [0, 0, 255, 255].repeat(4),
+            }],
+        });
+        sw.update_cursor(CursorMsg::Shape {
+            id: 9,
+            w: 1,
+            h: 1,
+            hx: 0,
+            hy: 0,
+            bgra: vec![255, 255, 255, 255],
+            css: None,
+        });
+        sw.update_cursor(CursorMsg::Pos { id: 9, x: 4, y: 4 });
+        assert!(matches!(sw.render(None), PresenterRenderOutcome::Presented { .. }));
+        assert_eq!(sw.summary().stream_gen, 3);
+        assert_eq!(sw.summary().tiles_applied, 1);
+        assert_eq!(sw.output_xrgb()[0], 0x0000_00FF);
+
+        // Before reset, a fresh session's `stream_gen == 1` frame is rejected!
+        let green = [0u8, 255, 0, 255].repeat(8 * 8);
+        let gen1_frame = DecodedVideoFrame::from_raw_planes(
+            RawPixelFormat::Rgba,
+            ColorSpace::Bt709,
+            ColorRange::Full,
+            8,
+            8,
+            2000,
+            &[RawPlaneView {
+                data: &green,
+                offset: 0,
+                stride: 8 * 4,
+            }],
+        )
+        .unwrap()
+        .with_frame_seq(1)
+        .with_stream_gen(1);
+        assert_eq!(
+            sw.present_frame(&gen1_frame),
+            PresenterStepOutcome::DroppedStaleGeneration {
+                expected: 3,
+                got: 1,
+            }
+        );
+
+        // After session-boundary reset, stream_gen/framebuffer/tiles/cursor are cleared
+        // and the replacement session's `stream_gen == 1` frame is accepted cleanly!
+        sw.reset_for_new_session();
+        assert_eq!(sw.summary().stream_gen, 0);
+        assert_eq!(sw.frame_dimensions(), (0, 0));
+        assert_eq!(sw.summary().tiles_applied, 0);
+        assert_eq!(sw.output_xrgb()[0], 0x0010_1216);
+
+        assert_eq!(sw.present_frame(&gen1_frame), PresenterStepOutcome::Accepted);
+        assert!(matches!(sw.render(None), PresenterRenderOutcome::Presented { .. }));
+        assert_eq!(sw.summary().stream_gen, 1);
+        assert_eq!(sw.summary().frames_presented, 1);
+        // Pixel (4,4) must be pure green (no stale white cursor left over from old session!).
+        assert_eq!(sw.output_xrgb()[4 * 8 + 4], 0x0000_FF00);
+        assert_eq!(sw.output_xrgb()[0], 0x0000_FF00);
     }
 }

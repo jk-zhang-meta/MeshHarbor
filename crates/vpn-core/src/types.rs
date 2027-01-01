@@ -81,6 +81,18 @@ pub trait FabricTransitDialer: Send + Sync + 'static {
         target_addr: SocketAddr,
         timeout: Duration,
     ) -> Result<Option<tokio::net::TcpStream>>;
+
+    /// Dial a compiled multi-hop chain next hop (`ChainTcp`/`ChainUdp`) while preserving
+    /// the canonical overlay path (`100.65.x.y`) required by strict `expected_prev_overlay_ip`
+    /// verification (`P1-R2-4`). Defaults to [`Self::dial_fabric_tcp`] for dialers that
+    /// never substitute an alternate fast-lane source address.
+    async fn dial_fabric_chain_tcp(
+        &self,
+        target_addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<Option<tokio::net::TcpStream>> {
+        self.dial_fabric_tcp(target_addr, timeout).await
+    }
 }
 
 /// Memory & concurrency budget profile across iOS, Android, OpenWrt Router, and Desktop.

@@ -313,6 +313,7 @@ pub enum NetworkScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TrafficClass {
+    Control,
     #[default]
     Interactive,
     RealtimeUdp,
@@ -481,6 +482,9 @@ pub struct FabricCarrierRoutingTable {
     /// carrier nodes absent from reachable `fib` entries).
     #[serde(default)]
     pub known_backbone_ips: Vec<String>,
+    /// Local node's own known IPs/CIDRs (including NAT/EIP addresses absent from local NICs).
+    #[serde(default, alias = "local_ips")]
+    pub local_self_ips: Vec<String>,
 }
 
 /// Caller-declared authorized link connecting `from_node` and `to_node`.
@@ -731,6 +735,13 @@ pub struct ListedFabricRoute {
     pub kernel_fastpath: bool,
     #[serde(default)]
     pub persistent: bool,
+    #[serde(default)]
+    pub effective_chain: Vec<String>,
+    /// Execution dataplane mode reported by `fabricd` `GET /v1/routes`
+    /// (e.g. `"udp_batch"`, `"nft_offload"`, `"splice"`, `"prewarmed_splice"`,
+    /// `"userspace"`, `"auto"`). `None` on legacy `fabricd` builds that omit this field.
+    #[serde(default)]
+    pub dataplane_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3993,14 +4004,13 @@ mod unix_impl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(mut handle) = task {
-            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+        if let Some(mut handle) = task
+            && tokio::time::timeout(Duration::from_millis(500), &mut handle)
                 .await
                 .is_err()
-            {
-                handle.abort();
-                let _ = handle.await;
-            }
+        {
+            handle.abort();
+            let _ = handle.await;
         }
     }
 
@@ -4141,7 +4151,9 @@ mod unix_impl {
             || obj.contains_key("authorized_neighbors")
             || obj.contains_key("fib")
             || obj.contains_key("enforcement_mode")
-            || obj.contains_key("known_backbone_ips");
+            || obj.contains_key("known_backbone_ips")
+            || obj.contains_key("local_self_ips")
+            || obj.contains_key("local_ips");
         if !has_table_fields {
             return Ok(None);
         }
@@ -5732,6 +5744,14 @@ mod tests {
         assert_eq!(route_val["dataplane_mode"], "udp_batch");
 
         assert_eq!(
+            serde_json::to_value(TrafficClass::Control).unwrap(),
+            "control"
+        );
+        assert_eq!(
+            serde_json::from_str::<TrafficClass>("\"control\"").unwrap(),
+            TrafficClass::Control
+        );
+        assert_eq!(
             serde_json::to_value(CarrierBillingMode::Bidirectional2x).unwrap(),
             "bidirectional2x"
         );
@@ -5741,6 +5761,37 @@ mod tests {
         );
         assert_eq!(heartbeat_interval_for_ttl(60), Duration::from_secs(20));
         assert_eq!(heartbeat_interval_for_ttl(2), Duration::from_secs(1));
+
+        // `GET /v1/routes` `ListedFabricRoute.dataplane_mode` round-trip and legacy omission.
+        let listed_udp: ListedFabricRoute = serde_json::from_str(
+            r#"{
+                "route_id": "hf-b-relay-1",
+                "business_id": "meshharbor-relay",
+                "protocol": "udp",
+                "target_node_id": "hyonix-la",
+                "target_addr": "38.240.55.68:3478",
+                "local_listen_addr": "127.0.0.1:41234",
+                "kernel_fastpath": true,
+                "persistent": true,
+                "effective_chain": ["isvoro-hk", "hyonix-hk", "hyonix-la"],
+                "dataplane_mode": "udp_batch"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(listed_udp.dataplane_mode.as_deref(), Some("udp_batch"));
+        assert_eq!(listed_udp.protocol, L4Protocol::Udp);
+
+        let listed_legacy: ListedFabricRoute = serde_json::from_str(
+            r#"{
+                "route_id": "hf-b-relay-legacy",
+                "business_id": "meshharbor-relay",
+                "protocol": "udp",
+                "local_listen_addr": "127.0.0.1:41235",
+                "effective_chain": ["isvoro-hk", "hyonix-la"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(listed_legacy.dataplane_mode, None);
     }
 
     #[test]
@@ -6260,6 +6311,8 @@ mod tests {
                             local_listen_addr: None,
                             kernel_fastpath: true,
                             persistent: persistent_ids.contains(&r.route_id),
+                            effective_chain: Vec::new(),
+                            dataplane_mode: None,
                         })
                         .collect();
                     write_mock_json(stream, 200, &ListRoutesResponse { routes }).await;
@@ -8262,6 +8315,8 @@ mod tests {
                                     )),
                                     kernel_fastpath: true,
                                     persistent: false,
+                                    effective_chain: Vec::new(),
+                                    dataplane_mode: None,
                                 });
                                 (
                                     "200 OK",
@@ -8469,6 +8524,8 @@ mod tests {
                                     local_listen_addr: Some(addr),
                                     kernel_fastpath: true,
                                     persistent: false,
+                                    effective_chain: Vec::new(),
+                                    dataplane_mode: None,
                                 });
                                 (
                                     "200 OK",
@@ -8702,6 +8759,8 @@ mod tests {
                                         local_listen_addr: Some(addr),
                                         kernel_fastpath: true,
                                         persistent: false,
+                                        effective_chain: Vec::new(),
+                                        dataplane_mode: None,
                                     });
                                     (
                                         "200 OK",
@@ -8951,6 +9010,8 @@ mod tests {
                                     local_listen_addr: Some(addr),
                                     kernel_fastpath: true,
                                     persistent: false,
+                                    effective_chain: Vec::new(),
+                                    dataplane_mode: None,
                                 });
                                 (
                                     "200 OK",
@@ -10096,6 +10157,8 @@ mod tests {
                     local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 31000 + i as u16))),
                     kernel_fastpath: true,
                     persistent: true,
+                    effective_chain: Vec::new(),
+                    dataplane_mode: None,
                 })
                 .collect();
             let live_managed: Arc<tokio::sync::Mutex<HashMap<String, RegisterRouteRequest>>> =
@@ -10174,6 +10237,8 @@ mod tests {
                                 local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 44123))),
                                 kernel_fastpath: true,
                                 persistent: false,
+                                effective_chain: Vec::new(),
+                                dataplane_mode: None,
                             });
                         }
                         (

@@ -252,6 +252,51 @@ impl HudFileTransferBanner {
     }
 }
 
+/// Interactive buttons on the centered Sequoia fatal-error card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HudErrorButton {
+    Retry,
+    Close,
+}
+
+/// Fatal session/handshake error displayed on-screen inside the native viewer window
+/// instead of silently flash-exiting in interactive GUI mode.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HudFatalError {
+    pub code: String,
+    pub title: String,
+    pub message: String,
+    pub retrying: bool,
+}
+
+impl HudFatalError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        let code = code.into();
+        let raw_msg = message.into();
+        let title = match code.as_str() {
+            "no_common_codec" | "unsupported_codec" => "Codec Negotiation Failed",
+            "zone_requires_mesh_controller" | "zone_blocked" => "Network Zone Restricted",
+            "user_denied" | "consent_denied" | "permission_denied" => "Access Denied",
+            "consent_timeout" | "no_prompt_surface" => "Host Did Not Respond",
+            "agent_offline" => "Device Offline",
+            "session_start_failed" | "ws_error" | "signaling_closed" => "Connection Failed",
+            _ => "Remote Control Disconnected",
+        }
+        .to_string();
+        let message = if raw_msg.trim().is_empty() {
+            format!("Session ended with error ({code}).")
+        } else {
+            raw_msg
+        };
+        Self {
+            code,
+            title,
+            message,
+            retrying: false,
+        }
+    }
+}
+
 /// Complete observable HUD model driving layout, rasterization, and accessibility labels.
 #[derive(Debug, Clone)]
 pub struct HudState {
@@ -283,6 +328,8 @@ pub struct HudState {
     pub focused_popover_idx: Option<usize>,
     pub file_transfer: Option<HudFileTransferBanner>,
     pub hint_banner: Option<String>,
+    pub fatal_error: Option<HudFatalError>,
+    pub hovered_error_btn: Option<HudErrorButton>,
 }
 
 impl HudState {
@@ -321,6 +368,8 @@ impl HudState {
             focused_popover_idx: None,
             file_transfer: None,
             hint_banner: None,
+            fatal_error: None,
+            hovered_error_btn: None,
         }
     }
 
@@ -414,6 +463,8 @@ impl HudState {
             ft.error.hash(&mut h);
         }
         self.hint_banner.hash(&mut h);
+        self.fatal_error.hash(&mut h);
+        self.hovered_error_btn.hash(&mut h);
         h.finish()
     }
 }
@@ -446,6 +497,8 @@ pub enum HudHitTarget {
     PopoverItem(usize, HudPopoverActionId),
     VolumeSlider(f32),
     TransferCancel,
+    ErrorRetry,
+    ErrorClose,
     CapsuleBackground,
     PopoverBackground,
 }
@@ -463,6 +516,8 @@ pub struct HudLayout {
     pub transfer_pill_rect: Option<HudRect>,
     pub transfer_cancel_rect: Option<HudRect>,
     pub volume_slider_rect: Option<HudRect>,
+    pub error_retry_rect: Option<HudRect>,
+    pub error_close_rect: Option<HudRect>,
     /// Unclipped HUD texture bounds (width/height invariant across vertical slide-in so
     /// cached RGBA8 surfaces are NEVER clipped on animation frame 1).
     pub natural_bounds: HudRect,
@@ -489,6 +544,52 @@ impl HudLayout {
         };
         let win_w = physical_size.0.max(1) as f32;
         let win_h = physical_size.1.max(1) as f32;
+
+        // Centered Sequoia Error Card replaces the top RC capsule whenever a fatal
+        // connection/handshake error is displayed interactively.
+        if state.fatal_error.is_some() {
+            let max_w = (win_w - 32.0 * s).max(180.0);
+            let card_w = (480.0 * s).min(max_w);
+            let max_h = (win_h - 32.0 * s).max(140.0);
+            let card_h = (196.0 * s).min(max_h);
+            let card_x = ((win_w - card_w) * 0.5).floor().max(8.0);
+            let card_y = ((win_h - card_h) * 0.5).floor().max(8.0);
+            let card_rect = HudRect::new(card_x, card_y, card_w.ceil(), card_h.ceil());
+
+            let pad = 20.0 * s;
+            let btn_h = 32.0 * s;
+            let retry_w = 104.0 * s;
+            let close_w = 84.0 * s;
+            let btn_gap = 10.0 * s;
+            let btn_y = card_rect.y + card_rect.height - pad - btn_h;
+            let retry_x = card_rect.x + card_rect.width - pad - retry_w;
+            let close_x = (retry_x - btn_gap - close_w).max(card_rect.x + pad);
+            let error_retry_rect = Some(HudRect::new(retry_x, btn_y, retry_w, btn_h));
+            let error_close_rect = Some(HudRect::new(close_x, btn_y, close_w, btn_h));
+
+            let min_x = card_rect.x.clamp(0.0, win_w);
+            let min_y = card_rect.y.clamp(0.0, win_h);
+            let max_x = (card_rect.x + card_rect.width).clamp(min_x, win_w);
+            let max_y = (card_rect.y + card_rect.height).clamp(min_y, win_h);
+            return Self {
+                physical_size,
+                scale_factor: s,
+                wake_zone_rect: HudRect::default(),
+                capsule_rect: card_rect,
+                popover_rect: None,
+                transfer_pill_rect: None,
+                transfer_cancel_rect: None,
+                volume_slider_rect: None,
+                error_retry_rect,
+                error_close_rect,
+                natural_bounds: card_rect,
+                surface_bounds: HudRect::new(min_x, min_y, max_x - min_x, max_y - min_y),
+                controls: Vec::new(),
+                popover_items: Vec::new(),
+                popover_footer_hint: None,
+            };
+        }
+
         let pad_x = 10.0 * s;
         let pad_y = 6.0 * s;
         let gap = 6.0 * s;
@@ -876,6 +977,8 @@ impl HudLayout {
             transfer_pill_rect,
             transfer_cancel_rect,
             volume_slider_rect,
+            error_retry_rect: None,
+            error_close_rect: None,
             natural_bounds,
             surface_bounds,
             controls,
@@ -886,6 +989,16 @@ impl HudLayout {
 
     /// Hit-test physical pixel `(px, py)` against controls, popover items, slider, and surfaces.
     pub fn hit_test(&self, px: f32, py: f32) -> Option<HudHitTarget> {
+        if let Some(retry_r) = self.error_retry_rect
+            && retry_r.contains(px, py)
+        {
+            return Some(HudHitTarget::ErrorRetry);
+        }
+        if let Some(close_r) = self.error_close_rect
+            && close_r.contains(px, py)
+        {
+            return Some(HudHitTarget::ErrorClose);
+        }
         if let Some(slider) = self.volume_slider_rect
             && slider.contains(px, py)
         {

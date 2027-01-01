@@ -196,6 +196,10 @@ pub fn register_primary_runtime(org_id: &str) -> KwgPrimaryRuntimeGuard {
 
 struct GlobalKwgRegistry {
     advert_tx: watch::Sender<Option<KwgFastlaneAdvert>>,
+    /// Monotonic generation bumped whenever usable active fast-lane peer availability
+    /// changes (ready/inactive, local KWG IP, org key, or any peer's usable `100.126.x.y`
+    /// mapping), even when the local `KwgFastlaneAdvert` itself did not change (`P1-R2-5`).
+    peers_gen_tx: watch::Sender<u64>,
     active: RwLock<ActiveFastlaneState>,
     netmap: RwLock<NetmapSnapshotInput>,
     active_supervisor: RwLock<Option<Arc<KwgFastlaneSupervisor>>>,
@@ -205,8 +209,10 @@ struct GlobalKwgRegistry {
 impl GlobalKwgRegistry {
     fn new() -> Self {
         let (advert_tx, _rx) = watch::channel(None);
+        let (peers_gen_tx, _prx) = watch::channel(0u64);
         Self {
             advert_tx,
+            peers_gen_tx,
             active: RwLock::new(ActiveFastlaneState::default()),
             netmap: RwLock::new(NetmapSnapshotInput::default()),
             active_supervisor: RwLock::new(None),
@@ -227,6 +233,58 @@ fn global_registry() -> &'static GlobalKwgRegistry {
 /// on teardown, degradation, or quota circuit-break.
 pub fn advert_readiness() -> watch::Receiver<Option<KwgFastlaneAdvert>> {
     global_registry().advert_tx.subscribe()
+}
+
+/// Subscribe to live changes in verified `mh-kwg0` fast-lane peer availability (`P1-R2-5`).
+/// Fires whenever `mh-kwg0` transitions ready/inactive OR any peer's active `100.126.x.y`
+/// availability changes.
+pub fn active_peers_readiness() -> watch::Receiver<u64> {
+    global_registry().peers_gen_tx.subscribe()
+}
+
+fn active_peer_mapping_snapshot(
+    state: &ActiveFastlaneState,
+    now_unix: u64,
+) -> (
+    bool,
+    bool,
+    Option<String>,
+    Option<Ipv4Addr>,
+    BTreeMap<Ipv4Addr, Ipv4Addr>,
+) {
+    let mut usable = BTreeMap::new();
+    if state.ready
+        && !state.hard_stopped
+        && let Some(local_kwg) = state.local_kwg_ip.filter(|ip| is_valid_kwg_ipv4(*ip))
+    {
+        for (&overlay_ip, entry) in &state.peers_by_overlay_ip {
+            if !is_valid_kwg_ipv4(entry.peer_kwg_ip) || entry.peer_kwg_ip == local_kwg {
+                continue;
+            }
+            let handshake_usable = match entry.last_handshake_unix {
+                Some(ts) if ts > 0 => now_unix.saturating_sub(ts) <= KWG_HANDSHAKE_FRESH_SECS,
+                _ => !entry.is_multihop && entry.has_keepalive,
+            };
+            if !handshake_usable {
+                continue;
+            }
+            if entry.is_multihop
+                && !entry.multihop_confirmed_unix.is_some_and(|ts| {
+                    ts > 0 && now_unix.saturating_sub(ts) <= KWG_MULTIHOP_PROBE_TTL_SECS
+                })
+            {
+                continue;
+            }
+            usable.insert(overlay_ip, entry.peer_kwg_ip);
+        }
+    }
+    (
+        state.ready,
+        state.hard_stopped,
+        state.primary_org_id.clone(),
+        state.local_kwg_ip,
+        usable,
+    )
 }
 
 /// Deliver the primary org's latest authoritative netmap snapshot (`org_id`,
@@ -326,11 +384,19 @@ fn withdraw_reply_only_active_peers(org_id: &str, peers: &[NetmapPeer]) {
         return;
     }
     let reg = global_registry();
-    let mut guard = reg.active.write().unwrap_or_else(|e| e.into_inner());
-    if guard.primary_org_id.as_deref() == Some(org_id) {
-        guard
-            .peers_by_overlay_ip
-            .retain(|ip, _| !reply_only_ips.contains(ip));
+    let now_unix = now_unix_secs();
+    let changed = {
+        let mut guard = reg.active.write().unwrap_or_else(|e| e.into_inner());
+        let before = active_peer_mapping_snapshot(&guard, now_unix);
+        if guard.primary_org_id.as_deref() == Some(org_id) {
+            guard
+                .peers_by_overlay_ip
+                .retain(|ip, _| !reply_only_ips.contains(ip));
+        }
+        before != active_peer_mapping_snapshot(&guard, now_unix)
+    };
+    if changed {
+        reg.peers_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
     }
 }
 
@@ -3681,14 +3747,22 @@ fn build_kwg_fabric_policy_and_routes(
 #[cfg(all(unix, any(feature = "overlay-l3", feature = "overlay-netstack")))]
 fn withdraw_active_peers_except(org_id: &str, keep_overlay_ips: &HashSet<Ipv4Addr>) {
     let reg = global_registry();
-    let mut guard = reg.active.write().unwrap_or_else(|e| e.into_inner());
-    if guard.primary_org_id.as_deref() != Some(org_id) {
-        guard.peers_by_overlay_ip.clear();
-        return;
+    let now_unix = now_unix_secs();
+    let changed = {
+        let mut guard = reg.active.write().unwrap_or_else(|e| e.into_inner());
+        let before = active_peer_mapping_snapshot(&guard, now_unix);
+        if guard.primary_org_id.as_deref() != Some(org_id) {
+            guard.peers_by_overlay_ip.clear();
+        } else {
+            guard
+                .peers_by_overlay_ip
+                .retain(|ip, _| keep_overlay_ips.contains(ip));
+        }
+        before != active_peer_mapping_snapshot(&guard, now_unix)
+    };
+    if changed {
+        reg.peers_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
     }
-    guard
-        .peers_by_overlay_ip
-        .retain(|ip, _| keep_overlay_ips.contains(ip));
 }
 
 #[cfg(all(unix, any(feature = "overlay-l3", feature = "overlay-netstack")))]
@@ -3818,13 +3892,20 @@ fn publish_active_state(
         }
     }
 
-    let mut guard = reg.active.write().unwrap_or_else(|e| e.into_inner());
-    guard.ready = true;
-    guard.hard_stopped = false;
-    guard.primary_org_id = Some(org_id.to_owned());
-    guard.ifname = Some(stats.ifname.clone());
-    guard.local_kwg_ip = Some(local_kwg);
-    guard.peers_by_overlay_ip = active_peers;
+    let changed = {
+        let mut guard = reg.active.write().unwrap_or_else(|e| e.into_inner());
+        let before = active_peer_mapping_snapshot(&guard, now_unix);
+        guard.ready = true;
+        guard.hard_stopped = false;
+        guard.primary_org_id = Some(org_id.to_owned());
+        guard.ifname = Some(stats.ifname.clone());
+        guard.local_kwg_ip = Some(local_kwg);
+        guard.peers_by_overlay_ip = active_peers;
+        before != active_peer_mapping_snapshot(&guard, now_unix)
+    };
+    if changed {
+        reg.peers_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
 }
 
 fn publish_inactive_state(hard_stopped: bool) {
@@ -3832,13 +3913,21 @@ fn publish_inactive_state(hard_stopped: bool) {
     if reg.advert_tx.borrow().is_some() {
         reg.advert_tx.send_replace(None);
     }
-    let mut guard = reg.active.write().unwrap_or_else(|e| e.into_inner());
-    guard.ready = false;
-    guard.hard_stopped = hard_stopped;
-    guard.primary_org_id = None;
-    guard.ifname = None;
-    guard.local_kwg_ip = None;
-    guard.peers_by_overlay_ip.clear();
+    let now_unix = now_unix_secs();
+    let changed = {
+        let mut guard = reg.active.write().unwrap_or_else(|e| e.into_inner());
+        let before = active_peer_mapping_snapshot(&guard, now_unix);
+        guard.ready = false;
+        guard.hard_stopped = hard_stopped;
+        guard.primary_org_id = None;
+        guard.ifname = None;
+        guard.local_kwg_ip = None;
+        guard.peers_by_overlay_ip.clear();
+        before != active_peer_mapping_snapshot(&guard, now_unix)
+    };
+    if changed {
+        reg.peers_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
 }
 
 // ============================================================================
@@ -3977,6 +4066,7 @@ mod tests {
             fib: BTreeMap::new(),
             default_route: None,
             known_backbone_ips: vec!["198.51.100.20/32".into()],
+            local_self_ips: Vec::new(),
         };
         table.fib.insert(
             "ruvds-fra".into(),
@@ -5769,6 +5859,8 @@ mod tests {
                                     )),
                                     kernel_fastpath: true,
                                     persistent: false,
+                                    effective_chain: Vec::new(),
+                                    dataplane_mode: None,
                                 });
                                 (
                                     "200 OK",
@@ -8220,6 +8312,134 @@ mod tests {
         assert!(sup.shutdown().await);
         server_stop.store(true, Ordering::Relaxed);
         let _ = server_task.await;
+        clear_netmap();
+    }
+
+    #[cfg(all(unix, any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    #[tokio::test]
+    async fn p1_r2_5_active_peers_readiness_notifies_on_late_peer_activation_without_advert_change() {
+        let _guard = global_test_lock().lock().await;
+        clear_netmap();
+
+        let org_id = "org-p1-r2-5-watch";
+        let local_kwg = Ipv4Addr::new(100, 126, 0, 20);
+        let entry_overlay = Ipv4Addr::new(100, 65, 0, 10);
+        let entry_kwg = Ipv4Addr::new(100, 126, 0, 10);
+        let now_unix = now_unix_secs();
+
+        // Populate netmap so `publish_active_state` generation check passes.
+        update_netmap(org_id, "100.65.0.20", &[]);
+        let netmap_gen = global_registry().netmap.read().unwrap().generation;
+
+        let mut advert_rx = advert_readiness();
+        let _ = advert_rx.borrow_and_update();
+        let mut peers_rx = active_peers_readiness();
+        let _ = peers_rx.borrow_and_update();
+
+        // 1. Bring `mh-kwg0` ready with 0 peers first -> both advert and peers notify.
+        let empty_stats = WgInterfaceStatusResponse {
+            interface_id: DEFAULT_KWG_IFNAME.into(),
+            business_id: KWG_BUSINESS_ID.into(),
+            ifname: DEFAULT_KWG_IFNAME.into(),
+            listen_port: Some(DEFAULT_KWG_PORT),
+            mtu: Some(DEFAULT_KWG_MTU_DIRECT),
+            addresses: vec![format!("{local_kwg}/32")],
+            desired_generation: 1,
+            observed_generation: 1,
+            condition: "ready".into(),
+            last_error: None,
+            routes_installed: 1,
+            hard_stopped: false,
+            peers: vec![],
+        };
+        let probes = MultihopProbeTracker::default();
+        publish_active_state(
+            netmap_gen,
+            org_id,
+            local_kwg,
+            "local-pubkey-test",
+            DEFAULT_KWG_PORT,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &empty_stats,
+            &probes,
+            now_unix,
+        );
+        assert!(advert_rx.has_changed().unwrap());
+        let _ = advert_rx.borrow_and_update();
+        assert!(peers_rx.has_changed().unwrap());
+        let _ = peers_rx.borrow_and_update();
+
+        // 2. Late peer activation while local advert stays IDENTICAL -> `advert_rx` does NOT
+        //    change, yet `active_peers_readiness()` MUST fire immediately (`P1-R2-5`)!
+        let peer_id = "peer-entry-10".to_string();
+        let peer_spec = SyncedPeerSpec {
+            public_key: "entry-pubkey-10".into(),
+            endpoint: "198.51.100.10:51822".into(),
+            allowed_ips: vec![format!("{entry_kwg}/32")],
+            target_node_id: None,
+            operator_override: false,
+            overlay_ip: entry_overlay,
+            kwg_ip: entry_kwg,
+            routed_peers: vec![],
+        };
+        let mut peer_map = BTreeMap::new();
+        peer_map.insert(peer_id.clone(), peer_spec.clone());
+        let active_stats = WgInterfaceStatusResponse {
+            peers: vec![WgPeerStatsView {
+                peer_id,
+                public_key: peer_spec.public_key.clone(),
+                endpoint: Some(peer_spec.endpoint.clone()),
+                allowed_ips: vec![format!("{entry_kwg}/32")],
+                keepalive_secs: Some(KWG_KEEPALIVE_SECS),
+                last_handshake_unix: Some(now_unix),
+                tx_bytes: 0,
+                rx_bytes: 0,
+            }],
+            ..empty_stats
+        };
+        publish_active_state(
+            netmap_gen,
+            org_id,
+            local_kwg,
+            "local-pubkey-test",
+            DEFAULT_KWG_PORT,
+            &peer_map,
+            &peer_map,
+            &active_stats,
+            &probes,
+            now_unix,
+        );
+        assert!(
+            !advert_rx.has_changed().unwrap(),
+            "local KWG advert did not change on peer activation"
+        );
+        assert!(
+            peers_rx.has_changed().unwrap(),
+            "P1-R2-5: active_peers_readiness MUST notify immediately when a peer becomes active"
+        );
+        let _ = peers_rx.borrow_and_update();
+
+        // 3. Steady-state fresh handshake tick with same usable peer set MUST NOT spuriously fire!
+        let mut tick_stats = active_stats.clone();
+        tick_stats.peers[0].last_handshake_unix = Some(now_unix + 5);
+        publish_active_state(
+            netmap_gen,
+            org_id,
+            local_kwg,
+            "local-pubkey-test",
+            DEFAULT_KWG_PORT,
+            &peer_map,
+            &peer_map,
+            &tick_stats,
+            &probes,
+            now_unix + 5,
+        );
+        assert!(
+            !peers_rx.has_changed().unwrap(),
+            "steady-state handshake refresh with unchanged usable peers must not churn"
+        );
+
         clear_netmap();
     }
 }

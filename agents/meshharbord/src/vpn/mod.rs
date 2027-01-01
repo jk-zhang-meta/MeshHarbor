@@ -139,6 +139,7 @@ mod runtime {
         meshharbor_remote_control::models::{
             CarrierBillingMode as WireCarrierBillingMode, VpnNodeCarrierDelta, VpnUserUsageDelta,
         },
+        meshharbor_remote_control::signaling::derive_kwg_ipv4,
         meshharbor_vpn_core::{
             CarrierBillingMode as CoreCarrierBillingMode, FabricHardExhaustedError,
             FabricTransitDialer,
@@ -248,19 +249,244 @@ mod runtime {
         }
     }
 
+    /// Bounded timeout for a service-level `MHVF1` probe to a remote exit's
+    /// `mh-kwg0` fast-lane address (`100.126.x.y:<flow_port>`).
+    #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+    const KWG_MHVF_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+    /// Freshness window before `reconcile_fabric_bridge` re-probes a previously
+    /// verified `mh-kwg0` `MeshFlowServer` endpoint.
+    #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+    const KWG_MHVF_REPROBE_INTERVAL: Duration = Duration::from_secs(30);
+    /// Maximum age of a verified `mh-kwg0` `MeshFlowServer` endpoint before
+    /// `DaemonFabricTransitDialer` stops preferring fast-lane without re-verification.
     #[cfg(feature = "vpn-ingress")]
-    struct DaemonFabricTransitDialer {
-        client_slot: Arc<std::sync::RwLock<Option<fabric_client::FabricClientHandle>>>,
-        fabric_hard_exhausted: Arc<std::sync::atomic::AtomicBool>,
+    const KWG_MHVF_VERIFY_TTL: Duration = Duration::from_secs(120);
+    /// Bounded connect budget for a verified `mh-kwg0` fast-lane transit dial so
+    /// a sudden fast-lane blackhole fails over rapidly to `fabricd`/overlay fallback.
+    #[cfg(feature = "vpn-ingress")]
+    const KWG_MHVF_FASTLANE_DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Service-level verified `MeshFlowServer` endpoint reachable over `mh-kwg0`
+    /// (`local_kwg_ip -> peer_kwg_ip:<flow_port>`), keyed by the exit's canonical
+    /// `meshharbor0` overlay `SocketAddr`.
+    #[cfg(feature = "vpn-ingress")]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct VerifiedKwgMhvfEndpoint {
+        local_kwg_ip: IpAddr,
+        peer_kwg_ip: IpAddr,
+        verified_at: std::time::Instant,
     }
 
     #[cfg(feature = "vpn-ingress")]
-    #[async_trait::async_trait]
-    impl FabricTransitDialer for DaemonFabricTransitDialer {
-        async fn dial_fabric_tcp(
+    type VerifiedKwgMhvfSlot =
+        Arc<std::sync::RwLock<HashMap<SocketAddr, VerifiedKwgMhvfEndpoint>>>;
+
+    #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+    async fn probe_kwg_mhvf_service(
+        local_kwg_ip: IpAddr,
+        kwg_target: SocketAddr,
+        timeout: Duration,
+    ) -> bool {
+        use meshharbor_vpn_core::flow_proto::{MHVF_MAGIC, MhvfResponse, MhvfStatus};
+        use tokio::io::AsyncWriteExt;
+
+        let probe = async {
+            let sock = match local_kwg_ip {
+                IpAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+                IpAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+            };
+            sock.bind(SocketAddr::new(local_kwg_ip, 0))?;
+            let mut stream = sock.connect(kwg_target).await?;
+            let _ = stream.set_nodelay(true);
+            // Send a 46-byte fixed MHVF header with unsupported version `0`: a live
+            // `MeshFlowServer` immediately replies with `MhvfStatus::Unsupported`
+            // mentioning `"MHVF1"` without touching auth, flow permits, or outbound dial.
+            let mut probe_hdr = [0u8; 46];
+            probe_hdr[0..4].copy_from_slice(&MHVF_MAGIC);
+            stream.write_all(&probe_hdr).await?;
+            stream.flush().await?;
+            let resp = MhvfResponse::read_from(&mut stream)
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok::<bool, std::io::Error>(
+                resp.status == MhvfStatus::Unsupported && resp.message.contains("MHVF1"),
+            )
+        };
+        matches!(tokio::time::timeout(timeout, probe).await, Ok(Ok(true)))
+    }
+
+    #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+    async fn verify_kwg_mhvf_exits_with_resolver<F>(
+        verified_slot: &VerifiedKwgMhvfSlot,
+        exit_endpoints: &HashMap<String, SocketAddr>,
+        self_node_id: &str,
+        probe_timeout: Duration,
+        reprobe_interval: Duration,
+        kwg_resolver: F,
+    ) -> HashSet<SocketAddr>
+    where
+        F: Fn(IpAddr) -> Option<(IpAddr, IpAddr)>,
+    {
+        let now = std::time::Instant::now();
+        let mut active_overlay_addrs: HashSet<SocketAddr> = HashSet::new();
+        let mut verified_now: HashSet<SocketAddr> = HashSet::new();
+        let mut to_probe: Vec<(SocketAddr, IpAddr, IpAddr)> = Vec::new();
+        let mut to_evict: Vec<SocketAddr> = Vec::new();
+
+        {
+            let existing = verified_slot.read().unwrap_or_else(|e| e.into_inner());
+            let mut sorted_exits: Vec<(&String, &SocketAddr)> = exit_endpoints.iter().collect();
+            sorted_exits.sort_by(|a, b| a.0.cmp(b.0));
+            for (exit_id, &addr) in sorted_exits {
+                if exit_id == self_node_id {
+                    continue;
+                }
+                let canon_addr = SocketAddr::new(canonical_ip(addr.ip()), addr.port());
+                if !active_overlay_addrs.insert(canon_addr) {
+                    continue;
+                }
+                if !is_mesh_overlay_ip(canon_addr.ip()) || canon_addr.port() == 0 {
+                    continue;
+                }
+                let Some((local_kwg_ip, peer_kwg_ip)) = kwg_resolver(canon_addr.ip()) else {
+                    if existing.contains_key(&canon_addr) {
+                        to_evict.push(canon_addr);
+                    }
+                    continue;
+                };
+                if let Some(prev) = existing.get(&canon_addr)
+                    && prev.local_kwg_ip == local_kwg_ip
+                    && prev.peer_kwg_ip == peer_kwg_ip
+                    && now.saturating_duration_since(prev.verified_at) <= reprobe_interval
+                {
+                    verified_now.insert(canon_addr);
+                } else {
+                    to_probe.push((canon_addr, local_kwg_ip, peer_kwg_ip));
+                }
+            }
+        }
+
+        let mut probe_results: Vec<(SocketAddr, IpAddr, IpAddr, bool)> =
+            Vec::with_capacity(to_probe.len());
+        if !to_probe.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (canon_addr, local_kwg_ip, peer_kwg_ip) in to_probe {
+                let kwg_target = SocketAddr::new(peer_kwg_ip, canon_addr.port());
+                join_set.spawn(async move {
+                    let ok = probe_kwg_mhvf_service(local_kwg_ip, kwg_target, probe_timeout).await;
+                    (canon_addr, local_kwg_ip, peer_kwg_ip, ok)
+                });
+            }
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(item) = res {
+                    probe_results.push(item);
+                }
+            }
+        }
+
+        let checked_at = std::time::Instant::now();
+        {
+            let mut guard = verified_slot.write().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|addr, _| active_overlay_addrs.contains(addr));
+            for addr in to_evict {
+                guard.remove(&addr);
+            }
+            for (canon_addr, local_kwg_ip, peer_kwg_ip, ok) in probe_results {
+                if ok {
+                    guard.insert(
+                        canon_addr,
+                        VerifiedKwgMhvfEndpoint {
+                            local_kwg_ip,
+                            peer_kwg_ip,
+                            verified_at: checked_at,
+                        },
+                    );
+                    verified_now.insert(canon_addr);
+                } else {
+                    guard.remove(&canon_addr);
+                    tracing::debug!(
+                        target = %canon_addr,
+                        kwg_target = %SocketAddr::new(peer_kwg_ip, canon_addr.port()),
+                        local_kwg_ip = %local_kwg_ip,
+                        "vpn-fabric: MeshFlowServer not confirmed reachable on mh-kwg0 fast-lane; retaining mh-exit splice route"
+                    );
+                }
+            }
+        }
+
+        verified_now
+    }
+
+    #[cfg(feature = "vpn-ingress")]
+    struct DaemonFabricTransitDialer {
+        org_key: String,
+        client_slot: Arc<std::sync::RwLock<Option<fabric_client::FabricClientHandle>>>,
+        fabric_hard_exhausted: Arc<std::sync::atomic::AtomicBool>,
+        verified_kwg_mhvf: VerifiedKwgMhvfSlot,
+        kwg_reconcile_notify: Arc<tokio::sync::Notify>,
+        #[cfg(test)]
+        kwg_endpoint_override:
+            Option<Arc<dyn Fn(IpAddr) -> Option<(IpAddr, IpAddr)> + Send + Sync>>,
+    }
+
+    #[cfg(feature = "vpn-ingress")]
+    fn expand_authorized_entry_ips_with_resolver<F>(
+        canonical_ips: &HashSet<IpAddr>,
+        kwg_resolver: F,
+    ) -> HashSet<IpAddr>
+    where
+        F: Fn(IpAddr) -> Option<IpAddr>,
+    {
+        let mut expanded = canonical_ips.clone();
+        let kwg_entry_ips: Vec<IpAddr> = canonical_ips
+            .iter()
+            .filter_map(|&ip| is_mesh_overlay_ip(ip).then(|| kwg_resolver(ip)).flatten())
+            .collect();
+        expanded.extend(kwg_entry_ips);
+        expanded
+    }
+
+    #[cfg(feature = "vpn-ingress")]
+    impl DaemonFabricTransitDialer {
+        fn resolve_kwg_endpoint(&self, overlay_ip: IpAddr) -> Option<(IpAddr, IpAddr)> {
+            #[cfg(test)]
+            if let Some(ref resolver) = self.kwg_endpoint_override {
+                return resolver(overlay_ip);
+            }
+            crate::kwg_fastlane::active_peer_endpoint(&self.org_key, overlay_ip)
+                .map(|(_ifname, local_kwg_ip, peer_kwg_ip)| (local_kwg_ip, peer_kwg_ip))
+        }
+
+        fn evict_verified_kwg(
+            &self,
+            canon_target: SocketAddr,
+            local_kwg_ip: IpAddr,
+            peer_kwg_ip: IpAddr,
+        ) {
+            let evicted = {
+                let mut guard = self
+                    .verified_kwg_mhvf
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.get(&canon_target).is_some_and(|v| {
+                    v.local_kwg_ip == local_kwg_ip && v.peer_kwg_ip == peer_kwg_ip
+                }) {
+                    guard.remove(&canon_target);
+                    true
+                } else {
+                    false
+                }
+            };
+            if evicted {
+                self.kwg_reconcile_notify.notify_one();
+            }
+        }
+
+        async fn dial_fabric_tcp_inner(
             &self,
             target_addr: SocketAddr,
             timeout: Duration,
+            allow_kwg_fastlane: bool,
         ) -> Result<Option<tokio::net::TcpStream>> {
             if self
                 .fabric_hard_exhausted
@@ -275,14 +501,112 @@ mod runtime {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let Some(client) = client else {
-                return Ok(None);
-            };
-            if client.is_hard_exhausted() {
+            if client.as_ref().is_some_and(|c| c.is_hard_exhausted()) {
                 return Err(anyhow::Error::new(FabricHardExhaustedError(
                     "fabricd reported VPS carrier quota hard-exhausted".into(),
                 )));
             }
+
+            // When `allow_kwg_fastlane == true` (single-hop Entry->Exit transit) AND
+            // `mh-kwg0` kernel WireGuard fast-lane is BOTH active for this exit's
+            // overlay IP AND service-level verified reachable on `MeshFlowServer`
+            // (`100.126.x.y:<flow_port>`), dial directly over `mh-kwg0` instead of an
+            // extra `fabricd` loopback splice to userspace `meshharbor0` (`100.65.x.y`).
+            // Compiled multihop chain hops (`ChainTcp`/`ChainUdp`, `allow_kwg_fastlane == false`)
+            // stay strictly on the canonical `100.65.x.y` overlay path so the next hop's
+            // fail-closed `expected_prev_overlay_ip` check always matches (`P1-R2-4`).
+            let canon_target = SocketAddr::new(canonical_ip(target_addr.ip()), target_addr.port());
+            let verified_kwg_pair = allow_kwg_fastlane
+                .then(|| self.resolve_kwg_endpoint(canon_target.ip()))
+                .flatten()
+                .and_then(|(local_kwg_ip, peer_kwg_ip)| {
+                    let now = std::time::Instant::now();
+                    let is_verified = self
+                        .verified_kwg_mhvf
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&canon_target)
+                        .is_some_and(|v| {
+                            v.local_kwg_ip == local_kwg_ip
+                                && v.peer_kwg_ip == peer_kwg_ip
+                                && now.saturating_duration_since(v.verified_at)
+                                    <= KWG_MHVF_VERIFY_TTL
+                        });
+                    is_verified.then_some((local_kwg_ip, peer_kwg_ip))
+                });
+            if let Some((local_kwg_ip, peer_kwg_ip)) = verified_kwg_pair {
+                let kwg_target = SocketAddr::new(peer_kwg_ip, canon_target.port());
+                let kwg_timeout = timeout.min(KWG_MHVF_FASTLANE_DIAL_TIMEOUT);
+                let dial_res = tokio::time::timeout(kwg_timeout, async {
+                    let sock = match local_kwg_ip {
+                        IpAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+                        IpAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+                    };
+                    sock.bind(SocketAddr::new(local_kwg_ip, 0))?;
+                    sock.connect(kwg_target).await
+                })
+                .await;
+                match dial_res {
+                    Ok(Ok(tcp)) => {
+                        if let Some(entry) = self
+                            .verified_kwg_mhvf
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_mut(&canon_target)
+                            && entry.local_kwg_ip == local_kwg_ip
+                            && entry.peer_kwg_ip == peer_kwg_ip
+                        {
+                            entry.verified_at = std::time::Instant::now();
+                        }
+                        let _ = tcp.set_nodelay(true);
+                        return Ok(Some(tcp));
+                    }
+                    Ok(Err(e)) => {
+                        if client.as_ref().is_some_and(|c| c.is_hard_exhausted())
+                            || self
+                                .fabric_hard_exhausted
+                                .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            return Err(anyhow::Error::new(FabricHardExhaustedError(
+                                "fabricd carrier quota hard-exhausted during mh-kwg0 transit dial"
+                                    .into(),
+                            )));
+                        }
+                        self.evict_verified_kwg(canon_target, local_kwg_ip, peer_kwg_ip);
+                        tracing::debug!(
+                            target = %target_addr,
+                            kwg_target = %kwg_target,
+                            local_kwg_ip = %local_kwg_ip,
+                            error = %e,
+                            "vpn-fabric: mh-kwg0 fast-lane dial failed; evicted verified endpoint and falling back to fabricd/direct path"
+                        );
+                    }
+                    Err(_) => {
+                        if client.as_ref().is_some_and(|c| c.is_hard_exhausted())
+                            || self
+                                .fabric_hard_exhausted
+                                .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            return Err(anyhow::Error::new(FabricHardExhaustedError(
+                                "fabricd carrier quota hard-exhausted on mh-kwg0 transit dial timeout"
+                                    .into(),
+                            )));
+                        }
+                        self.evict_verified_kwg(canon_target, local_kwg_ip, peer_kwg_ip);
+                        tracing::debug!(
+                            target = %target_addr,
+                            kwg_target = %kwg_target,
+                            local_kwg_ip = %local_kwg_ip,
+                            timeout = ?kwg_timeout,
+                            "vpn-fabric: mh-kwg0 fast-lane dial timed out; evicted verified endpoint and falling back to fabricd/direct path"
+                        );
+                    }
+                }
+            }
+
+            let Some(client) = client else {
+                return Ok(None);
+            };
             let Some(route) =
                 client.lookup_managed_tcp_route_by_target(FABRIC_MANAGED_ROUTE_PREFIXES, target_addr)
             else {
@@ -335,6 +659,27 @@ mod runtime {
                     ))
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "vpn-ingress")]
+    #[async_trait::async_trait]
+    impl FabricTransitDialer for DaemonFabricTransitDialer {
+        async fn dial_fabric_tcp(
+            &self,
+            target_addr: SocketAddr,
+            timeout: Duration,
+        ) -> Result<Option<tokio::net::TcpStream>> {
+            self.dial_fabric_tcp_inner(target_addr, timeout, true).await
+        }
+
+        async fn dial_fabric_chain_tcp(
+            &self,
+            target_addr: SocketAddr,
+            timeout: Duration,
+        ) -> Result<Option<tokio::net::TcpStream>> {
+            self.dial_fabric_tcp_inner(target_addr, timeout, false)
+                .await
         }
     }
 
@@ -1265,6 +1610,16 @@ mod runtime {
         fingerprint: Option<String>,
         active_node_id: Option<String>,
         mhvf_handle: Option<IngressServerHandle>,
+        /// Companion `MeshFlowServer` listener bound strictly on the local `mh-kwg0`
+        /// fast-lane IP (`100.126.x.y:<flow_port>`) whenever kernel WG fast-lane is active.
+        /// Managed independently of the primary ingress fingerprint so `mh-kwg0` transitions
+        /// attach/detach cleanly without restarting primary `meshharbor0` or public listeners.
+        kwg_mhvf_handle: Option<IngressServerHandle>,
+        kwg_mhvf_router: Option<Arc<IngressRouter>>,
+        kwg_mhvf_used_backbone: bool,
+        last_auth_payload: Option<VpnNodeAuthTablePayload>,
+        #[cfg(target_os = "linux")]
+        kwg_advert_watcher: Option<tokio::task::JoinHandle<()>>,
         #[cfg(feature = "overlay-netstack")]
         netstack_mhvf_task: Option<tokio::task::JoinHandle<()>>,
         reality_handle: Option<IngressServerHandle>,
@@ -1293,17 +1648,61 @@ mod runtime {
     impl ActiveIngressServers {
         fn has_any_active_server(&self) -> bool {
             self.mhvf_handle.is_some()
+                || self.kwg_mhvf_handle.is_some()
                 || self.reality_handle.is_some()
                 || self.hy2_handle.is_some()
                 || self.ss2022_handle.is_some()
                 || self.game_relay_handle.is_some()
         }
 
+        async fn reconcile_kwg_mhvf_listener(
+            &mut self,
+            desired: Option<SocketAddr>,
+            auth_table: &Arc<NodeAuthTable>,
+        ) {
+            let current = self.kwg_mhvf_handle.as_ref().map(|h| h.local_addr());
+            if current == desired {
+                return;
+            }
+            if let Some(old) = self.kwg_mhvf_handle.take() {
+                tracing::info!(
+                    addr = %old.local_addr(),
+                    "vpn-ingress: stopping companion mh-kwg0 MeshFlowServer listener"
+                );
+                old.stop().await;
+            }
+            let (Some(sa), Some(router)) = (desired, self.kwg_mhvf_router.clone()) else {
+                return;
+            };
+            match MeshFlowServer::start(sa, Arc::clone(auth_table), router).await {
+                Ok(h) => {
+                    tracing::info!(
+                        addr = %h.local_addr(),
+                        "vpn-ingress: companion mh-kwg0 MeshFlowServer (MHVF1) listening"
+                    );
+                    self.kwg_mhvf_handle = Some(h);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        addr = %sa,
+                        %e,
+                        "vpn-ingress: failed binding companion mh-kwg0 MeshFlowServer; primary overlay listener remains active"
+                    );
+                }
+            }
+        }
+
         async fn stop_all(
             &mut self,
             fabric_client_slot: &std::sync::RwLock<Option<fabric_client::FabricClientHandle>>,
+            verified_kwg_mhvf: &VerifiedKwgMhvfSlot,
             pending_usage: &std::sync::Mutex<HashMap<String, VpnUserUsageDelta>>,
         ) {
+            #[cfg(target_os = "linux")]
+            if let Some(task) = self.kwg_advert_watcher.take() {
+                // Non-blocking abort (never await under `fabric_sync_lock`/`ingress`).
+                task.abort();
+            }
             if let Some(task) = self.usage_reporter.take() {
                 task.abort();
                 let _ = task.await;
@@ -1329,6 +1728,16 @@ mod runtime {
             if let Some(task) = self.netstack_mhvf_task.take() {
                 task.abort();
             }
+            if let Some(h) = self.kwg_mhvf_handle.take() {
+                h.stop().await;
+            }
+            self.kwg_mhvf_router = None;
+            self.kwg_mhvf_used_backbone = false;
+            self.last_auth_payload = None;
+            verified_kwg_mhvf
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             if let Some(h) = self.mhvf_handle.take() {
                 h.stop().await;
             }
@@ -1568,7 +1977,17 @@ mod runtime {
         /// Lock-free-read handle slot mirroring `ingress.fabric_client` for `IngressRouter`'s
         /// `DaemonFabricTransitDialer` hot path without ever touching the async `ingress` mutex.
         #[cfg(feature = "vpn-ingress")]
+        org_key: String,
+        #[cfg(feature = "vpn-ingress")]
         fabric_client_slot: Arc<std::sync::RwLock<Option<fabric_client::FabricClientHandle>>>,
+        /// Service-level verified `mh-kwg0` `MeshFlowServer` fast-lane endpoints shared
+        /// between `reconcile_fabric_bridge` and `DaemonFabricTransitDialer`.
+        #[cfg(feature = "vpn-ingress")]
+        verified_kwg_mhvf: VerifiedKwgMhvfSlot,
+        /// Wakes background `mh-kwg0` ingress/splice reconciliation immediately when a
+        /// live fast-lane dial fails and evicts its verified entry.
+        #[cfg(feature = "vpn-ingress")]
+        kwg_reconcile_notify: Arc<tokio::sync::Notify>,
         #[cfg(all(feature = "vpn-ingress", test))]
         fabric_config_override: std::sync::Mutex<Option<fabric_client::FabricClientConfig>>,
         #[cfg(test)]
@@ -2345,7 +2764,13 @@ mod runtime {
                 #[cfg(feature = "vpn-ingress")]
                 fabric_hard_exhausted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 #[cfg(feature = "vpn-ingress")]
+                org_key: cfg.org_runtime_key(),
+                #[cfg(feature = "vpn-ingress")]
                 fabric_client_slot: Arc::new(std::sync::RwLock::new(None)),
+                #[cfg(feature = "vpn-ingress")]
+                verified_kwg_mhvf: Arc::new(std::sync::RwLock::new(HashMap::new())),
+                #[cfg(feature = "vpn-ingress")]
+                kwg_reconcile_notify: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(all(feature = "vpn-ingress", test))]
                 fabric_config_override: std::sync::Mutex::new(None),
                 #[cfg(test)]
@@ -3231,7 +3656,12 @@ mod runtime {
                 let _fabric_sync = self.fabric_sync_lock.lock().await;
                 let mut ing = self.ingress.lock().await;
                 let prev_node_id = ing.active_node_id.clone();
-                ing.stop_all(&self.fabric_client_slot, &self.pending_usage).await;
+                ing.stop_all(
+                    &self.fabric_client_slot,
+                    &self.verified_kwg_mhvf,
+                    &self.pending_usage,
+                )
+                .await;
                 self.fabric_hard_exhausted
                     .store(false, std::sync::atomic::Ordering::Release);
                 if let Some(node_id) = prev_node_id {
@@ -4125,10 +4555,11 @@ mod runtime {
                         .hy2_auth_token
                         .clone()
                         .or_else(|| raw_token.as_ref().map(derive_hy2_auth_token));
-                    let authorized_entry_ips: HashSet<IpAddr> = entry
+                    let canonical_entry_ips: HashSet<IpAddr> = entry
                         .authorized_entry_ips
                         .iter()
                         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+                        .map(canonical_ip)
                         .collect();
 
                     let grant = UserVpnGrant {
@@ -4183,7 +4614,7 @@ mod runtime {
                         raw_token,
                         grant,
                         limits.clone(),
-                        authorized_entry_ips.clone(),
+                        canonical_entry_ips.clone(),
                     ));
                     let prev_hash = entry
                         .prev_token_sha256
@@ -4196,7 +4627,7 @@ mod runtime {
                             None,
                             prev_grant,
                             limits.clone(),
-                            authorized_entry_ips.clone(),
+                            canonical_entry_ips.clone(),
                         ));
                     }
                     if let Some(next_hash) = entry
@@ -4210,7 +4641,7 @@ mod runtime {
                             None,
                             next_grant,
                             limits,
-                            authorized_entry_ips,
+                            canonical_entry_ips,
                         ));
                     }
                 }
@@ -4233,9 +4664,12 @@ mod runtime {
                     self.auth_table.sync_server_clock(srv_ms);
                 }
                 // Atomic rev-fenced swap with per-account Xboard quotas/speed/device limits
-                // and per-user authorized Entry overlay IPs: wakes all active FlowRevokeWatch listeners immediately!
-                self.auth_table
-                    .replace_all_with_limits_and_entries(table_entries);
+                // and per-user authorized Entry overlay IPs: wakes all active FlowRevokeWatch
+                // listeners immediately! Fast-lane `100.126.x.y` peer expansion runs INSIDE
+                // `NodeAuthTable`'s serialization lock strictly over revision-accepted and
+                // preserved canonical Entry IPs so an in-flight full update can NEVER
+                // overwrite a newer watcher refresh or leak rejected stale rows (`P1-R3-2`, `P1-R3-3`).
+                self.commit_auth_table_entries_for_kwg(table_entries);
                 let core_routes: Vec<VpnCompiledTransitRoute> = payload
                     .transit_routes
                     .iter()
@@ -4523,7 +4957,12 @@ mod runtime {
             let mut ing = self.ingress.lock().await;
             if !payload.role.is_active() {
                 let prev_node_id = ing.active_node_id.clone();
-                ing.stop_all(&self.fabric_client_slot, &self.pending_usage).await;
+                ing.stop_all(
+                    &self.fabric_client_slot,
+                    &self.verified_kwg_mhvf,
+                    &self.pending_usage,
+                )
+                .await;
                 self.fabric_hard_exhausted
                     .store(false, std::sync::atomic::Ordering::Release);
                 let flush_node_id = prev_node_id.or_else(|| {
@@ -4567,6 +5006,20 @@ mod runtime {
             );
             let use_exit_telemetry = self.wants_exit_telemetry(payload.role);
             if ing.fingerprint.as_deref() == Some(fp.as_str()) && ing.has_any_active_server() {
+                ing.last_auth_payload = Some(payload.clone());
+                let desired_kwg_sa = resolve_kwg_mhvf_bind_target(
+                    overlay_ip.as_deref(),
+                    ing.mhvf_handle.as_ref().map(|h| h.local_addr()),
+                    ing.kwg_mhvf_used_backbone,
+                    active_local_kwg_ip(),
+                    &local_ips,
+                );
+                ing.reconcile_kwg_mhvf_listener(desired_kwg_sa, &self.auth_table)
+                    .await;
+                #[cfg(target_os = "linux")]
+                if ing.kwg_advert_watcher.is_none() {
+                    ing.kwg_advert_watcher = Some(self.spawn_kwg_ingress_watcher());
+                }
                 if use_exit_telemetry && ing.exit_telemetry.is_none() {
                     ing.exit_telemetry = Some(exit_telemetry::ExitTelemetryHandle::spawn(
                         self.server_url.clone(),
@@ -4589,7 +5042,12 @@ mod runtime {
             }
 
             let prev_node_id = ing.active_node_id.clone();
-            ing.stop_all(&self.fabric_client_slot, &self.pending_usage).await;
+            ing.stop_all(
+                &self.fabric_client_slot,
+                &self.verified_kwg_mhvf,
+                &self.pending_usage,
+            )
+            .await;
             let flush_node_id = prev_node_id.or_else(|| {
                 let id = payload.node_id.trim();
                 (!id.is_empty()).then(|| id.to_string())
@@ -4620,8 +5078,13 @@ mod runtime {
                 Arc::clone(&self.netstack_dialer) as Arc<dyn OverlayTcpDialer>
             ));
             router.set_fabric_transit_dialer(Some(Arc::new(DaemonFabricTransitDialer {
+                org_key: self.org_key.clone(),
                 client_slot: Arc::clone(&self.fabric_client_slot),
                 fabric_hard_exhausted: Arc::clone(&self.fabric_hard_exhausted),
+                verified_kwg_mhvf: Arc::clone(&self.verified_kwg_mhvf),
+                kwg_reconcile_notify: Arc::clone(&self.kwg_reconcile_notify),
+                #[cfg(test)]
+                kwg_endpoint_override: None,
             })));
 
             // 1. Bind plaintext `MHVF1` strictly on a local encrypted overlay/backbone IP
@@ -4731,7 +5194,19 @@ mod runtime {
                         used_backbone,
                         "vpn-ingress: MeshFlowServer (MHVF1) listening"
                     );
+                    let primary_mhvf_addr = h.local_addr();
                     ing.mhvf_handle = Some(h);
+                    ing.kwg_mhvf_router = Some(Arc::clone(&router));
+                    ing.kwg_mhvf_used_backbone = used_backbone;
+                    let desired_kwg_sa = resolve_kwg_mhvf_bind_target(
+                        overlay_ip.as_deref(),
+                        Some(primary_mhvf_addr),
+                        used_backbone,
+                        active_local_kwg_ip(),
+                        &local_ips,
+                    );
+                    ing.reconcile_kwg_mhvf_listener(desired_kwg_sa, &self.auth_table)
+                        .await;
                     #[cfg(feature = "overlay-netstack")]
                     if let Some(netstack_port) = advertised_port {
                         ing.netstack_mhvf_task = Some(spawn_netstack_mhvf_listener(
@@ -5068,6 +5543,11 @@ mod runtime {
             ing.fingerprint = Some(fp);
             if ing.has_any_active_server() {
                 ing.active_node_id = Some(payload.node_id.clone());
+                ing.last_auth_payload = Some(payload.clone());
+                #[cfg(target_os = "linux")]
+                if ing.kwg_advert_watcher.is_none() {
+                    ing.kwg_advert_watcher = Some(self.spawn_kwg_ingress_watcher());
+                }
                 let use_exit_telemetry = self.wants_exit_telemetry(payload.role);
                 if use_exit_telemetry {
                     ing.exit_telemetry = Some(exit_telemetry::ExitTelemetryHandle::spawn(
@@ -5141,6 +5621,160 @@ mod runtime {
                     );
                 }
             }
+        }
+
+        /// Atomically commit revision-fenced `table_entries` (carrying canonical Entry
+        /// overlay IPs) while resolving live `mh-kwg0` fast-lane peer IPs INSIDE
+        /// `NodeAuthTable`'s serialization lock so concurrent full updates and watcher
+        /// refreshes can NEVER overwrite each other (`P1-R3-2`, `P1-R3-3`).
+        #[cfg(feature = "vpn-ingress")]
+        #[allow(clippy::type_complexity)]
+        fn commit_auth_table_entries_with_resolver<F>(
+            &self,
+            table_entries: Vec<(
+                [u8; 32],
+                Option<[u8; 32]>,
+                UserVpnGrant,
+                UserQuotaLimits,
+                HashSet<IpAddr>,
+            )>,
+            kwg_resolver: F,
+        ) where
+            F: Fn(IpAddr) -> Option<IpAddr>,
+        {
+            self.auth_table
+                .replace_all_with_limits_and_expanded_entries(table_entries, |canonical| {
+                    expand_authorized_entry_ips_with_resolver(canonical, &kwg_resolver)
+                });
+        }
+
+        #[cfg(feature = "vpn-ingress")]
+        #[allow(clippy::type_complexity)]
+        fn commit_auth_table_entries_for_kwg(
+            &self,
+            table_entries: Vec<(
+                [u8; 32],
+                Option<[u8; 32]>,
+                UserVpnGrant,
+                UserQuotaLimits,
+                HashSet<IpAddr>,
+            )>,
+        ) {
+            #[cfg(target_os = "linux")]
+            if !self.org_key.is_empty() {
+                // Admit authenticated `mh-kwg0` source IPs (`100.126.x.y`) ONLY when
+                // `kwg_fastlane` confirms the collision-free peer mapping for an
+                // already-authorized Entry overlay IP, serialized inside `NodeAuthTable`'s
+                // write lock alongside canonical revision fencing (`P1-R3-2`, `P1-R3-3`).
+                let org_key = self.org_key.as_str();
+                self.commit_auth_table_entries_with_resolver(table_entries, |ip| {
+                    crate::kwg_fastlane::active_peer_endpoint(org_key, ip)
+                        .map(|(_, _, peer_kwg_ip)| peer_kwg_ip)
+                });
+                return;
+            }
+            self.auth_table
+                .replace_all_with_limits_and_entries(table_entries);
+        }
+
+        /// Recompute and atomically refresh per-user `authorized_entry_ips` on
+        /// `self.auth_table` from its revision-fenced canonical Entry overlay IPs plus
+        /// live `mh-kwg0` fast-lane peer mappings without touching grants/revocations
+        /// (`P1-R2-5`, `P1-R3-2`, `P1-R3-3`).
+        #[cfg(feature = "vpn-ingress")]
+        fn refresh_authorized_entry_ips_with_resolver<F>(&self, kwg_resolver: F) -> bool
+        where
+            F: Fn(IpAddr) -> Option<IpAddr>,
+        {
+            self.auth_table
+                .refresh_authorized_entry_ips_from_canonical(|canonical| {
+                    expand_authorized_entry_ips_with_resolver(canonical, &kwg_resolver)
+                })
+        }
+
+        #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+        fn refresh_authorized_entry_ips_for_kwg(&self) -> bool {
+            if self.org_key.is_empty() {
+                return false;
+            }
+            let org_key = self.org_key.as_str();
+            self.refresh_authorized_entry_ips_with_resolver(|ip| {
+                crate::kwg_fastlane::active_peer_endpoint(org_key, ip)
+                    .map(|(_, _, peer_kwg_ip)| peer_kwg_ip)
+            })
+        }
+
+        #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+        fn spawn_kwg_ingress_watcher(&self) -> tokio::task::JoinHandle<()> {
+            let weak_mgr = self.self_weak.clone();
+            let notify = Arc::clone(&self.kwg_reconcile_notify);
+            let mut advert_rx = crate::kwg_fastlane::advert_readiness();
+            let _ = advert_rx.borrow_and_update();
+            let mut peers_rx = crate::kwg_fastlane::active_peers_readiness();
+            let _ = peers_rx.borrow_and_update();
+            tokio::spawn(async move {
+                // Close any race window between `handle_node_auth_table` and watcher startup (`P1-R2-5`).
+                if let Some(mgr) = weak_mgr.upgrade()
+                    && !mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    mgr.refresh_authorized_entry_ips_for_kwg();
+                }
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = advert_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            let _ = advert_rx.borrow_and_update();
+                        }
+                        res = peers_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            let _ = peers_rx.borrow_and_update();
+                        }
+                        _ = notify.notified() => {}
+                    }
+                    let Some(mgr) = weak_mgr.upgrade() else {
+                        break;
+                    };
+                    if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    // Refresh Exit `authorized_entry_ips` BEFORE attaching/updating the companion
+                    // `mh-kwg0` listener so two-hop Entry->Exit flows (`allow_direct_exit == false`)
+                    // arriving over `100.126.x.y` are immediately admitted without waiting 6h (`P1-R2-5`).
+                    if mgr.refresh_authorized_entry_ips_for_kwg() {
+                        tracing::info!(
+                            "vpn-ingress: refreshed per-user authorized_entry_ips after mh-kwg0 fast-lane peer availability change"
+                        );
+                    }
+                    let _fabric_sync = mgr.fabric_sync_lock.lock().await;
+                    let local_ips = local_interface_ips();
+                    let overlay_ip = mgr.overlay_rx.borrow().self_ip.clone();
+                    let (existing_client, last_payload) = {
+                        let mut ing = mgr.ingress.lock().await;
+                        if !ing.has_any_active_server() {
+                            break;
+                        }
+                        let desired_kwg_sa = resolve_kwg_mhvf_bind_target(
+                            overlay_ip.as_deref(),
+                            ing.mhvf_handle.as_ref().map(|h| h.local_addr()),
+                            ing.kwg_mhvf_used_backbone,
+                            active_local_kwg_ip(),
+                            &local_ips,
+                        );
+                        ing.reconcile_kwg_mhvf_listener(desired_kwg_sa, &mgr.auth_table)
+                            .await;
+                        (ing.fabric_client.clone(), ing.last_auth_payload.clone())
+                    };
+                    if let Some(payload) = last_payload {
+                        mgr.reconcile_fabric_bridge(existing_client, &payload, &local_ips)
+                            .await;
+                    }
+                }
+            })
         }
 
         #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
@@ -5230,17 +5864,43 @@ mod runtime {
                 };
 
                 let overlay_kernel_routable = self.is_overlay_kernel_routable(local_ips);
-                let (policy, desired_routes) = {
-                    let exits = self.exit_endpoints.read();
-                    let policy = build_fabric_business_policy(payload, &exits);
-                    let routes = build_desired_fabric_routes(
-                        client.business_id(),
-                        payload,
-                        &exits,
-                        overlay_kernel_routable,
-                    );
-                    (policy, routes)
+                let exits_snapshot: HashMap<String, SocketAddr> =
+                    self.exit_endpoints.read().clone();
+                let verified_kwg_exits = if matches!(
+                    payload.role,
+                    VpnNodeRole::Entry | VpnNodeRole::Both
+                ) && !self.org_key.is_empty()
+                {
+                    let org_key = self.org_key.as_str();
+                    verify_kwg_mhvf_exits_with_resolver(
+                        &self.verified_kwg_mhvf,
+                        &exits_snapshot,
+                        &payload.node_id,
+                        KWG_MHVF_PROBE_TIMEOUT,
+                        KWG_MHVF_REPROBE_INTERVAL,
+                        |ip| {
+                            crate::kwg_fastlane::active_peer_endpoint(org_key, ip)
+                                .map(|(_ifname, local_kwg_ip, peer_kwg_ip)| {
+                                    (local_kwg_ip, peer_kwg_ip)
+                                })
+                        },
+                    )
+                    .await
+                } else {
+                    self.verified_kwg_mhvf
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    HashSet::new()
                 };
+                let policy = build_fabric_business_policy(payload, &exits_snapshot);
+                let desired_routes = build_desired_fabric_routes(
+                    client.business_id(),
+                    payload,
+                    &exits_snapshot,
+                    overlay_kernel_routable,
+                    &verified_kwg_exits,
+                );
                 client.set_policy(policy).await;
                 if let Err(e) = client.ensure_registered().await {
                     tracing::debug!(
@@ -12708,6 +13368,60 @@ mod runtime {
     }
 
     #[cfg(feature = "vpn-ingress")]
+    fn active_local_kwg_ip() -> Option<IpAddr> {
+        crate::kwg_fastlane::advert_readiness()
+            .borrow()
+            .as_ref()
+            .and_then(|adv| adv.ip.trim().parse::<Ipv4Addr>().ok())
+            .map(IpAddr::V4)
+    }
+
+    /// Resolve the optional companion `MeshFlowServer` bind address on the local
+    /// `mh-kwg0` fast-lane IP (`100.126.<c>.<d>:<primary_port>`).
+    ///
+    /// Returns `Some` ONLY when:
+    /// - the primary `MeshFlowServer` is bound on a real kernel overlay/backbone IP (`used_backbone`),
+    /// - `overlay_ip` derives a deterministic `100.126.x.y` fast-lane IPv4,
+    /// - `mh-kwg0` is actively advertised by this daemon with that exact `100.126.x.y` IP,
+    /// - `local_ips` confirms that IP is currently assigned on a local kernel interface, and
+    /// - it does not duplicate `primary_mhvf_addr`'s IP.
+    #[cfg(feature = "vpn-ingress")]
+    fn resolve_kwg_mhvf_bind_target(
+        overlay_ip: Option<&str>,
+        primary_mhvf_addr: Option<SocketAddr>,
+        used_backbone: bool,
+        active_kwg_local_ip: Option<IpAddr>,
+        local_ips: &HashSet<IpAddr>,
+    ) -> Option<SocketAddr> {
+        if !used_backbone {
+            return None;
+        }
+        let primary_sa = primary_mhvf_addr?;
+        if primary_sa.port() == 0 {
+            return None;
+        }
+        let ov_v4 = match overlay_ip
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .map(canonical_ip)?
+        {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(_) => return None,
+        };
+        let derived_kwg = IpAddr::V4(derive_kwg_ipv4(ov_v4)?);
+        let active_kwg = canonical_ip(active_kwg_local_ip?);
+        if active_kwg != derived_kwg {
+            return None;
+        }
+        if !local_ips.contains(&derived_kwg) {
+            return None;
+        }
+        if canonical_ip(primary_sa.ip()) == derived_kwg {
+            return None;
+        }
+        Some(SocketAddr::new(derived_kwg, primary_sa.port()))
+    }
+
+    #[cfg(feature = "vpn-ingress")]
     const FABRIC_MANAGED_ROUTE_PREFIXES: &[&str] = &["mh-exit-", "mh-hop-"];
 
     #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
@@ -12738,7 +13452,28 @@ mod runtime {
         payload: &VpnNodeAuthTablePayload,
         exit_endpoints: &HashMap<String, SocketAddr>,
         overlay_kernel_routable: bool,
+        verified_kwg_exits: &HashSet<SocketAddr>,
     ) -> Vec<fabric_client::RegisterRouteRequest> {
+        build_desired_fabric_routes_with_kwg_filter(
+            business_id,
+            payload,
+            exit_endpoints,
+            overlay_kernel_routable,
+            |addr| is_mesh_overlay_ip(addr.ip()) && verified_kwg_exits.contains(&addr),
+        )
+    }
+
+    #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+    fn build_desired_fabric_routes_with_kwg_filter<F>(
+        business_id: &str,
+        payload: &VpnNodeAuthTablePayload,
+        exit_endpoints: &HashMap<String, SocketAddr>,
+        overlay_kernel_routable: bool,
+        is_kwg_fastlane_verified: F,
+    ) -> Vec<fabric_client::RegisterRouteRequest>
+    where
+        F: Fn(SocketAddr) -> bool,
+    {
         if !matches!(payload.role, VpnNodeRole::Entry | VpnNodeRole::Both) {
             return Vec::new();
         }
@@ -12752,10 +13487,23 @@ mod runtime {
             if exit_id == &payload.node_id {
                 continue;
             }
+            let canon_addr = SocketAddr::new(canonical_ip(addr.ip()), addr.port());
+            // Skip redundant `mh-exit-*` loopback-to-`100.65.x.y` (`meshharbor0` userspace
+            // `boringtun`) splice routes ONLY when `MeshFlowServer` service-level reachability
+            // on the exit's `mh-kwg0` fast-lane `100.126.x.y:<port>` listener is verified;
+            // retain the working `mh-exit-*` splice path whenever fast-lane service reachability
+            // is unverified or absent (including older exits and personal/residential exits).
+            if is_mesh_overlay_ip(canon_addr.ip()) && is_kwg_fastlane_verified(canon_addr) {
+                tracing::debug!(
+                    exit_id = %exit_id,
+                    target = %canon_addr,
+                    "vpn-fabric: skipping redundant mh-exit splice route for service-verified mh-kwg0 fast-lane exit"
+                );
+                continue;
+            }
             if !is_target_kernel_routable_for_fabric(addr, overlay_kernel_routable) {
                 continue;
             }
-            let canon_addr = SocketAddr::new(canonical_ip(addr.ip()), addr.port());
             if !seen_targets.insert(canon_addr) {
                 continue;
             }
@@ -16776,6 +17524,923 @@ mod runtime {
             stop_tx.send_replace(true);
             let _ = uds_task.await;
             echo_task.abort();
+        }
+
+        #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+        #[test]
+        fn build_desired_fabric_routes_skips_mh_exit_when_kwg_fastlane_serves_exit() {
+            let payload = VpnNodeAuthTablePayload {
+                tenant_id: "tid-kwg".into(),
+                node_id: "entry-gz".into(),
+                role: VpnNodeRole::Entry,
+                revision: 7,
+                generated_at_ms: 1_700_000_000_000,
+                entries: vec![],
+                node_secret_config: None,
+                transit_routes: vec![],
+                transit_relay_ips: vec![],
+                carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
+                carrier_hard_remaining_bytes: None,
+                carrier_hard_exhausted: false,
+                carrier_period_uplink_bytes: 0,
+                carrier_period_downlink_bytes: 0,
+            };
+            let kwg_exit_addr: SocketAddr = "100.65.0.10:18443".parse().unwrap();
+            let kwg_unverified_port_addr: SocketAddr = "100.65.0.10:58102".parse().unwrap();
+            let personal_exit_addr: SocketAddr = "100.65.0.20:18443".parse().unwrap();
+            let mut exits = HashMap::new();
+            exits.insert("exit-hk-kwg".into(), kwg_exit_addr);
+            exits.insert("exit-hk-other-port".into(), kwg_unverified_port_addr);
+            exits.insert("exit-home-personal".into(), personal_exit_addr);
+
+            let mut verified = HashSet::new();
+            verified.insert(kwg_exit_addr);
+            let desired = build_desired_fabric_routes(
+                "meshharbord",
+                &payload,
+                &exits,
+                true,
+                &verified,
+            );
+            assert_eq!(
+                desired.len(),
+                2,
+                "only the exact service-verified SocketAddr may skip mh-exit splice; unverified ports and personal exits must be retained"
+            );
+            let targets: HashSet<&str> = desired.iter().map(|r| r.target_addr.as_str()).collect();
+            assert!(!targets.contains(&kwg_exit_addr.to_string().as_str()));
+            assert!(targets.contains(&kwg_unverified_port_addr.to_string().as_str()));
+            assert!(targets.contains(&personal_exit_addr.to_string().as_str()));
+        }
+
+        #[cfg(feature = "vpn-ingress")]
+        #[test]
+        fn resolve_kwg_mhvf_bind_target_requires_active_local_kwg_and_backbone_listener() {
+            let ov_ip: IpAddr = "100.65.12.34".parse().unwrap();
+            let kwg_ip: IpAddr = "100.126.12.34".parse().unwrap();
+            let primary = SocketAddr::new(ov_ip, 18443);
+            let mut local_ips = HashSet::from([ov_ip, kwg_ip]);
+
+            // Active mh-kwg0 matching derived 100.126.12.34 + backbone listener -> binds companion.
+            assert_eq!(
+                resolve_kwg_mhvf_bind_target(
+                    Some("100.65.12.34"),
+                    Some(primary),
+                    true,
+                    Some(kwg_ip),
+                    &local_ips,
+                ),
+                Some(SocketAddr::new(kwg_ip, 18443))
+            );
+            // Loopback-only primary listener (netstack / failed backbone bind) -> None.
+            assert_eq!(
+                resolve_kwg_mhvf_bind_target(
+                    Some("100.65.12.34"),
+                    Some(SocketAddr::from(([127, 0, 0, 1], 18443))),
+                    false,
+                    Some(kwg_ip),
+                    &local_ips,
+                ),
+                None
+            );
+            // No active mh-kwg0 advert -> None.
+            assert_eq!(
+                resolve_kwg_mhvf_bind_target(
+                    Some("100.65.12.34"),
+                    Some(primary),
+                    true,
+                    None,
+                    &local_ips,
+                ),
+                None
+            );
+            // Mismatched mh-kwg0 advert IP -> None.
+            assert_eq!(
+                resolve_kwg_mhvf_bind_target(
+                    Some("100.65.12.34"),
+                    Some(primary),
+                    true,
+                    Some("100.126.99.99".parse().unwrap()),
+                    &local_ips,
+                ),
+                None
+            );
+            // Missing from kernel local_ips -> None.
+            local_ips.remove(&kwg_ip);
+            assert_eq!(
+                resolve_kwg_mhvf_bind_target(
+                    Some("100.65.12.34"),
+                    Some(primary),
+                    true,
+                    Some(kwg_ip),
+                    &local_ips,
+                ),
+                None
+            );
+        }
+
+        #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+        #[tokio::test]
+        async fn kwg_fastlane_retains_mh_exit_splice_until_mesh_flow_server_verified_reachable() {
+            // 1. Reserve a closed TCP port (listener dropped immediately -> guaranteed ECONNREFUSED).
+            let closed_port = {
+                let tmp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tmp.local_addr().unwrap().port()
+            };
+            // 2. Start a non-MHVF dummy TCP listener that accepts and immediately closes with
+            //    non-MHVF bytes to prove plain TCP accept alone is NOT enough.
+            let dummy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dummy_port = dummy_listener.local_addr().unwrap().port();
+            let dummy_task = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                while let Ok((mut s, _)) = dummy_listener.accept().await {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                }
+            });
+            // 3. Start a real MeshFlowServer on a loopback port representing an operational
+            //    fast-lane `100.126.x.y:<port>` listener.
+            let exit_auth = NodeAuthTable::new();
+            let exit_router = IngressRouter::new(
+                IngressNodeRole::Exit {
+                    node_id: "exit-verified".into(),
+                },
+                Arc::new(meshharbor_vpn_core::NoopSocketBinder),
+                vec!["1.1.1.1:53".into()],
+            );
+            let live_mhvf = MeshFlowServer::start(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                Arc::clone(&exit_auth),
+                Arc::clone(&exit_router),
+            )
+            .await
+            .unwrap();
+            let live_port = live_mhvf.local_addr().port();
+
+            let payload = VpnNodeAuthTablePayload {
+                tenant_id: "tid-p1-1".into(),
+                node_id: "entry-gz".into(),
+                role: VpnNodeRole::Entry,
+                revision: 11,
+                generated_at_ms: 1_700_000_000_000,
+                entries: vec![],
+                node_secret_config: None,
+                transit_routes: vec![],
+                transit_relay_ips: vec![],
+                carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
+                carrier_hard_remaining_bytes: None,
+                carrier_hard_exhausted: false,
+                carrier_period_uplink_bytes: 0,
+                carrier_period_downlink_bytes: 0,
+            };
+
+            let closed_exit_overlay =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 65, 0, 10)), closed_port);
+            let dummy_exit_overlay =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 65, 0, 11)), dummy_port);
+            let live_exit_overlay =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 65, 0, 12)), live_port);
+            let personal_exit_overlay =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 65, 0, 13)), live_port);
+
+            let mut exits = HashMap::new();
+            exits.insert("exit-closed".into(), closed_exit_overlay);
+            exits.insert("exit-non-mhvf".into(), dummy_exit_overlay);
+            exits.insert("exit-live-mhvf".into(), live_exit_overlay);
+            exits.insert("exit-personal-no-kwg".into(), personal_exit_overlay);
+
+            let verified_slot: VerifiedKwgMhvfSlot = Arc::new(std::sync::RwLock::new(HashMap::new()));
+            let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let resolver = move |ip: IpAddr| {
+                // First 3 exits have an active L3 fast-lane peer; the personal exit does not.
+                if ip == personal_exit_overlay.ip() {
+                    None
+                } else {
+                    Some((loopback, loopback))
+                }
+            };
+
+            let verified_exits = verify_kwg_mhvf_exits_with_resolver(
+                &verified_slot,
+                &exits,
+                &payload.node_id,
+                Duration::from_millis(500),
+                Duration::from_secs(30),
+                &resolver,
+            )
+            .await;
+
+            assert!(
+                !verified_exits.contains(&closed_exit_overlay),
+                "closed fast-lane port must NOT be treated as verified"
+            );
+            assert!(
+                !verified_exits.contains(&dummy_exit_overlay),
+                "non-MHVF TCP listener must NOT be treated as verified MeshFlowServer"
+            );
+            assert!(
+                verified_exits.contains(&live_exit_overlay),
+                "operational MeshFlowServer must be verified reachable"
+            );
+            assert!(
+                !verified_exits.contains(&personal_exit_overlay),
+                "non-fast-lane personal exit must stay unverified"
+            );
+
+            let desired = build_desired_fabric_routes(
+                "meshharbord",
+                &payload,
+                &exits,
+                true,
+                &verified_exits,
+            );
+            let desired_nodes: HashSet<&str> =
+                desired.iter().map(|r| r.target_node_id.as_str()).collect();
+            assert!(
+                desired_nodes.contains("exit-closed"),
+                "mh-exit splice MUST be retained when MeshFlowServer is not listening on fast-lane address"
+            );
+            assert!(
+                desired_nodes.contains("exit-non-mhvf"),
+                "mh-exit splice MUST be retained when fast-lane port is not a verified MeshFlowServer"
+            );
+            assert!(
+                desired_nodes.contains("exit-personal-no-kwg"),
+                "mh-exit splice MUST be retained for non-fast-lane exits"
+            );
+            assert!(
+                !desired_nodes.contains("exit-live-mhvf"),
+                "mh-exit splice may be suppressed ONLY once MeshFlowServer fast-lane reachability is verified"
+            );
+
+            // 4. Verify DaemonFabricTransitDialer:
+            //    - Skips fast-lane dial for unverified exits (returns Ok(None) with no fabricd route),
+            //    - Dials verified fast-lane listener cleanly,
+            //    - Immediately evicts verified entry & notifies reconcile when fast-lane listener stops.
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let dialer = DaemonFabricTransitDialer {
+                org_key: "org-test".into(),
+                client_slot: Arc::new(std::sync::RwLock::new(None)),
+                fabric_hard_exhausted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                verified_kwg_mhvf: Arc::clone(&verified_slot),
+                kwg_reconcile_notify: Arc::clone(&notify),
+                kwg_endpoint_override: Some(Arc::new(resolver)),
+            };
+
+            assert!(
+                dialer
+                    .dial_fabric_tcp(closed_exit_overlay, Duration::from_millis(400))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "unverified fast-lane exit must skip fast-lane dial cleanly"
+            );
+            let stream = dialer
+                .dial_fabric_tcp(live_exit_overlay, Duration::from_millis(500))
+                .await
+                .unwrap();
+            assert!(
+                stream.is_some(),
+                "verified fast-lane exit must dial operational MeshFlowServer listener"
+            );
+            drop(stream);
+
+            // Stop MeshFlowServer -> next dial fails, evicts verified entry, wakes reconcile,
+            // and re-verification restores the `mh-exit-*` splice route!
+            live_mhvf.stop().await;
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            assert!(
+                dialer
+                    .dial_fabric_tcp(live_exit_overlay, Duration::from_millis(500))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            tokio::time::timeout(Duration::from_secs(1), notified)
+                .await
+                .expect("fast-lane dial failure must notify fabric reconcile to restore mh-exit splice");
+            assert!(
+                !verified_slot.read().unwrap().contains_key(&live_exit_overlay),
+                "failed fast-lane dial must immediately evict verified endpoint"
+            );
+
+            let rechecked = verify_kwg_mhvf_exits_with_resolver(
+                &verified_slot,
+                &exits,
+                &payload.node_id,
+                Duration::from_millis(500),
+                Duration::from_secs(30),
+                &resolver,
+            )
+            .await;
+            assert!(!rechecked.contains(&live_exit_overlay));
+            let restored = build_desired_fabric_routes(
+                "meshharbord",
+                &payload,
+                &exits,
+                true,
+                &rechecked,
+            );
+            assert!(
+                restored.iter().any(|r| r.target_node_id == "exit-live-mhvf"),
+                "stopping fast-lane MeshFlowServer must restore mh-exit splice route"
+            );
+
+            dummy_task.abort();
+        }
+
+        #[cfg(all(feature = "vpn-ingress", target_os = "linux"))]
+        #[tokio::test]
+        async fn p1_r2_4_chain_forwarding_stays_on_canonical_overlay_while_entry_exit_uses_verified_fastlane() {
+            use meshharbor_vpn_core::flow_proto::NodeAuthTable;
+            use meshharbor_vpn_core::ingress::flow_server::MeshFlowServer;
+            use meshharbor_vpn_core::ingress::{IngressNodeRole, IngressRouter};
+            use meshharbor_vpn_core::types::{FabricTransitDialer, NoopSocketBinder};
+
+            let exit_auth = Arc::new(NodeAuthTable::new());
+            let exit_router = IngressRouter::new(
+                IngressNodeRole::Exit {
+                    node_id: "exit-hk-chain".into(),
+                },
+                Arc::new(NoopSocketBinder),
+                vec!["1.1.1.1:53".into()],
+            );
+            let live_fastlane_mhvf = MeshFlowServer::start(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                Arc::clone(&exit_auth),
+                Arc::clone(&exit_router),
+            )
+            .await
+            .unwrap();
+            let flow_port = live_fastlane_mhvf.local_addr().port();
+
+            let exit_overlay = SocketAddr::new("100.65.40.20".parse().unwrap(), flow_port);
+            let local_fastlane_ip: IpAddr = "127.0.0.1".parse().unwrap();
+            let peer_fastlane_ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+            let verified_slot: VerifiedKwgMhvfSlot =
+                Arc::new(std::sync::RwLock::new(HashMap::new()));
+            let mut exits = HashMap::new();
+            exits.insert("exit-hk-chain".into(), exit_overlay);
+
+            let resolver = move |ip: IpAddr| -> Option<(IpAddr, IpAddr)> {
+                (ip == exit_overlay.ip()).then_some((local_fastlane_ip, peer_fastlane_ip))
+            };
+            let verified_exits = verify_kwg_mhvf_exits_with_resolver(
+                &verified_slot,
+                &exits,
+                "entry-gz",
+                Duration::from_millis(500),
+                Duration::from_secs(30),
+                &resolver,
+            )
+            .await;
+            assert!(
+                verified_exits.contains(&exit_overlay),
+                "exit must be service-verified on mh-kwg0 fast-lane"
+            );
+
+            // 1. Even when `exit-hk-chain` is a verified fast-lane exit (`mh-exit-*` suppressed),
+            //    a compiled multihop chain targeting `exit_overlay` MUST retain its canonical
+            //    `mh-hop-*` splice route to `100.65.40.20`!
+            let payload = VpnNodeAuthTablePayload {
+                tenant_id: "tid-chain".into(),
+                node_id: "entry-gz".into(),
+                role: VpnNodeRole::Entry,
+                revision: 9,
+                generated_at_ms: 1_700_000_000_000,
+                entries: vec![],
+                node_secret_config: None,
+                transit_routes: vec![
+                    meshharbor_remote_control::models::VpnCompiledTransitRoute {
+                        route_id: "rt-chain-1".into(),
+                        policy_rev: 3,
+                        exit_node_id: "exit-hk-chain".into(),
+                        hop_index: 0,
+                        hop_node_id: "entry-gz".into(),
+                        expected_prev_overlay_ip: None,
+                        next_node_id: "exit-hk-chain".into(),
+                        next_overlay_addr: Some(exit_overlay.to_string()),
+                        is_final_exit: false,
+                    },
+                ],
+                transit_relay_ips: vec![],
+                carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
+                carrier_hard_remaining_bytes: None,
+                carrier_hard_exhausted: false,
+                carrier_period_uplink_bytes: 0,
+                carrier_period_downlink_bytes: 0,
+            };
+            let desired = build_desired_fabric_routes(
+                "meshharbord",
+                &payload,
+                &exits,
+                true,
+                &verified_exits,
+            );
+            assert!(
+                desired.iter().all(|r| !r.route_id.starts_with("mh-exit-")),
+                "ordinary single-hop mh-exit splice is suppressed for verified fast-lane exit"
+            );
+            assert!(
+                desired.iter().any(|r| {
+                    r.route_id.starts_with("mh-hop-") && r.target_addr == exit_overlay.to_string()
+                }),
+                "P1-R2-4: compiled multihop chain hop must retain canonical overlay mh-hop splice route"
+            );
+
+            // 2. Compare ordinary Entry->Exit transit vs compiled multihop chain forwarding
+            //    for the EXACT SAME verified fast-lane target `exit_overlay`:
+            let hard_exhausted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let dialer = DaemonFabricTransitDialer {
+                org_key: "org-test".into(),
+                client_slot: Arc::new(std::sync::RwLock::new(None)),
+                fabric_hard_exhausted: Arc::clone(&hard_exhausted),
+                verified_kwg_mhvf: Arc::clone(&verified_slot),
+                kwg_reconcile_notify: Arc::new(tokio::sync::Notify::new()),
+                kwg_endpoint_override: Some(Arc::new(resolver)),
+            };
+
+            // Chain forwarding (`ChainTcp`/`ChainUdp`) MUST NOT substitute `100.126.x.y`
+            // fast-lane dialing (returns `Ok(None)` -> caller dials canonical `100.65.x.y`
+            // overlay / `mh-hop-*` splice so `expected_prev_overlay_ip` stays exact)!
+            assert!(
+                dialer
+                    .dial_fabric_chain_tcp(exit_overlay, Duration::from_millis(500))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "P1-R2-4: multihop chain forwarding MUST NOT dial mh-kwg0 fast-lane 100.126.x.y"
+            );
+
+            // Ordinary Entry->Exit transit STILL uses verified `mh-kwg0` fast-lane!
+            let fastlane_stream = dialer
+                .dial_fabric_tcp(exit_overlay, Duration::from_millis(500))
+                .await
+                .unwrap();
+            assert!(
+                fastlane_stream.is_some(),
+                "P1-R2-4: ordinary Entry->Exit transit must continue using verified fast-lane"
+            );
+            drop(fastlane_stream);
+
+            // Hard-exhausted carrier breaker still fails closed on chain forwarding too!
+            hard_exhausted.store(true, std::sync::atomic::Ordering::Release);
+            assert!(
+                dialer
+                    .dial_fabric_chain_tcp(exit_overlay, Duration::from_millis(500))
+                    .await
+                    .is_err(),
+                "hard-exhausted carrier quota must still fail closed on chain forwarding"
+            );
+
+            live_fastlane_mhvf.stop().await;
+        }
+
+        #[cfg(feature = "vpn-ingress")]
+        #[tokio::test]
+        async fn p1_r2_5_late_fastlane_peer_activation_refreshes_authorized_entry_ips_immediately() {
+            use meshharbor_vpn_core::flow_proto::{MhvfStatus, hash_user_token};
+
+            let cfg = crate::config::test_fixture();
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, ov_rx, None);
+
+            let raw_token = [0x42u8; 32];
+            let token_hash = hash_user_token(&raw_token);
+            let canonical_entry_ip: IpAddr = "100.65.10.5".parse().unwrap();
+            let fastlane_entry_ip: IpAddr = "100.126.10.5".parse().unwrap();
+
+            // 1. Auth-table arrives BEFORE the Entry's `mh-kwg0` fast-lane peer is active.
+            let payload = VpnNodeAuthTablePayload {
+                tenant_id: "tid-p1-r2-5".into(),
+                node_id: "exit-hk-1".into(),
+                role: VpnNodeRole::Exit,
+                revision: 1,
+                generated_at_ms: 1_700_000_000_000,
+                entries: vec![VpnNodeAuthEntry {
+                    user_id: "alice".into(),
+                    token_sha256: hex::encode(token_hash),
+                    prev_token_sha256: None,
+                    next_token_sha256: None,
+                    allowed_exit_ids: vec!["exit-hk-1".into(), "exit-revoked".into()],
+                    allowed_exit_ips: vec![],
+                    allowed_exit_addrs: vec![],
+                    allow_direct_exit: false,
+                    vless_uuid_hex: None,
+                    prev_vless_uuid_hex: None,
+                    next_vless_uuid_hex: None,
+                    hy2_auth_token: None,
+                    prev_hy2_auth_token: None,
+                    next_hy2_auth_token: None,
+                    ss2022_user_psk_hex: None,
+                    prev_ss2022_user_psk_hex: None,
+                    next_ss2022_user_psk_hex: None,
+                    authorized_entry_ips: vec![canonical_entry_ip.to_string()],
+                    relay_token_hex: None,
+                    credential_rev: 1,
+                    expires_at_ms: 0,
+                    is_admin: false,
+                    speed_limit_mbps: None,
+                    remaining_quota_bytes: None,
+                    device_limit: None,
+                    max_concurrent_flows: None,
+                    suspended: false,
+                    quota_exceeded: false,
+                    account_expires_at_ms: None,
+                }],
+                node_secret_config: None,
+                transit_routes: vec![],
+                transit_relay_ips: vec![],
+                carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
+                carrier_hard_remaining_bytes: None,
+                carrier_hard_exhausted: false,
+                carrier_period_uplink_bytes: 0,
+                carrier_period_downlink_bytes: 0,
+            };
+            let _ = mgr.handle_node_auth_table(payload).await;
+
+            // Before fast-lane activation: canonical `100.65.10.5` is authorized, `100.126.10.5` is NOT.
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, canonical_entry_ip),
+                Some(true)
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip),
+                Some(false)
+            );
+            // With `allow_direct_exit == false`, `MeshFlowServer` sets `require_direct = !from_authorized_entry`.
+            let from_entry_before = mgr
+                .auth_table
+                .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip)
+                .unwrap();
+            assert_eq!(
+                mgr.auth_table
+                    .authenticate_mhvf(&raw_token, 1, Some("exit-hk-1"), !from_entry_before)
+                    .err(),
+                Some(MhvfStatus::Unauthorized)
+            );
+
+            // Revoke a separate exit grant in the meantime to prove fast-lane refresh never resurrects it.
+            mgr.auth_table.revoke_user_exit("alice", "exit-revoked");
+
+            // 2. Late fast-lane peer activation (`100.65.10.5 -> 100.126.10.5`):
+            //    refresh immediately admits `100.126.10.5` WITHOUT waiting for the 6h auth-table push!
+            assert!(
+                mgr.refresh_authorized_entry_ips_with_resolver(|ip| {
+                    (ip == canonical_entry_ip).then_some(fastlane_entry_ip)
+                }),
+                "P1-R2-5: late fast-lane peer activation must refresh authorized_entry_ips immediately"
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip),
+                Some(true),
+                "P1-R2-5: entry 100.126.x.y source IP must be immediately admitted"
+            );
+            let from_entry_after = mgr
+                .auth_table
+                .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip)
+                .unwrap();
+            assert!(from_entry_after);
+            assert!(
+                mgr.auth_table
+                    .authenticate_mhvf(&raw_token, 1, Some("exit-hk-1"), !from_entry_after)
+                    .is_ok(),
+                "P1-R2-5: allow_direct_exit=false user must authenticate over 100.126.x.y immediately"
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .authenticate_mhvf(&raw_token, 1, Some("exit-revoked"), false)
+                    .err(),
+                Some(MhvfStatus::ExitDenied),
+                "fast-lane authorized_entry_ips refresh must never resurrect revoked exit grants"
+            );
+            // Idempotent re-run is a no-op (`false`).
+            assert!(!mgr.refresh_authorized_entry_ips_with_resolver(|ip| {
+                (ip == canonical_entry_ip).then_some(fastlane_entry_ip)
+            }));
+
+            // 3. Peer deactivation immediately withdraws `100.126.10.5` while retaining `100.65.10.5`.
+            assert!(mgr.refresh_authorized_entry_ips_with_resolver(|_| None));
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip),
+                Some(false)
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, canonical_entry_ip),
+                Some(true)
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[cfg(feature = "vpn-ingress")]
+        #[tokio::test]
+        async fn p1_r3_2_interleaved_full_auth_update_never_overwrites_late_fastlane_peer_activation()
+        {
+            use meshharbor_vpn_core::flow_proto::hash_user_token;
+            use std::sync::{Arc, RwLock};
+
+            let cfg = crate::config::test_fixture();
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, ov_rx, None);
+
+            let raw_token = [0x51u8; 32];
+            let token_hash = hash_user_token(&raw_token);
+            let canonical_entry_ip: IpAddr = "100.65.10.5".parse().unwrap();
+            let fastlane_entry_ip: IpAddr = "100.126.10.5".parse().unwrap();
+            let make_entries = |cred_rev: u64| {
+                vec![(
+                    token_hash,
+                    None,
+                    UserVpnGrant {
+                        user_id: "alice".into(),
+                        credential_rev: cred_rev,
+                        allowed_exit_ids: ["exit-hk-1".to_string()].into_iter().collect(),
+                        allow_direct_exit: false,
+                        expires_at_ms: 0,
+                        vless_uuid: None,
+                        ss2022_user_psk: None,
+                        hy2_auth_token: None,
+                    },
+                    UserQuotaLimits::default(),
+                    [canonical_entry_ip].into_iter().collect::<HashSet<IpAddr>>(),
+                )]
+            };
+
+            // Shared live `kwg_fastlane` peer map (starts inactive).
+            let live_peer: Arc<RwLock<Option<IpAddr>>> = Arc::new(RwLock::new(None));
+
+            // 1. Initial full update commits BEFORE peer activation.
+            mgr.commit_auth_table_entries_with_resolver(make_entries(1), |ip| {
+                (ip == canonical_entry_ip)
+                    .then(|| *live_peer.read().unwrap())
+                    .flatten()
+            });
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip),
+                Some(false)
+            );
+
+            // 2. Interleaving A (exact Codex R3 counterexample):
+            //    A full auth update's canonical entries are parsed BEFORE peer activation;
+            //    then the peer activates and the watcher refreshes the table; THEN the
+            //    in-flight full update commits -> because resolution is serialized inside
+            //    `NodeAuthTable`'s lock, it resolves the live peer and NEVER overwrites
+            //    the watcher refresh with a stale pre-activation snapshot!
+            let pre_activation_entries = make_entries(2);
+            *live_peer.write().unwrap() = Some(fastlane_entry_ip);
+            assert!(mgr.refresh_authorized_entry_ips_with_resolver(|ip| {
+                (ip == canonical_entry_ip)
+                    .then(|| *live_peer.read().unwrap())
+                    .flatten()
+            }));
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip),
+                Some(true)
+            );
+            mgr.commit_auth_table_entries_with_resolver(pre_activation_entries, |ip| {
+                (ip == canonical_entry_ip)
+                    .then(|| *live_peer.read().unwrap())
+                    .flatten()
+            });
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip),
+                Some(true),
+                "P1-R3-2: delayed full auth update MUST NOT overwrite live fast-lane peer IP"
+            );
+
+            // 3. Interleaving B (concurrent lock contention):
+            //    Reset peer inactive; Thread 1 enters full commit (reads `None` inside lock)
+            //    and pauses while holding `NodeAuthTable`'s write lock; peer activates and
+            //    Thread 2 runs watcher refresh -> Thread 2 blocks on the SAME lock until
+            //    Thread 1 finishes, then commits `{canonical, fastlane}` strictly AFTER!
+            *live_peer.write().unwrap() = None;
+            assert!(mgr.refresh_authorized_entry_ips_with_resolver(|_| None));
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip),
+                Some(false)
+            );
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let mgr_t1 = Arc::clone(&mgr);
+            let live_peer_t1 = Arc::clone(&live_peer);
+            let entries_t1 = make_entries(3);
+            let t1 = std::thread::spawn(move || {
+                mgr_t1.commit_auth_table_entries_with_resolver(entries_t1, |ip| {
+                    let res = (ip == canonical_entry_ip)
+                        .then(|| *live_peer_t1.read().unwrap())
+                        .flatten();
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    res
+                });
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Thread 1 must acquire write lock and run resolver");
+
+            // Peer activates while Thread 1 holds the write lock with pre-activation `None`.
+            *live_peer.write().unwrap() = Some(fastlane_entry_ip);
+            let (refresh_done_tx, refresh_done_rx) = std::sync::mpsc::channel::<bool>();
+            let mgr_t2 = Arc::clone(&mgr);
+            let live_peer_t2 = Arc::clone(&live_peer);
+            let t2 = std::thread::spawn(move || {
+                let changed = mgr_t2.refresh_authorized_entry_ips_with_resolver(|ip| {
+                    (ip == canonical_entry_ip)
+                        .then(|| *live_peer_t2.read().unwrap())
+                        .flatten()
+                });
+                let _ = refresh_done_tx.send(changed);
+            });
+
+            // Thread 2 MUST be serialized behind Thread 1 (cannot finish while Thread 1 holds lock).
+            assert!(
+                refresh_done_rx
+                    .recv_timeout(Duration::from_millis(40))
+                    .is_err(),
+                "P1-R3-2: watcher refresh must serialize on the same lock as full auth commit"
+            );
+
+            // Release Thread 1 -> Thread 1 finishes committing `{A}`, Thread 2 immediately
+            // acquires lock and publishes `{A, A_kwg}`!
+            release_tx.send(()).unwrap();
+            t1.join().unwrap();
+            let changed = refresh_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Thread 2 must complete once Thread 1 releases lock");
+            t2.join().unwrap();
+            assert!(changed);
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, canonical_entry_ip),
+                Some(true)
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token, fastlane_entry_ip),
+                Some(true),
+                "P1-R3-2: final table must retain fast-lane peer IP after concurrent commit + activation"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[cfg(feature = "vpn-ingress")]
+        #[tokio::test]
+        async fn p1_r3_3_stale_credential_revision_never_pollutes_canonical_ips_on_late_fastlane_refresh()
+        {
+            use meshharbor_vpn_core::flow_proto::hash_user_token;
+
+            let cfg = crate::config::test_fixture();
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, ov_rx, None);
+
+            let raw_token_rev2 = [0x62u8; 32];
+            let raw_token_rev1 = [0x61u8; 32];
+            let ip_a: IpAddr = "100.65.10.5".parse().unwrap();
+            let ip_a_kwg: IpAddr = "100.126.10.5".parse().unwrap();
+            let ip_b: IpAddr = "100.65.20.9".parse().unwrap();
+            let ip_b_kwg: IpAddr = "100.126.20.9".parse().unwrap();
+
+            let make_payload = |table_rev: u64, cred_rev: u64, tok: &[u8; 32], entry_ip: IpAddr| {
+                VpnNodeAuthTablePayload {
+                    tenant_id: "tid-p1-r3-3".into(),
+                    node_id: "exit-hk-1".into(),
+                    role: VpnNodeRole::Exit,
+                    revision: table_rev,
+                    generated_at_ms: 1_700_000_000_000 + table_rev * 1000,
+                    entries: vec![VpnNodeAuthEntry {
+                        user_id: "alice".into(),
+                        token_sha256: hex::encode(hash_user_token(tok)),
+                        prev_token_sha256: None,
+                        next_token_sha256: None,
+                        allowed_exit_ids: vec!["exit-hk-1".into()],
+                        allowed_exit_ips: vec![],
+                        allowed_exit_addrs: vec![],
+                        allow_direct_exit: false,
+                        vless_uuid_hex: None,
+                        prev_vless_uuid_hex: None,
+                        next_vless_uuid_hex: None,
+                        hy2_auth_token: None,
+                        prev_hy2_auth_token: None,
+                        next_hy2_auth_token: None,
+                        ss2022_user_psk_hex: None,
+                        prev_ss2022_user_psk_hex: None,
+                        next_ss2022_user_psk_hex: None,
+                        authorized_entry_ips: vec![entry_ip.to_string()],
+                        relay_token_hex: None,
+                        credential_rev: cred_rev,
+                        expires_at_ms: 0,
+                        is_admin: false,
+                        speed_limit_mbps: None,
+                        remaining_quota_bytes: None,
+                        device_limit: None,
+                        max_concurrent_flows: None,
+                        suspended: false,
+                        quota_exceeded: false,
+                        account_expires_at_ms: None,
+                    }],
+                    node_secret_config: None,
+                    transit_routes: vec![],
+                    transit_relay_ips: vec![],
+                    carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
+                    carrier_hard_remaining_bytes: None,
+                    carrier_hard_exhausted: false,
+                    carrier_period_uplink_bytes: 0,
+                    carrier_period_downlink_bytes: 0,
+                }
+            };
+
+            // 1. Apply payload rev 1 carrying alice at `credential_rev = 2` with entry IP A.
+            let _ = mgr
+                .handle_node_auth_table(make_payload(1, 2, &raw_token_rev2, ip_a))
+                .await;
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token_rev2, ip_a),
+                Some(true)
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token_rev2, ip_b),
+                Some(false)
+            );
+
+            // 2. Apply newer payload rev 2 carrying a stale per-user row for alice at
+            //    `credential_rev = 1` with obsolete entry IP B:
+            //    `NodeAuthTable` rejects the stale row and MUST preserve rev 2's grant AND
+            //    canonical entry IP A!
+            let _ = mgr
+                .handle_node_auth_table(make_payload(2, 1, &raw_token_rev1, ip_b))
+                .await;
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token_rev2, ip_a),
+                Some(true),
+                "stale rev 1 row must not remove rev 2 canonical IP A"
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token_rev2, ip_b),
+                Some(false),
+                "stale rev 1 row must not admit obsolete IP B"
+            );
+
+            // 3. Trigger late fast-lane peer refresh (even with mappings for BOTH A and B!):
+            //    alice MUST retain rev 2's canonical IP A + fast-lane IP A_kwg and NEVER
+            //    regress to rejected rev 1's IP B or B_kwg!
+            assert!(mgr.refresh_authorized_entry_ips_with_resolver(|ip| {
+                if ip == ip_a {
+                    Some(ip_a_kwg)
+                } else if ip == ip_b {
+                    Some(ip_b_kwg)
+                } else {
+                    None
+                }
+            }));
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token_rev2, ip_a),
+                Some(true),
+                "P1-R3-3: late fast-lane refresh MUST preserve rev 2 canonical IP A"
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token_rev2, ip_a_kwg),
+                Some(true),
+                "P1-R3-3: late fast-lane refresh MUST admit rev 2 fast-lane IP A_kwg"
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token_rev2, ip_b),
+                Some(false),
+                "P1-R3-3: late fast-lane refresh MUST NEVER restore rejected rev 1 IP B"
+            );
+            assert_eq!(
+                mgr.auth_table
+                    .is_authorized_entry_ip_for_token(&raw_token_rev2, ip_b_kwg),
+                Some(false),
+                "P1-R3-3: late fast-lane refresh MUST NEVER admit rejected rev 1 fast-lane IP B_kwg"
+            );
+            assert!(
+                mgr.auth_table
+                    .authenticate_mhvf(&raw_token_rev2, 2, Some("exit-hk-1"), false)
+                    .is_ok(),
+                "rev 2 credential must remain active after stale rev 1 + fast-lane refresh"
+            );
+
+            mgr.shutdown().await;
         }
 
         #[tokio::test]

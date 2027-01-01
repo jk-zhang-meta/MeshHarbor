@@ -57,6 +57,8 @@ const RELAY_FABRIC_BUSINESS_ID: &str = "meshharbor-relay";
 const RELAY_FABRIC_DISPLAY_NAME: &str = "MeshHarbor Relay";
 /// Managed route ID prefix for backbone UDP routes (`mh-bb-<hash12>`).
 const RELAY_FABRIC_BACKBONE_PREFIX: &str = "mh-bb-";
+/// Controller-compiled HarborFabric business-edge route ID prefix (`hf-b-*`).
+const RELAY_FABRIC_CONTROLLER_ROUTE_PREFIX: &str = "hf-b-";
 /// Managed route ID prefix for outbound `/derp` TCP `splice` routes (`mh-derp-<hash12>`).
 const RELAY_FABRIC_DERP_PREFIX: &str = "mh-derp-";
 /// Logical peer identifier for backbone remote relays in `fabricd` reachability policy.
@@ -75,11 +77,428 @@ const FABRIC_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// `SHUTDOWN_TEARDOWN_DEADLINE` (5s).
 const FABRIC_SUPERVISOR_JOIN_TIMEOUT: Duration = Duration::from_secs(18);
 
+/// Initial backoff before re-admitting an evicted controller `hf-b-*` route when
+/// `fabricd` still reports the identical `(route_id, local_listen_addr)` without
+/// ever observing it absent (prevents tight-looping on a genuinely dead socket).
+const CONTROLLER_ROUTE_EVICT_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Maximum exponential backoff ceiling for repeatedly-failing identical controller routes.
+const CONTROLLER_ROUTE_EVICT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Healthy window after which a controller route's consecutive-eviction streak resets.
+const CONTROLLER_ROUTE_HEALTHY_RESET_WINDOW: Duration = Duration::from_secs(60);
+
 type RelayFabricSlot = Arc<RwLock<Option<FabricClientHandle>>>;
 type RelayCarrierPolicySlot = Arc<RwLock<Option<CarrierRoutingPolicy>>>;
+/// Active controller-compiled (`hf-b-*`) loopback UDP routes for `"meshharbor-relay"`,
+/// keyed by destination HarborFabric node ID (`effective_chain.last()`).
+type RelayControllerRoutesSlot = Arc<RwLock<HashMap<String, fabric_client::ActiveFabricRoute>>>;
+type RelayControllerRouteTrackerSlot = Arc<Mutex<ControllerRouteTracker>>;
 type RelayBridgesSlot = Arc<Mutex<HashMap<ObjectId, NativeBridge>>>;
 type RelayDesiredSnapshotFn =
     Arc<dyn Fn() -> (Option<backbone::LocalBackbonePolicy>, Vec<String>, Vec<String>) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+struct ControllerRouteEviction {
+    evicted_at: std::time::Instant,
+    readmit_after: std::time::Instant,
+    consecutive_evictions: u32,
+    /// Set `true` once a post-eviction `GET /v1/routes` fails or omits this
+    /// `(route_id, local_listen_addr)`, proving `fabricd` genuinely dropped it so
+    /// reappearance can be re-admitted immediately.
+    observed_absent: bool,
+    /// `true` while held out of `controller_routes_slot`. Cleared upon re-admission,
+    /// while retaining the streak record inside `CONTROLLER_ROUTE_HEALTHY_RESET_WINDOW`
+    /// so repeated failures of a dead socket still back off exponentially.
+    active_quarantine: bool,
+}
+
+#[derive(Debug)]
+struct ControllerRouteTracker {
+    evict_backoff_base: Duration,
+    evict_backoff_max: Duration,
+    evictions: HashMap<(String, SocketAddr), ControllerRouteEviction>,
+    admission_seq: u64,
+    admission_gen_by_dst: HashMap<String, u64>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl ControllerRouteTracker {
+    fn new() -> Self {
+        Self::with_backoff(
+            CONTROLLER_ROUTE_EVICT_BACKOFF_BASE,
+            CONTROLLER_ROUTE_EVICT_BACKOFF_MAX,
+        )
+    }
+
+    fn with_backoff(base: Duration, max: Duration) -> Self {
+        Self {
+            evict_backoff_base: base,
+            evict_backoff_max: max.max(base),
+            evictions: HashMap::new(),
+            admission_seq: 0,
+            admission_gen_by_dst: HashMap::new(),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn compute_backoff(&self, consecutive_evictions: u32) -> Duration {
+        let shift = consecutive_evictions.saturating_sub(1).min(10);
+        let mult = 1u32 << shift;
+        self.evict_backoff_base
+            .saturating_mul(mult)
+            .min(self.evict_backoff_max)
+    }
+}
+
+struct ControllerRoutesReconcileResult {
+    live_routes: HashMap<String, fabric_client::ActiveFabricRoute>,
+    changed: bool,
+    next_retry_after: Option<Duration>,
+}
+
+/// Controller-compiled `hf-b-*` UDP route selected atomically alongside its
+/// `admission_gen` from `controller_route_tracker`, fencing subsequent eviction and
+/// `CarrierPolicyRefused` reporting against newer replacements (`P1-R2-6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedControllerUdpRoute {
+    route: fabric_client::ActiveFabricRoute,
+    dst_node_id: String,
+    admission_gen: u64,
+}
+
+/// Evict a failed controller `hf-b-*` route from the shared `controller_routes_slot`
+/// ONLY if its live `admission_gen` matches `expected_admission_gen` (preventing stale
+/// eviction even across identical-address `gen -> gen+1` replacement), invoke
+/// `on_evicted_locked` WHILE STILL HOLDING `tracker` (serializing failure publication
+/// against replacement admission & recovery publication, `P1-R3-4`), record exponential
+/// cooldown / quarantine state under `tracker`, and wake the owning supervisor ONLY AFTER
+/// releasing `tracker`.
+///
+/// Lock order: ALWAYS `tracker` -> `controller_routes_slot` -> `outcome_delivery()`.
+fn evict_controller_route_with_hook<F>(
+    controller_routes_slot: &RelayControllerRoutesSlot,
+    tracker: &RelayControllerRouteTrackerSlot,
+    stale_id: &str,
+    stale_listen: SocketAddr,
+    expected_admission_gen: u64,
+    now: std::time::Instant,
+    on_evicted_locked: F,
+) -> bool
+where
+    F: FnOnce(),
+{
+    if expected_admission_gen == 0 {
+        return false;
+    }
+    let stale_listen = canonical_sock_addr(stale_listen);
+    let wake = {
+        let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = controller_routes_slot
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut evicted_dsts = Vec::new();
+        guard.retain(|dst, r| {
+            let matches = r.route_id == stale_id
+                && canonical_sock_addr(r.local_listen_addr) == stale_listen
+                && tr.admission_gen_by_dst.get(dst).copied() == Some(expected_admission_gen);
+            if matches {
+                evicted_dsts.push(dst.clone());
+            }
+            !matches
+        });
+        drop(guard);
+        if evicted_dsts.is_empty() {
+            return false;
+        }
+        for dst in evicted_dsts {
+            tr.admission_gen_by_dst.remove(&dst);
+        }
+        let key = (stale_id.to_owned(), stale_listen);
+        let prev_streak = tr
+            .evictions
+            .get(&key)
+            .filter(|ev| {
+                now.saturating_duration_since(ev.evicted_at) < CONTROLLER_ROUTE_HEALTHY_RESET_WINDOW
+            })
+            .map(|ev| ev.consecutive_evictions)
+            .unwrap_or(0);
+        let consecutive_evictions = prev_streak.saturating_add(1);
+        let backoff = tr.compute_backoff(consecutive_evictions);
+        tr.evictions.insert(
+            key,
+            ControllerRouteEviction {
+                evicted_at: now,
+                readmit_after: now + backoff,
+                consecutive_evictions,
+                observed_absent: false,
+                active_quarantine: true,
+            },
+        );
+        // P1-R3-4: Enqueue failure outcome while holding `tracker` BEFORE releasing
+        // `tracker` and waking reconciliation so replacement B's `CarrierRouteRecovered`
+        // can NEVER precede this generation's `CarrierPolicyRefused`!
+        on_evicted_locked();
+        Arc::clone(&tr.wake)
+    };
+    wake.notify_one();
+    notify_fabric_reconcile();
+    true
+}
+
+#[cfg(test)]
+fn evict_controller_route(
+    controller_routes_slot: &RelayControllerRoutesSlot,
+    tracker: &RelayControllerRouteTrackerSlot,
+    stale_id: &str,
+    stale_listen: SocketAddr,
+    expected_admission_gen: u64,
+    now: std::time::Instant,
+) -> bool {
+    evict_controller_route_with_hook(
+        controller_routes_slot,
+        tracker,
+        stale_id,
+        stale_listen,
+        expected_admission_gen,
+        now,
+        || {},
+    )
+}
+
+type ControllerRouteRecoveryKey = (String, SocketAddr, u64);
+type ControllerRouteRecoveryMap = HashMap<SocketAddr, ControllerRouteRecoveryKey>;
+type ControllerRouteRecoveryCtx<'a> = (
+    &'a CarrierRoutingPolicy,
+    &'a [String],
+    &'a mut ControllerRouteRecoveryMap,
+);
+
+/// Publish `CarrierRouteRecovered` events for newly-admitted or changed controller-route
+/// targets WHILE HOLDING `tracker`, strictly serializing recovery publication against
+/// generation transitions and `CarrierPolicyRefused` publication (`P1-R3-4`).
+fn publish_controller_route_recoveries_locked(
+    cp: &CarrierRoutingPolicy,
+    live_routes: &HashMap<String, fabric_client::ActiveFabricRoute>,
+    admission_gens: &HashMap<String, u64>,
+    bb_endpoints: &[String],
+    last_seen_ctrl_targets: &mut ControllerRouteRecoveryMap,
+) {
+    let mut next_ctrl_targets: ControllerRouteRecoveryMap = HashMap::new();
+    for raw in bb_endpoints {
+        let Ok(ep) = raw.trim().parse::<SocketAddr>() else {
+            continue;
+        };
+        let ep = canonical_sock_addr(ep);
+        if let Some(dst_node_id) = cp.resolve_fib_dst_node_id(ep.ip())
+            && let Some(ctrl_route) =
+                resolve_controller_multihop_udp_route_from(cp, live_routes, ep.ip())
+        {
+            let admission_gen = admission_gens.get(dst_node_id).copied().unwrap_or(0);
+            let key = (
+                ctrl_route.route_id,
+                ctrl_route.local_listen_addr,
+                admission_gen,
+            );
+            if last_seen_ctrl_targets.get(&ep) != Some(&key) {
+                emit_carrier_route_recovered(ep);
+            }
+            next_ctrl_targets.insert(ep, key);
+        }
+    }
+    *last_seen_ctrl_targets = next_ctrl_targets;
+}
+
+/// Reconcile freshly-listed controller `hf-b-*` UDP routes against the ACTUAL
+/// shared `controller_routes_slot` and quarantine tracker so an evicted route is
+/// cleanly re-admitted (with a fresh monotonic `admission_gen`) as soon as `fabricd`
+/// reports it usable again — even when `fabricd` recovers with the identical
+/// `(route_id, local_listen_addr)` — while preventing tight-looping on a dead socket.
+///
+/// When `recovery_ctx` is provided, emits `CarrierRouteRecovered` into the ordered
+/// outcome queue WHILE STILL HOLDING `tracker` so admission and recovery publication
+/// are strictly serialized against failure eviction + `CarrierPolicyRefused` (`P1-R3-4`).
+///
+/// Lock order: ALWAYS `tracker` -> `controller_routes_slot` -> `outcome_delivery()`.
+fn reconcile_controller_routes(
+    controller_routes_slot: &RelayControllerRoutesSlot,
+    tracker: &RelayControllerRouteTrackerSlot,
+    listed_ctrl: HashMap<String, fabric_client::ActiveFabricRoute>,
+    list_started_at: std::time::Instant,
+    now: std::time::Instant,
+    recovery_ctx: Option<ControllerRouteRecoveryCtx<'_>>,
+) -> ControllerRoutesReconcileResult {
+    let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Prune expired historical streak entries that are no longer quarantined.
+    tr.evictions.retain(|_, ev| {
+        ev.active_quarantine
+            || now.saturating_duration_since(ev.evicted_at) < CONTROLLER_ROUTE_HEALTHY_RESET_WINDOW
+    });
+
+    // Any actively quarantined route NOT present in a post-eviction `GET /v1/routes`
+    // listing has been genuinely withdrawn by `fabricd`, so its future reappearance
+    // can be re-admitted immediately without waiting out cooldown.
+    let listed_keys: std::collections::HashSet<(String, SocketAddr)> = listed_ctrl
+        .values()
+        .map(|r| (r.route_id.clone(), canonical_sock_addr(r.local_listen_addr)))
+        .collect();
+    let mut earliest_retry: Option<Duration> = None;
+    for (key, ev) in tr.evictions.iter_mut() {
+        if !ev.active_quarantine {
+            continue;
+        }
+        if list_started_at >= ev.evicted_at && !listed_keys.contains(key) {
+            ev.observed_absent = true;
+        }
+    }
+
+    let mut effective: HashMap<String, fabric_client::ActiveFabricRoute> =
+        HashMap::with_capacity(listed_ctrl.len());
+    for (dst, route) in listed_ctrl {
+        let key = (
+            route.route_id.clone(),
+            canonical_sock_addr(route.local_listen_addr),
+        );
+        if let Some(ev) = tr.evictions.get_mut(&key)
+            && ev.active_quarantine
+        {
+            // Reject stale `GET /v1/routes` snapshots started BEFORE the eviction, and
+            // hold identical still-listed routes out until cooldown expires unless
+            // `fabricd` was observed to withdraw and re-publish the route.
+            let stale_snapshot = list_started_at < ev.evicted_at;
+            let cooldown_ready = now >= ev.readmit_after;
+            if stale_snapshot || (!ev.observed_absent && !cooldown_ready) {
+                let wait = if stale_snapshot {
+                    Duration::from_millis(1)
+                } else {
+                    ev.readmit_after.saturating_duration_since(now)
+                };
+                earliest_retry = Some(match earliest_retry {
+                    Some(cur) => cur.min(wait),
+                    None => wait,
+                });
+                continue;
+            }
+            ev.active_quarantine = false;
+            ev.observed_absent = false;
+        }
+        effective.insert(dst, route);
+    }
+
+    // If any quarantined route was observed absent and has not reappeared yet,
+    // ask the supervisor to poll promptly using retry backoff rather than 30s idle.
+    let awaiting_reappearance = tr
+        .evictions
+        .values()
+        .any(|ev| ev.active_quarantine && ev.observed_absent);
+    if awaiting_reappearance {
+        let poll = tr.evict_backoff_base;
+        earliest_retry = Some(match earliest_retry {
+            Some(cur) => cur.min(poll),
+            None => poll,
+        });
+    }
+
+    let mut guard = controller_routes_slot
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let changed = *guard != effective;
+    if changed {
+        for (dst, next_route) in &effective {
+            let prev_same = guard.get(dst).is_some_and(|prev| {
+                prev.route_id == next_route.route_id
+                    && canonical_sock_addr(prev.local_listen_addr)
+                        == canonical_sock_addr(next_route.local_listen_addr)
+            });
+            if !prev_same || !tr.admission_gen_by_dst.contains_key(dst) {
+                tr.admission_seq = tr.admission_seq.saturating_add(1).max(1);
+                let seq = tr.admission_seq;
+                tr.admission_gen_by_dst.insert(dst.clone(), seq);
+            }
+        }
+        tr.admission_gen_by_dst
+            .retain(|dst, _| effective.contains_key(dst));
+        *guard = effective.clone();
+    } else {
+        tr.admission_gen_by_dst
+            .retain(|dst, _| guard.contains_key(dst));
+    }
+    let live_routes = guard.clone();
+    let admission_gens = tr.admission_gen_by_dst.clone();
+    drop(guard);
+    if let Some((cp, bb_endpoints, last_seen_ctrl_targets)) = recovery_ctx {
+        publish_controller_route_recoveries_locked(
+            cp,
+            &live_routes,
+            &admission_gens,
+            bb_endpoints,
+            last_seen_ctrl_targets,
+        );
+    }
+    drop(tr);
+
+    ControllerRoutesReconcileResult {
+        live_routes,
+        changed,
+        next_retry_after: earliest_retry,
+    }
+}
+
+/// Record a failed post-eviction `GET /v1/routes` probe (e.g. during `fabricd`
+/// restart) so quarantined routes are marked `observed_absent = true`, publish any
+/// recovery notifications while still holding `tracker` (`P1-R3-4`), and return the
+/// actual current live controller routes snapshot.
+fn snapshot_controller_routes_after_probe_error(
+    controller_routes_slot: &RelayControllerRoutesSlot,
+    tracker: &RelayControllerRouteTrackerSlot,
+    list_started_at: std::time::Instant,
+    recovery_ctx: Option<ControllerRouteRecoveryCtx<'_>>,
+) -> (
+    HashMap<String, fabric_client::ActiveFabricRoute>,
+    Option<Duration>,
+) {
+    let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    let mut has_quarantined = false;
+    for ev in tr.evictions.values_mut() {
+        if ev.active_quarantine {
+            has_quarantined = true;
+            if list_started_at >= ev.evicted_at {
+                ev.observed_absent = true;
+            }
+        }
+    }
+    let guard = controller_routes_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let live_routes = guard.clone();
+    drop(guard);
+    tr.admission_gen_by_dst
+        .retain(|dst, _| live_routes.contains_key(dst));
+    let admission_gens = tr.admission_gen_by_dst.clone();
+    if let Some((cp, bb_endpoints, last_seen_ctrl_targets)) = recovery_ctx {
+        publish_controller_route_recoveries_locked(
+            cp,
+            &live_routes,
+            &admission_gens,
+            bb_endpoints,
+            last_seen_ctrl_targets,
+        );
+    }
+    let retry_after = has_quarantined.then_some(tr.evict_backoff_base);
+    (live_routes, retry_after)
+}
+
+fn clear_controller_routes(
+    controller_routes_slot: &RelayControllerRoutesSlot,
+    tracker: &RelayControllerRouteTrackerSlot,
+) {
+    let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = controller_routes_slot
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    tr.admission_gen_by_dst.clear();
+    tr.evictions.clear();
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CarrierNeighborRule {
@@ -118,6 +537,13 @@ struct CarrierRoutingPolicy {
     /// All known carrier backbone node IPs/CIDRs from `fib[*].dst_ips`, `default_route.dst_ips`,
     /// and `known_backbone_ips`.
     known_carrier_nodes: Vec<ipnet::IpNet>,
+    /// Local host's own known IPs/CIDRs from `table.local_self_ips` and any `fib` entry
+    /// matching `local_node_id`, so self-endpoints never register `manual_override` loopback-to-self routes.
+    local_self_ips: Vec<ipnet::IpNet>,
+    /// Remote carrier destination node IDs mapped from `table.fib[*].dst_ips` (sorted by
+    /// descending prefix length then node ID for deterministic longest-prefix match), used to
+    /// resolve `NonNeighborCarrier` backbone peers to controller-compiled `hf-b-*` UDP routes.
+    fib_dst_nodes: Vec<(ipnet::IpNet, String)>,
 }
 
 fn parse_carrier_ip_net(raw: &str) -> Option<ipnet::IpNet> {
@@ -204,6 +630,50 @@ impl CarrierRoutingPolicy {
             }
         }
 
+        let local_node_id = table.local_node_id.trim().to_owned();
+
+        let mut local_self_ips: Vec<ipnet::IpNet> = Vec::new();
+        for raw_ip in &table.local_self_ips {
+            if let Some(net) = parse_carrier_ip_net(raw_ip)
+                && !local_self_ips.contains(&net)
+            {
+                local_self_ips.push(net);
+            }
+        }
+
+        let mut fib_dst_nodes: Vec<(ipnet::IpNet, String)> = Vec::new();
+        for (fib_key, entry) in &table.fib {
+            let dst_node_id = {
+                let id = entry.dst_node_id.trim();
+                if !id.is_empty() { id } else { fib_key.trim() }
+            };
+            if dst_node_id.is_empty() {
+                continue;
+            }
+            if !local_node_id.is_empty() && dst_node_id == local_node_id {
+                for raw_ip in &entry.dst_ips {
+                    if let Some(net) = parse_carrier_ip_net(raw_ip)
+                        && !local_self_ips.contains(&net)
+                    {
+                        local_self_ips.push(net);
+                    }
+                }
+                continue;
+            }
+            for raw_ip in &entry.dst_ips {
+                if let Some(net) = parse_carrier_ip_net(raw_ip)
+                    && !fib_dst_nodes.iter().any(|(existing, _)| *existing == net)
+                {
+                    fib_dst_nodes.push((net, dst_node_id.to_owned()));
+                }
+            }
+        }
+        fib_dst_nodes.sort_by(|a, b| {
+            b.0.prefix_len()
+                .cmp(&a.0.prefix_len())
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
         let mut known_carrier_nodes: Vec<ipnet::IpNet> = Vec::new();
         for raw_ip in table
             .fib
@@ -220,13 +690,28 @@ impl CarrierRoutingPolicy {
         }
 
         Some(Self {
-            local_node_id: table.local_node_id.trim().to_owned(),
+            local_node_id,
             enforcement_mode: table.enforcement_mode,
             no_transit: table.no_transit,
             forbidden,
             authorized,
             known_carrier_nodes,
+            local_self_ips,
+            fib_dst_nodes,
         })
+    }
+
+    fn is_self_ip(&self, raw_ip: IpAddr) -> bool {
+        let ip = canonical_ip(raw_ip);
+        self.local_self_ips.iter().any(|net| net.contains(&ip))
+    }
+
+    fn resolve_fib_dst_node_id(&self, raw_ip: IpAddr) -> Option<&str> {
+        let ip = canonical_ip(raw_ip);
+        self.fib_dst_nodes
+            .iter()
+            .find(|(net, _)| net.contains(&ip))
+            .map(|(_, node_id)| node_id.as_str())
     }
 
     fn classify(&self, raw_ip: IpAddr) -> CarrierEndpointVerdict<'_> {
@@ -277,13 +762,43 @@ fn carrier_blocks_direct(slot: &RelayCarrierPolicySlot, ip: IpAddr) -> bool {
         .is_some_and(|cp| cp.blocks_direct(ip))
 }
 
+fn prepare_bridge_attempt_via_fabric(
+    carrier_slot: &RelayCarrierPolicySlot,
+    remote_ip: IpAddr,
+    via_is_some: bool,
+    via_fabric: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    if !via_is_some && carrier_blocks_direct(carrier_slot, remote_ip) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            CARRIER_POLICY_DIRECT_FORBIDDEN_ERR,
+        ));
+    }
+    via_fabric.store(via_is_some, std::sync::atomic::Ordering::SeqCst);
+    if !via_is_some && carrier_blocks_direct(carrier_slot, remote_ip) {
+        via_fabric.store(true, std::sync::atomic::Ordering::SeqCst);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            CARRIER_POLICY_DIRECT_FORBIDDEN_ERR,
+        ));
+    }
+    Ok(())
+}
+
 /// Immediately abort and remove any active direct backbone bridge whose target IP
 /// is now prohibited by `carrier_policy` (e.g., after `fabricd` starts/recovers
 /// with `enforcement_mode == Enforce`). Respects manual operator overrides and
 /// leaves authorized neighbors, exempt non-carrier IPs, custom external endpoints,
 /// and `fabricd`-routed bridges untouched.
+///
+/// Outcome publication goes through `report_controller_route_bridge_failure` so
+/// `CarrierPolicyRefused` is revalidated against live `controller_routes_slot`
+/// and serialized under `controller_route_tracker` (`P1-R3-4`).
 fn prune_prohibited_direct_bridges(
     bridges: &RelayBridgesSlot,
+    carrier_slot: &RelayCarrierPolicySlot,
+    controller_routes_slot: &RelayControllerRoutesSlot,
+    controller_route_tracker: &RelayControllerRouteTrackerSlot,
     carrier_policy: Option<&CarrierRoutingPolicy>,
     manual_operator_override: bool,
 ) -> usize {
@@ -321,15 +836,24 @@ fn prune_prohibited_direct_bridges(
             local_node = %cp.local_node_id,
             "org-relay: terminating active direct backbone bridge prohibited by updated HarborFabric carrier policy"
         );
-        emit_bridge_outcome(
-            trial_id,
-            bridge.generation,
-            bridge.source_agent_id,
-            bridge.target_agent_id,
-            bridge.remote,
-            meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierPolicyRefused,
-        );
+        let generation = bridge.generation;
+        let source_agent_id = bridge.source_agent_id;
+        let target_agent_id = bridge.target_agent_id;
+        let remote = bridge.remote;
         drop(bridge);
+        report_controller_route_bridge_failure(
+            carrier_slot,
+            controller_routes_slot,
+            controller_route_tracker,
+            None,
+            trial_id,
+            generation,
+            source_agent_id,
+            target_agent_id,
+            remote,
+            meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierPolicyRefused,
+            std::time::Instant::now(),
+        );
     }
     count
 }
@@ -750,6 +1274,8 @@ struct Running {
     bridges: RelayBridgesSlot,
     fabric: RelayFabricSlot,
     carrier_policy: RelayCarrierPolicySlot,
+    controller_relay_routes: RelayControllerRoutesSlot,
+    controller_route_tracker: RelayControllerRouteTrackerSlot,
 }
 struct NativeBridge {
     generation: u64,
@@ -1381,9 +1907,355 @@ async fn resolve_single_derp_addr(upstream: &str) -> Option<SocketAddr> {
     }
 }
 
+fn collect_local_host_ips() -> std::collections::HashSet<IpAddr> {
+    match if_addrs::get_if_addrs() {
+        Ok(addrs) => addrs
+            .into_iter()
+            .map(|iface| canonical_ip(iface.ip()))
+            .collect(),
+        Err(_) => std::collections::HashSet::new(),
+    }
+}
+
+/// Returns `true` when `ep` points to this local host (via `GET /v1/routing/table`'s
+/// `local_self_ips` / `fib[local_node_id]`, or local NIC addresses when carrier routing is
+/// active or when `ep.port()` matches this relay's own bound UDP port).
+fn is_local_self_endpoint(
+    ep: SocketAddr,
+    carrier_policy: Option<&CarrierRoutingPolicy>,
+    local_host_ips: &std::collections::HashSet<IpAddr>,
+    local_relay_port: Option<u16>,
+) -> bool {
+    let ip = canonical_ip(ep.ip());
+    if carrier_policy.is_some_and(|cp| cp.is_self_ip(ip)) {
+        return true;
+    }
+    local_host_ips.contains(&ip)
+        && (carrier_policy.is_some() || local_relay_port == Some(ep.port()))
+}
+
+/// Rank a `GET /v1/routes` `dataplane_mode` value for native UDP relay forwarding
+/// (lower = higher preference; `None` = rejected fail-closed so UDP NEVER routes
+/// over HFT1 TCP trunks, `splice`, `prewarmed_splice`, or unknown non-UDP modes).
+///
+/// Backward-compatible with older `fabricd` versions that omit `dataplane_mode`
+/// (`None` -> rank 2), while strictly preferring explicit `"udp_batch"` (rank 0)
+/// and `"nft_offload"` (rank 1).
+fn controller_relay_udp_dataplane_rank(dataplane_mode: Option<&str>) -> Option<u8> {
+    let Some(raw) = dataplane_mode.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(2);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "udp_batch" => Some(0),
+        "nft_offload" => Some(1),
+        "auto" => Some(2),
+        "userspace" => Some(3),
+        // Explicitly reject TCP / HFT1 trunk / splice modes and any unknown mode fail-closed!
+        _ => None,
+    }
+}
+
+/// Index controller-compiled HarborFabric `business_edges["meshharbor-relay"]` loopback UDP
+/// routes from `GET /v1/routes` by terminal destination node ID (`effective_chain.last()`).
+///
+/// Strictly requires:
+/// - `business_id == "meshharbor-relay"`
+/// - `protocol == L4Protocol::Udp`
+/// - `route_id.starts_with("hf-b-")` (never picks stale locally-registered `mh-bb-*` routes)
+/// - `dataplane_mode` is native UDP (`"udp_batch"` preferred > `"nft_offload"` > `"auto"` /
+///   legacy `None` > `"userspace"`), strictly rejecting TCP/splice/HFT1 trunk modes fail-closed
+/// - `local_listen_addr` is a non-zero loopback address
+/// - non-empty `effective_chain.last()`
+fn index_controller_relay_udp_routes(
+    routes: &[fabric_client::ListedFabricRoute],
+) -> HashMap<String, fabric_client::ActiveFabricRoute> {
+    let mut candidates: Vec<(&str, u8, &fabric_client::ListedFabricRoute, SocketAddr)> = routes
+        .iter()
+        .filter_map(|r| {
+            if r.business_id != RELAY_FABRIC_BUSINESS_ID
+                || r.protocol != fabric_client::L4Protocol::Udp
+                || !r.route_id.starts_with(RELAY_FABRIC_CONTROLLER_ROUTE_PREFIX)
+            {
+                return None;
+            }
+            let dp_rank = controller_relay_udp_dataplane_rank(r.dataplane_mode.as_deref())?;
+            let listen = canonical_sock_addr(r.local_listen_addr?);
+            if !listen.ip().is_loopback() || listen.port() == 0 {
+                return None;
+            }
+            let dst_node = r
+                .effective_chain
+                .last()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())?;
+            Some((dst_node, dp_rank, r, listen))
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.0.cmp(b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.route_id.cmp(&b.2.route_id))
+    });
+
+    let mut indexed = HashMap::new();
+    for (dst_node, _rank, r, listen) in candidates {
+        indexed
+            .entry(dst_node.to_owned())
+            .or_insert_with(|| fabric_client::ActiveFabricRoute {
+                route_id: r.route_id.clone(),
+                protocol: fabric_client::L4Protocol::Udp,
+                target_node_id: if r.target_node_id.trim().is_empty() {
+                    dst_node.to_owned()
+                } else {
+                    r.target_node_id.clone()
+                },
+                target_addr: r.target_addr.clone(),
+                local_listen_addr: listen,
+                kernel_fastpath: r.kernel_fastpath,
+            });
+    }
+    indexed
+}
+
+/// Resolve an active controller-compiled `hf-b-*` `meshharbor-relay` loopback UDP route for a
+/// `NonNeighborCarrier` backbone IP via `table.fib[*].dst_ips` -> `dst_node_id`.
+fn resolve_controller_multihop_udp_route_from(
+    cp: &CarrierRoutingPolicy,
+    controller_routes: &HashMap<String, fabric_client::ActiveFabricRoute>,
+    remote_ip: IpAddr,
+) -> Option<fabric_client::ActiveFabricRoute> {
+    if cp.is_self_ip(remote_ip) {
+        return None;
+    }
+    if !matches!(cp.classify(remote_ip), CarrierEndpointVerdict::NonNeighborCarrier) {
+        return None;
+    }
+    let dst_node_id = cp.resolve_fib_dst_node_id(remote_ip)?;
+    controller_routes.get(dst_node_id).cloned()
+}
+
+fn resolve_controller_multihop_udp_route(
+    carrier_slot: &RelayCarrierPolicySlot,
+    controller_routes_slot: &RelayControllerRoutesSlot,
+    tracker: &RelayControllerRouteTrackerSlot,
+    remote_ip: IpAddr,
+) -> Option<SelectedControllerUdpRoute> {
+    let dst_node_id = {
+        let cp_guard = carrier_slot.read().unwrap_or_else(|e| e.into_inner());
+        let cp = cp_guard.as_ref()?;
+        if cp.is_self_ip(remote_ip) {
+            return None;
+        }
+        if !matches!(cp.classify(remote_ip), CarrierEndpointVerdict::NonNeighborCarrier) {
+            return None;
+        }
+        cp.resolve_fib_dst_node_id(remote_ip)?.to_owned()
+    };
+    // Lock order: ALWAYS `tracker` -> `controller_routes_slot`.
+    let tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    let routes_guard = controller_routes_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let route = routes_guard.get(&dst_node_id)?.clone();
+    let admission_gen = tr.admission_gen_by_dst.get(&dst_node_id).copied().unwrap_or(0);
+    Some(SelectedControllerUdpRoute {
+        route,
+        dst_node_id,
+        admission_gen,
+    })
+}
+
+fn resolve_non_neighbor_carrier_dst_node_id_from(
+    carrier_policy: Option<&CarrierRoutingPolicy>,
+    remote_ip: IpAddr,
+) -> Option<String> {
+    if backbone::has_manual_backbone_env_override() {
+        return None;
+    }
+    let cp = carrier_policy?;
+    if cp.is_self_ip(remote_ip) {
+        return None;
+    }
+    if !matches!(
+        cp.classify(remote_ip),
+        CarrierEndpointVerdict::NonNeighborCarrier
+    ) {
+        return None;
+    }
+    cp.resolve_fib_dst_node_id(remote_ip).map(str::to_owned)
+}
+
+fn resolve_non_neighbor_carrier_dst_node_id(
+    carrier_slot: &RelayCarrierPolicySlot,
+    remote_ip: IpAddr,
+) -> Option<String> {
+    let cp_guard = carrier_slot.read().unwrap_or_else(|e| e.into_inner());
+    resolve_non_neighbor_carrier_dst_node_id_from(cp_guard.as_ref(), remote_ip)
+}
+
+/// Fence controller-route bridge failures against the live `admission_gen` AND
+/// serialize failure publication (`CarrierPolicyRefused` / `StaleManagedRoute`) under
+/// `tracker` alongside eviction BEFORE waking reconciliation (`P1-R2-6`, `P1-R3-4`):
+/// - When `ctrl_route_meta` is `Some(meta)` and the failed attempt's
+///   `(route_id, local_listen_addr, admission_gen)` matches the live route, atomically
+///   evicts it AND enqueues the failure outcome while still holding `tracker`,
+///   guaranteeing an older refusal can NEVER follow a replacement's `CarrierRouteRecovered`.
+/// - When `ctrl_route_meta` is `Some(meta)` and a newer generation has already superseded
+///   it, logs and suppresses the stale failure without evicting or emitting any refusal.
+/// - When `ctrl_route_meta` is `None` and `failure_reason == CarrierPolicyRefused` (e.g.
+///   an older `mh-bb-*` managed bridge hitting a policy-refused direct fallback), acquires
+///   `tracker` and revalidates live `controller_routes_slot` availability for `dst_node_id`:
+///   suppresses the stale endpoint-wide refusal if a usable controller route is live, and
+///   otherwise enqueues the refusal while still holding `tracker` so ordering with any
+///   subsequent `CarrierRouteRecovered` remains strictly serialized (`P1-R3-4`).
+///
+/// Lock order: `carrier_slot` -> `tracker` -> `controller_routes_slot` -> `outcome_delivery()`.
+///
+/// Returns `true` iff a failure outcome was published to the controller outcome queue.
+#[allow(clippy::too_many_arguments)]
+fn report_controller_route_bridge_failure(
+    carrier_slot: &RelayCarrierPolicySlot,
+    controller_routes_slot: &RelayControllerRoutesSlot,
+    tracker: &RelayControllerRouteTrackerSlot,
+    ctrl_route_meta: Option<&SelectedControllerUdpRoute>,
+    trial_id: ObjectId,
+    generation: u64,
+    source_agent_id: ObjectId,
+    target_agent_id: ObjectId,
+    remote: SocketAddr,
+    failure_reason: meshharbor_remote_control::signaling::RelayBridgeOutcomeReason,
+    now: std::time::Instant,
+) -> bool {
+    report_controller_route_bridge_failure_with_hook(
+        carrier_slot,
+        controller_routes_slot,
+        tracker,
+        ctrl_route_meta,
+        trial_id,
+        generation,
+        source_agent_id,
+        target_agent_id,
+        remote,
+        failure_reason,
+        now,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_controller_route_bridge_failure_with_hook<F>(
+    carrier_slot: &RelayCarrierPolicySlot,
+    controller_routes_slot: &RelayControllerRoutesSlot,
+    tracker: &RelayControllerRouteTrackerSlot,
+    ctrl_route_meta: Option<&SelectedControllerUdpRoute>,
+    trial_id: ObjectId,
+    generation: u64,
+    source_agent_id: ObjectId,
+    target_agent_id: ObjectId,
+    remote: SocketAddr,
+    failure_reason: meshharbor_remote_control::signaling::RelayBridgeOutcomeReason,
+    now: std::time::Instant,
+    on_before_metadata_free_refusal_locked: F,
+) -> bool
+where
+    F: FnOnce(),
+{
+    use meshharbor_remote_control::signaling::RelayBridgeOutcomeReason;
+    if matches!(
+        failure_reason,
+        RelayBridgeOutcomeReason::StaleManagedRoute
+            | RelayBridgeOutcomeReason::CarrierPolicyRefused
+    ) && let Some(meta) = ctrl_route_meta
+    {
+        let evicted = evict_controller_route_with_hook(
+            controller_routes_slot,
+            tracker,
+            &meta.route.route_id,
+            meta.route.local_listen_addr,
+            meta.admission_gen,
+            now,
+            || {
+                emit_bridge_outcome(
+                    trial_id,
+                    generation,
+                    source_agent_id,
+                    target_agent_id,
+                    remote,
+                    failure_reason,
+                );
+            },
+        );
+        if !evicted {
+            tracing::info!(
+                %remote,
+                dst_node = %meta.dst_node_id,
+                route_id = %meta.route.route_id,
+                stale_listen = %meta.route.local_listen_addr,
+                expected_admission_gen = meta.admission_gen,
+                ?failure_reason,
+                "org-relay: ignoring stale controller-route bridge failure after newer route admission superseded it"
+            );
+            return false;
+        }
+        return true;
+    }
+    if failure_reason == RelayBridgeOutcomeReason::CarrierPolicyRefused {
+        // Hold `carrier_slot.read()` across `tracker.lock()` (preserving lock order
+        // `carrier_slot` -> `tracker` -> `controller_routes_slot` -> `outcome_delivery()`)
+        // so a concurrent policy transition installing a new FIB mapping + admitting a
+        // controller route + publishing `CarrierRouteRecovered` can NEVER slip between
+        // resolving `dst_node_id` and acquiring `tracker` (`P1-R3-4`).
+        let cp_guard = carrier_slot.read().unwrap_or_else(|e| e.into_inner());
+        let tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let dst_node_id =
+            resolve_non_neighbor_carrier_dst_node_id_from(cp_guard.as_ref(), remote.ip());
+        drop(cp_guard);
+        if let Some(ref dst) = dst_node_id {
+            let live_route = {
+                let routes_guard = controller_routes_slot
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                routes_guard.get(dst).cloned()
+            };
+            if let Some(live) = live_route {
+                let live_admission_gen = tr.admission_gen_by_dst.get(dst).copied().unwrap_or(0);
+                tracing::info!(
+                    %remote,
+                    dst_node = %dst,
+                    route_id = %live.route_id,
+                    live_listen = %live.local_listen_addr,
+                    live_admission_gen,
+                    "org-relay: suppressing stale metadata-free CarrierPolicyRefused because a live controller route is active"
+                );
+                return false;
+            }
+        }
+        on_before_metadata_free_refusal_locked();
+        emit_bridge_outcome(
+            trial_id,
+            generation,
+            source_agent_id,
+            target_agent_id,
+            remote,
+            failure_reason,
+        );
+        return true;
+    }
+    emit_bridge_outcome(
+        trial_id,
+        generation,
+        source_agent_id,
+        target_agent_id,
+        remote,
+        failure_reason,
+    );
+    true
+}
+
 /// Build the unified `FabricBusinessPolicy` and desired managed L4 routes
 /// (`mh-bb-<hash12>` UDP backbone routes + `mh-derp-<hash12>` TCP `splice`
 /// outbound DERP routes) for the `"meshharbor-relay"` `fabricd` client.
+#[cfg(test)]
 async fn build_relay_fabric_desired(
     client: &FabricClientHandle,
     policy: Option<&backbone::LocalBackbonePolicy>,
@@ -1391,6 +2263,33 @@ async fn build_relay_fabric_desired(
     derp_upstreams: &[String],
     carrier_policy: Option<&CarrierRoutingPolicy>,
     manual_operator_override: bool,
+) -> (FabricBusinessPolicy, Vec<RegisterRouteRequest>) {
+    let empty_host_ips = std::collections::HashSet::new();
+    build_relay_fabric_desired_with_context(
+        client,
+        policy,
+        backbone_endpoints,
+        derp_upstreams,
+        carrier_policy,
+        manual_operator_override,
+        &empty_host_ips,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_relay_fabric_desired_with_context(
+    client: &FabricClientHandle,
+    policy: Option<&backbone::LocalBackbonePolicy>,
+    backbone_endpoints: &[String],
+    derp_upstreams: &[String],
+    carrier_policy: Option<&CarrierRoutingPolicy>,
+    manual_operator_override: bool,
+    local_host_ips: &std::collections::HashSet<IpAddr>,
+    local_relay_port: Option<u16>,
+    controller_routes: Option<&HashMap<String, fabric_client::ActiveFabricRoute>>,
 ) -> (FabricBusinessPolicy, Vec<RegisterRouteRequest>) {
     let source_node = {
         let node = client.health().node_id.trim();
@@ -1418,6 +2317,14 @@ async fn build_relay_fabric_desired(
             };
             let ep = canonical_sock_addr(ep);
             if !bb_policy.permits(ep) || !seen_bb.insert(ep) {
+                continue;
+            }
+            if is_local_self_endpoint(ep, carrier_policy, local_host_ips, local_relay_port) {
+                tracing::debug!(
+                    target = %ep,
+                    source_node = %source_node,
+                    "org-relay: skipping mh-bb route for local host self IP"
+                );
                 continue;
             }
 
@@ -1448,7 +2355,19 @@ async fn build_relay_fabric_desired(
                             continue;
                         }
                         CarrierEndpointVerdict::NonNeighborCarrier => {
-                            if cp.enforcement_mode == RoutingEnforcementMode::Advisory {
+                            if let Some(ctrl_routes) = controller_routes
+                                && let Some(dst_node_id) = cp.resolve_fib_dst_node_id(ep.ip())
+                                && let Some(ctrl_route) = ctrl_routes.get(dst_node_id)
+                            {
+                                tracing::debug!(
+                                    target = %ep,
+                                    local_node = %cp.local_node_id,
+                                    dst_node = %dst_node_id,
+                                    route_id = %ctrl_route.route_id,
+                                    local_listen = %ctrl_route.local_listen_addr,
+                                    "org-relay: non-neighbor carrier peer served by controller-compiled hf-b-* udp_batch route"
+                                );
+                            } else if cp.enforcement_mode == RoutingEnforcementMode::Advisory {
                                 tracing::warn!(
                                     target = %ep,
                                     local_node = %cp.local_node_id,
@@ -1458,7 +2377,7 @@ async fn build_relay_fabric_desired(
                                 tracing::debug!(
                                     target = %ep,
                                     local_node = %cp.local_node_id,
-                                    "org-relay: skipping non-neighbor carrier backbone mh-bb route"
+                                    "org-relay: skipping non-neighbor carrier backbone mh-bb route (no controller hf-b-* route)"
                                 );
                             }
                             continue;
@@ -1602,11 +2521,15 @@ async fn build_relay_fabric_desired(
 ///   optional `mh-derp-<hash12>` TCP `splice` outbound `/derp` routes whenever
 ///   policy, endpoints, or DERP upstreams change (and periodically every 30s).
 /// - Cleanly shuts down and unregisters all managed routes on `stop_rx`.
+#[allow(clippy::too_many_arguments)]
 async fn run_relay_fabric_supervisor(
     fabric_cfg: Option<FabricClientConfig>,
     slot: RelayFabricSlot,
     carrier_slot: RelayCarrierPolicySlot,
+    controller_routes_slot: RelayControllerRoutesSlot,
+    controller_route_tracker: RelayControllerRouteTrackerSlot,
     bridges: RelayBridgesSlot,
+    local_relay_port: Option<u16>,
     publish_global_carrier_filter: bool,
     mut stop_rx: watch::Receiver<bool>,
     mut reconcile_rx: watch::Receiver<u64>,
@@ -1631,6 +2554,14 @@ async fn run_relay_fabric_supervisor(
     let mut active_carrier_policy: Option<CarrierRoutingPolicy> = None;
     let mut last_seen_bb_target_gen: std::collections::HashMap<SocketAddr, u64> =
         std::collections::HashMap::new();
+    let mut last_seen_ctrl_targets: std::collections::HashMap<SocketAddr, (String, SocketAddr, u64)> =
+        std::collections::HashMap::new();
+    let ctrl_wake = Arc::clone(
+        &controller_route_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake,
+    );
 
     loop {
         if *stop_rx.borrow() {
@@ -1739,13 +2670,99 @@ async fn run_relay_fabric_supervisor(
             }
             prune_prohibited_direct_bridges(
                 &bridges,
+                &carrier_slot,
+                &controller_routes_slot,
+                &controller_route_tracker,
                 active_carrier_policy.as_ref(),
                 manual_operator_override,
             );
         }
 
+        // 2b. Refresh controller-compiled (`hf-b-*`) `meshharbor-relay` loopback UDP routes
+        //     from `GET /v1/routes` whenever carrier routing is active, reconciling against
+        //     the ACTUAL shared `controller_routes_slot` (not a stale local snapshot) AND
+        //     publishing `CarrierRouteRecovered` while still holding `controller_route_tracker`
+        //     so admission + recovery publication are strictly serialized against bridge
+        //     eviction + `CarrierPolicyRefused` publication (`P1-R3-4`).
+        let (bb_policy, bb_endpoints, derp_upstreams, live_controller_routes, ctrl_retry_after) =
+            if let Some(ref cp) = active_carrier_policy {
+                let list_started_at = std::time::Instant::now();
+                let routes_res = tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = client.list_routes() => res,
+                };
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let (bb_policy, bb_endpoints, derp_upstreams) = desired_provider();
+                let (live_routes, retry_after) = match routes_res {
+                    Ok(listed) => {
+                        let next_ctrl = index_controller_relay_udp_routes(&listed);
+                        let res = reconcile_controller_routes(
+                            &controller_routes_slot,
+                            &controller_route_tracker,
+                            next_ctrl,
+                            list_started_at,
+                            std::time::Instant::now(),
+                            Some((cp, &bb_endpoints, &mut last_seen_ctrl_targets)),
+                        );
+                        if res.changed {
+                            tracing::info!(
+                                controller_relay_udp_routes = res.live_routes.len(),
+                                "org-relay: reconciled controller-compiled hf-b-* meshharbor-relay UDP routes"
+                            );
+                        }
+                        (res.live_routes, res.next_retry_after)
+                    }
+                    Err(fabric_client::FabricClientError::Api {
+                        status: 404 | 405 | 501,
+                        ..
+                    }) => {
+                        clear_controller_routes(&controller_routes_slot, &controller_route_tracker);
+                        last_seen_ctrl_targets.clear();
+                        (HashMap::new(), None)
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            %e,
+                            "org-relay: fabricd GET /v1/routes failed; retaining live controller relay UDP routes"
+                        );
+                        snapshot_controller_routes_after_probe_error(
+                            &controller_routes_slot,
+                            &controller_route_tracker,
+                            list_started_at,
+                            Some((cp, &bb_endpoints, &mut last_seen_ctrl_targets)),
+                        )
+                    }
+                };
+                (
+                    bb_policy,
+                    bb_endpoints,
+                    derp_upstreams,
+                    live_routes,
+                    retry_after,
+                )
+            } else {
+                clear_controller_routes(&controller_routes_slot, &controller_route_tracker);
+                last_seen_ctrl_targets.clear();
+                let (bb_policy, bb_endpoints, derp_upstreams) = desired_provider();
+                (
+                    bb_policy,
+                    bb_endpoints,
+                    derp_upstreams,
+                    HashMap::new(),
+                    None,
+                )
+            };
+
         // 3. Build desired policy + routes and reconcile against `fabricd`.
-        let (bb_policy, bb_endpoints, derp_upstreams) = desired_provider();
+        let local_host_ips = collect_local_host_ips();
         let (business_policy, desired) = tokio::select! {
             biased;
             _ = stop_rx.changed() => {
@@ -1754,13 +2771,16 @@ async fn run_relay_fabric_supervisor(
                 }
                 continue;
             }
-            res = build_relay_fabric_desired(
+            res = build_relay_fabric_desired_with_context(
                 client,
                 bb_policy.as_ref(),
                 &bb_endpoints,
                 &derp_upstreams,
                 active_carrier_policy.as_ref(),
                 manual_operator_override,
+                &local_host_ips,
+                local_relay_port,
+                Some(&live_controller_routes),
             ) => res,
         };
         if *stop_rx.borrow() {
@@ -1869,6 +2889,11 @@ async fn run_relay_fabric_supervisor(
             }
         };
 
+        let next_wait = match ctrl_retry_after {
+            Some(ctrl_wait) => next_wait.min(ctrl_wait),
+            None => next_wait,
+        };
+
         tokio::select! {
             biased;
             _ = stop_rx.changed() => {
@@ -1877,6 +2902,7 @@ async fn run_relay_fabric_supervisor(
                 }
             }
             _ = reconcile_rx.changed() => {}
+            _ = ctrl_wake.notified() => {}
             _ = async {
                 match route_events_rx.as_mut() {
                     Some(rx) => {
@@ -1891,6 +2917,7 @@ async fn run_relay_fabric_supervisor(
 
     *slot.write().unwrap_or_else(|e| e.into_inner()) = None;
     *carrier_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+    clear_controller_routes(&controller_routes_slot, &controller_route_tracker);
     if publish_global_carrier_filter {
         backbone::set_runtime_carrier_backbone_filter(None);
     }
@@ -1964,13 +2991,19 @@ async fn start_listener_with_fabric(
     let bridges: RelayBridgesSlot = Arc::new(Mutex::new(HashMap::new()));
     let fabric: RelayFabricSlot = Arc::new(RwLock::new(None));
     let carrier_policy: RelayCarrierPolicySlot = Arc::new(RwLock::new(None));
+    let controller_relay_routes: RelayControllerRoutesSlot = Arc::new(RwLock::new(HashMap::new()));
+    let controller_route_tracker: RelayControllerRouteTrackerSlot =
+        Arc::new(Mutex::new(ControllerRouteTracker::new()));
     let (fabric_stop, fabric_stop_rx) = watch::channel(false);
     let fabric_supervisor = fabric_cfg.map(|cfg| {
         tokio::spawn(run_relay_fabric_supervisor(
             Some(cfg),
             Arc::clone(&fabric),
             Arc::clone(&carrier_policy),
+            Arc::clone(&controller_relay_routes),
+            Arc::clone(&controller_route_tracker),
             Arc::clone(&bridges),
+            Some(addr.port()),
             publish_global_carrier_filter,
             fabric_stop_rx,
             reconcile_rx,
@@ -1985,6 +3018,8 @@ async fn start_listener_with_fabric(
         bridges: bridges.clone(),
         fabric,
         carrier_policy,
+        controller_relay_routes,
+        controller_route_tracker,
     };
     let guard = ServingGuard {
         bridges,
@@ -2226,17 +3261,40 @@ fn install_bridge_for(
         );
         return;
     };
-    // 2. Resolve any authorized managed `fabricd` route BEFORE evaluating direct-transport
-    //    carrier prohibition and BEFORE inserting into `running.bridges` (`BUG-03` / Codex R1 #4, #12).
+    // 2. Resolve any authorized managed `fabricd` route (direct `mh-bb-*` OR controller-compiled
+    //    multi-hop `hf-b-*` `meshharbor-relay` `udp_batch` route for `NonNeighborCarrier` peers)
+    //    BEFORE evaluating direct-transport carrier prohibition and BEFORE inserting into
+    //    `running.bridges` (`BUG-03` / Codex R1 #4, #12).
     let fabric_client = running
         .fabric
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let remote_key = remote.to_string();
-    let initial_via_route = fabric_client.as_ref().and_then(|c| {
+    let mut initial_via_route = fabric_client.as_ref().and_then(|c| {
         c.lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &remote_key)
     });
+    let mut initial_ctrl_route_meta: Option<SelectedControllerUdpRoute> = None;
+    if initial_via_route.is_none()
+        && !backbone::has_manual_backbone_env_override()
+        && let Some(selected) = resolve_controller_multihop_udp_route(
+            &running.carrier_policy,
+            &running.controller_relay_routes,
+            &running.controller_route_tracker,
+            remote.ip(),
+        )
+    {
+        tracing::debug!(
+            %remote,
+            route_id = %selected.route.route_id,
+            local_listen = %selected.route.local_listen_addr,
+            dst_node = %selected.dst_node_id,
+            admission_gen = selected.admission_gen,
+            "org-relay: wiring NonNeighborCarrier bridge via controller-compiled hf-b-* udp_batch listener"
+        );
+        initial_via_route = Some(selected.route.clone());
+        initial_ctrl_route_meta = Some(selected);
+    }
     let mut entries = running.bridges.lock().unwrap_or_else(|e| e.into_inner());
     // 2a. Resolve existing same/stale-generation ownership FIRST so duplicate
     //     redeliveries of a live managed bridge never emit false carrier refusals
@@ -2259,22 +3317,58 @@ fn install_bridge_for(
         }
     }
     if initial_via_route.is_none() && carrier_blocks_direct(&running.carrier_policy, remote.ip()) {
-        tracing::warn!(
-            %remote,
-            "org-relay: refusing direct backbone bridge to carrier-forbidden target in enforce mode (no managed fabricd route); notifying control plane"
-        );
-        emit_bridge_outcome(
-            grant.trial_id,
-            grant.generation,
-            grant.source_agent_id,
-            grant.target_agent_id,
-            remote,
-            RelayBridgeOutcomeReason::CarrierPolicyRefused,
-        );
-        return;
+        // P1-R3-4: Serialize immediate refusal publication against concurrent controller-route
+        // admission + `CarrierRouteRecovered` under `controller_route_tracker` (adopting a
+        // concurrently admitted controller route if one just arrived; otherwise enqueueing
+        // `CarrierPolicyRefused` while holding `tracker`!).
+        let dst_node_id =
+            resolve_non_neighbor_carrier_dst_node_id(&running.carrier_policy, remote.ip());
+        let mut refused = false;
+        {
+            let tr = running
+                .controller_route_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let adopted = dst_node_id.and_then(|dst| {
+                let routes_guard = running
+                    .controller_relay_routes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let route = routes_guard.get(&dst)?.clone();
+                let admission_gen = tr.admission_gen_by_dst.get(&dst).copied().unwrap_or(0);
+                Some(SelectedControllerUdpRoute {
+                    route,
+                    dst_node_id: dst,
+                    admission_gen,
+                })
+            });
+            if let Some(selected) = adopted {
+                initial_via_route = Some(selected.route.clone());
+                initial_ctrl_route_meta = Some(selected);
+            } else {
+                tracing::warn!(
+                    %remote,
+                    "org-relay: refusing direct backbone bridge to carrier-forbidden target in enforce mode (no managed fabricd route); notifying control plane"
+                );
+                emit_bridge_outcome(
+                    grant.trial_id,
+                    grant.generation,
+                    grant.source_agent_id,
+                    grant.target_agent_id,
+                    remote,
+                    RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                );
+                refused = true;
+            }
+        }
+        if refused {
+            return;
+        }
     }
     let registry = Arc::downgrade(&running.bridges);
     let carrier_slot = Arc::clone(&running.carrier_policy);
+    let controller_routes_slot = Arc::clone(&running.controller_relay_routes);
+    let controller_route_tracker = Arc::clone(&running.controller_route_tracker);
     // Atomically initialize `via_fabric` from the resolved managed route so
     // `prune_prohibited_direct_bridges` can never misclassify a pending managed bridge (Codex R1 #12).
     let via_fabric = Arc::new(std::sync::atomic::AtomicBool::new(
@@ -2323,15 +3417,12 @@ fn install_bridge_for(
                 let carrier_slot = Arc::clone(&carrier_slot);
                 let via_fabric = Arc::clone(&via_fabric_task);
                 async move {
-                    via_fabric.store(via.is_some(), std::sync::atomic::Ordering::SeqCst);
-                    if via.is_none()
-                        && carrier_blocks_direct(&carrier_slot, grant.remote.relay.ip())
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            CARRIER_POLICY_DIRECT_FORBIDDEN_ERR,
-                        ));
-                    }
+                    prepare_bridge_attempt_via_fabric(
+                        &carrier_slot,
+                        grant.remote.relay.ip(),
+                        via.is_some(),
+                        &via_fabric,
+                    )?;
                     backbone::start_authorized_bridge_via(grant, local, &policy, via).await
                 }
             },
@@ -2343,13 +3434,18 @@ fn install_bridge_for(
         )
         .await
         {
-            emit_bridge_outcome(
+            report_controller_route_bridge_failure(
+                &carrier_slot,
+                &controller_routes_slot,
+                &controller_route_tracker,
+                initial_ctrl_route_meta.as_ref(),
                 id,
                 generation,
                 source_agent_id,
                 target_agent_id,
                 remote,
                 failure_reason,
+                std::time::Instant::now(),
             );
         }
         if let Some(registry) = registry.upgrade() {
@@ -2511,7 +3607,24 @@ async fn probe_shared_fabric_route_once(
     // is hard-dead; inconclusive probe timeouts MUST preserve the shared route!
     match tokio::time::timeout(probe_timeout, client.list_routes()).await {
         Ok(Ok(routes)) => {
-            if routes.iter().any(|r| r.route_id == route.route_id) {
+            let is_controller_route = route
+                .route_id
+                .starts_with(RELAY_FABRIC_CONTROLLER_ROUTE_PREFIX);
+            let still_live = routes.iter().any(|r| {
+                if r.route_id != route.route_id {
+                    return false;
+                }
+                if is_controller_route {
+                    r.business_id == RELAY_FABRIC_BUSINESS_ID
+                        && r.protocol == fabric_client::L4Protocol::Udp
+                        && controller_relay_udp_dataplane_rank(r.dataplane_mode.as_deref()).is_some()
+                        && r.local_listen_addr.map(canonical_sock_addr)
+                            == Some(canonical_sock_addr(route.local_listen_addr))
+                } else {
+                    true
+                }
+            });
+            if still_live {
                 FabricBridgeFailureAction::KeepRouteNoRetry
             } else {
                 FabricBridgeFailureAction::InvalidateAndFallback
@@ -2614,12 +3727,17 @@ async fn classify_fabric_bridge_failure_with_timeout(
     let (Some(client), Some(route)) = (fabric_client, via_route) else {
         return FabricBridgeFailureAction::KeepRouteNoRetry;
     };
-    match client.lookup_active_route(&route.route_id) {
-        None => return FabricBridgeFailureAction::InvalidateAndFallback,
-        Some(active) if active.local_listen_addr != route.local_listen_addr => {
-            return FabricBridgeFailureAction::InvalidateAndFallback;
+    if !route
+        .route_id
+        .starts_with(RELAY_FABRIC_CONTROLLER_ROUTE_PREFIX)
+    {
+        match client.lookup_active_route(&route.route_id) {
+            None => return FabricBridgeFailureAction::InvalidateAndFallback,
+            Some(active) if active.local_listen_addr != route.local_listen_addr => {
+                return FabricBridgeFailureAction::InvalidateAndFallback;
+            }
+            Some(_) => {}
         }
-        Some(_) => {}
     }
     probe_shared_fabric_route_coalesced(client, route, probe_timeout).await
 }
@@ -4329,6 +5447,9 @@ machine_name = "box"
         fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
         let slot: RelayFabricSlot = Arc::new(RwLock::new(None));
         let carrier_slot: RelayCarrierPolicySlot = Arc::new(RwLock::new(None));
+        let controller_routes_slot: RelayControllerRoutesSlot = Arc::new(RwLock::new(HashMap::new()));
+        let controller_route_tracker: RelayControllerRouteTrackerSlot =
+            Arc::new(Mutex::new(ControllerRouteTracker::new()));
         let bridges: RelayBridgesSlot = Arc::new(Mutex::new(HashMap::new()));
         let (stop_tx, stop_rx) = watch::channel(false);
         let (_rec_tx, rec_rx) = watch::channel(0u64);
@@ -4339,7 +5460,10 @@ machine_name = "box"
             Some(fcfg),
             Arc::clone(&slot),
             Arc::clone(&carrier_slot),
+            Arc::clone(&controller_routes_slot),
+            Arc::clone(&controller_route_tracker),
             bridges,
+            None,
             false,
             stop_rx,
             rec_rx,
@@ -5136,6 +6260,15 @@ machine_name = "box"
                                                 ))),
                                                 kernel_fastpath: true,
                                                 persistent: false,
+                                                effective_chain: Vec::new(),
+                                                dataplane_mode: Some(match req.dataplane_mode {
+                                                    RouteDataplaneMode::Auto => "auto",
+                                                    RouteDataplaneMode::Splice => "splice",
+                                                    RouteDataplaneMode::Userspace => "userspace",
+                                                    RouteDataplaneMode::NftOffload => "nft_offload",
+                                                    RouteDataplaneMode::UdpBatch => "udp_batch",
+                                                }
+                                                .to_owned()),
                                             });
                                         }
                                         (
@@ -5779,6 +6912,8 @@ machine_name = "box"
                     local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 32000 + i as u16))),
                     kernel_fastpath: true,
                     persistent: true,
+                    effective_chain: Vec::new(),
+                    dataplane_mode: Some("splice".into()),
                 });
             }
         }
@@ -6625,7 +7760,14 @@ machine_name = "box"
             .unwrap()
             .insert(override_id, override_bridge);
         assert_eq!(
-            prune_prohibited_direct_bridges(&source.bridges, Some(&cp), true),
+            prune_prohibited_direct_bridges(
+                &source.bridges,
+                &source.carrier_policy,
+                &source.controller_relay_routes,
+                &source.controller_route_tracker,
+                Some(&cp),
+                true,
+            ),
             0,
             "manual operator override must protect active direct bridges from carrier pruning"
         );
@@ -6633,7 +7775,14 @@ machine_name = "box"
         assert!(!*override_dropped.borrow());
         // Without manual override, it IS pruned immediately.
         assert_eq!(
-            prune_prohibited_direct_bridges(&source.bridges, Some(&cp), false),
+            prune_prohibited_direct_bridges(
+                &source.bridges,
+                &source.carrier_policy,
+                &source.controller_relay_routes,
+                &source.controller_route_tracker,
+                Some(&cp),
+                false,
+            ),
             1
         );
         assert!(!source.bridges.lock().unwrap().contains_key(&override_id));
@@ -7519,6 +8668,1965 @@ machine_name = "box"
             }
             other => panic!("unexpected msg on replacement sink: {other:?}"),
         }
+    }
+
+    /// HarborFabric 7.4.0 alignment:
+    /// 1. Self-IP guard: skips any `backbone_endpoints` IP belonging to the local host /
+    ///    `table.local_node_id` (`local_self_ips`, self `fib` entry, or local NIC address) so a
+    ///    node like `isvoro-hk` NEVER registers a `manual_override` loopback-to-self `mh-bb-*` route.
+    /// 2. Multi-hop `NonNeighborCarrier` resolution: resolves `dst_node_id` from `table.fib[*].dst_ips`
+    ///    (normalized IP comparison), binds ONLY to a controller-compiled `hf-b-*` `meshharbor-relay`
+    ///    loopback UDP route whose `effective_chain.last() == Some(dst_node_id)` (never picking
+    ///    stale `mh-bb-*`, wrong business, TCP, or non-loopback routes), and wires `NativeBridge`
+    ///    with `via_fabric = true` over real loopback UDP (zero TCP-over-TCP).
+    /// 3. Fail-closed when no controller `hf-b-*` route exists for a `NonNeighborCarrier` peer.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn carrier_non_neighbor_resolves_controller_hf_b_udp_route_and_skips_self_ip() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use orgrelay::{
+            bind::BindSecret,
+            build_data, client, parse_data,
+            session::{Member, Session},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        // 1. Start a real target relay server and a real loopback UDP forwarder emulating
+        //    HarborFabric's controller-compiled `hf-b-*` multi-hop `udp_batch` listener.
+        let (target_ready_tx, mut target_ready_rx) = watch::channel(None);
+        let (target_relay, target_task) = start_listener(0, target_ready_tx).await.unwrap();
+        let target_port = target_ready_rx.borrow_and_update().unwrap();
+        let target_loopback = SocketAddr::from(([127, 0, 0, 1], target_port));
+
+        let ctrl_front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_listen_addr = ctrl_front.local_addr().unwrap();
+        let ctrl_back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_packets = Arc::new(AtomicUsize::new(0));
+        let ctrl_packets_srv = Arc::clone(&ctrl_packets);
+        let ctrl_proxy_task = tokio::spawn(async move {
+            let mut client_peer: Option<SocketAddr> = None;
+            let mut b1 = [0u8; 2048];
+            let mut b2 = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    r = ctrl_front.recv_from(&mut b1) => {
+                        let Ok((n, from)) = r else { break; };
+                        client_peer = Some(from);
+                        ctrl_packets_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = ctrl_back.send_to(&b1[..n], target_loopback).await;
+                    }
+                    r = ctrl_back.recv_from(&mut b2) => {
+                        let Ok((n, _)) = r else { break; };
+                        if let Some(p) = client_peer {
+                            ctrl_packets_srv.fetch_add(1, Ordering::SeqCst);
+                            let _ = ctrl_front.send_to(&b2[..n], p).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let isvoro_table = serde_json::json!({
+            "table_configured": true,
+            "table": {
+                "version": 1,
+                "generation": 12,
+                "local_node_id": "isvoro-hk",
+                "enforcement_mode": "enforce",
+                "no_transit": true,
+                "backup_only": false,
+                "exempt_businesses": [],
+                "local_self_ips": ["38.76.210.186"],
+                "authorized_neighbors": [
+                    {
+                        "peer_node_id": "hyonix-hk",
+                        "allowed_ips": ["103.131.130.148"],
+                        "forbidden_ips": [],
+                        "scope": "public_internet"
+                    }
+                ],
+                "fib": {
+                    "isvoro-hk": {
+                        "dst_node_id": "isvoro-hk",
+                        "dst_ips": ["38.76.210.186", "10.200.0.1"]
+                    },
+                    "hyonix-hk": {
+                        "dst_node_id": "hyonix-hk",
+                        "dst_ips": ["103.131.130.148"]
+                    },
+                    "hyonix-la": {
+                        "dst_node_id": "hyonix-la",
+                        "dst_ips": ["38.240.55.68/32"]
+                    },
+                    "ruvds-fra": {
+                        "dst_node_id": "ruvds-fra",
+                        "dst_ips": ["80.64.27.15"]
+                    }
+                },
+                "known_backbone_ips": ["38.240.55.68", "80.64.27.15"]
+            }
+        });
+
+        let mock = MockCarrierFabricd::start("isvoro-hk", Some((200, isvoro_table))).await;
+        {
+            let mut foreign = mock.foreign_routes.lock().await;
+            // Valid controller-compiled multi-hop UDP route for `hyonix-la`!
+            foreign.push(fabric_client::ListedFabricRoute {
+                route_id: "hf-b-relay-isvoro-la".into(),
+                business_id: RELAY_FABRIC_BUSINESS_ID.into(),
+                protocol: fabric_client::L4Protocol::Udp,
+                target_node_id: "hyonix-la".into(),
+                target_addr: "38.240.55.68:3478".into(),
+                local_listen_addr: Some(ctrl_listen_addr),
+                kernel_fastpath: true,
+                persistent: true,
+                effective_chain: vec![
+                    "isvoro-hk".into(),
+                    "hyonix-hk".into(),
+                    "hyonix-la".into(),
+                ],
+                dataplane_mode: Some("udp_batch".into()),
+            });
+            // Decoys for `ruvds-fra` that MUST ALL BE REJECTED:
+            // (a) stale locally-registered `mh-bb-*` prefix
+            foreign.push(fabric_client::ListedFabricRoute {
+                route_id: "mh-bb-stale-fra".into(),
+                business_id: RELAY_FABRIC_BUSINESS_ID.into(),
+                protocol: fabric_client::L4Protocol::Udp,
+                target_node_id: "ruvds-fra".into(),
+                target_addr: "80.64.27.15:3478".into(),
+                local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 44501))),
+                kernel_fastpath: true,
+                persistent: true,
+                effective_chain: vec!["isvoro-hk".into(), "hyonix-hk".into(), "ruvds-fra".into()],
+                dataplane_mode: Some("udp_batch".into()),
+            });
+            // (b) wrong business_id
+            foreign.push(fabric_client::ListedFabricRoute {
+                route_id: "hf-b-vpn-fra".into(),
+                business_id: "meshharbor-vpn".into(),
+                protocol: fabric_client::L4Protocol::Udp,
+                target_node_id: "ruvds-fra".into(),
+                target_addr: "80.64.27.15:3478".into(),
+                local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 44502))),
+                kernel_fastpath: true,
+                persistent: true,
+                effective_chain: vec!["isvoro-hk".into(), "ruvds-fra".into()],
+                dataplane_mode: Some("udp_batch".into()),
+            });
+            // (c) wrong protocol (TCP instead of UDP)
+            foreign.push(fabric_client::ListedFabricRoute {
+                route_id: "hf-b-tcp-fra".into(),
+                business_id: RELAY_FABRIC_BUSINESS_ID.into(),
+                protocol: fabric_client::L4Protocol::Tcp,
+                target_node_id: "ruvds-fra".into(),
+                target_addr: "80.64.27.15:3478".into(),
+                local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 44503))),
+                kernel_fastpath: true,
+                persistent: true,
+                effective_chain: vec!["isvoro-hk".into(), "ruvds-fra".into()],
+                dataplane_mode: Some("splice".into()),
+            });
+            // (d) non-loopback listener address
+            foreign.push(fabric_client::ListedFabricRoute {
+                route_id: "hf-b-nonloop-fra".into(),
+                business_id: RELAY_FABRIC_BUSINESS_ID.into(),
+                protocol: fabric_client::L4Protocol::Udp,
+                target_node_id: "ruvds-fra".into(),
+                target_addr: "80.64.27.15:3478".into(),
+                local_listen_addr: Some(SocketAddr::from(([10, 0, 0, 5], 44504))),
+                kernel_fastpath: true,
+                persistent: true,
+                effective_chain: vec!["isvoro-hk".into(), "ruvds-fra".into()],
+                dataplane_mode: Some("udp_batch".into()),
+            });
+            // (e) HFT1 / TCP-trunk / splice dataplane_mode on a UDP route -> MUST BE REJECTED!
+            foreign.push(fabric_client::ListedFabricRoute {
+                route_id: "hf-b-hft1-fra".into(),
+                business_id: RELAY_FABRIC_BUSINESS_ID.into(),
+                protocol: fabric_client::L4Protocol::Udp,
+                target_node_id: "ruvds-fra".into(),
+                target_addr: "80.64.27.15:3478".into(),
+                local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 44505))),
+                kernel_fastpath: true,
+                persistent: true,
+                effective_chain: vec!["isvoro-hk".into(), "ruvds-fra".into()],
+                dataplane_mode: Some("multiplexed_trunk".into()),
+            });
+            foreign.push(fabric_client::ListedFabricRoute {
+                route_id: "hf-b-splice-fra".into(),
+                business_id: RELAY_FABRIC_BUSINESS_ID.into(),
+                protocol: fabric_client::L4Protocol::Udp,
+                target_node_id: "ruvds-fra".into(),
+                target_addr: "80.64.27.15:3478".into(),
+                local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], 44506))),
+                kernel_fastpath: true,
+                persistent: true,
+                effective_chain: vec!["isvoro-hk".into(), "ruvds-fra".into()],
+                dataplane_mode: Some("prewarmed_splice".into()),
+            });
+        }
+
+        let endpoints = [
+            "38.76.210.186:3478",   // SELF IP (via local_self_ips + fib[isvoro-hk]) -> MUST SKIP!
+            "10.200.0.1:3478",      // SELF IP (via fib[isvoro-hk]) -> MUST SKIP!
+            "103.131.130.148:3478", // Authorized neighbor (hyonix-hk) -> register mh-bb-*
+            "38.240.55.68:3478",    // NonNeighborCarrier (hyonix-la) -> controller hf-b-* route!
+            "80.64.27.15:3478",     // NonNeighborCarrier (ruvds-fra) -> NO valid hf-b-* route -> fail closed!
+            "198.51.100.77:3478",   // CustomExternal -> untouched operator freedom
+        ];
+        let policy = permissive_backbone_policy_for(&endpoints, "eth0");
+        let policy_c = policy.clone();
+        let eps_vec: Vec<String> = endpoints.iter().map(|s| (*s).to_owned()).collect();
+        let desired_provider: RelayDesiredSnapshotFn =
+            Arc::new(move || (Some(policy_c.clone()), eps_vec.clone(), Vec::new()));
+
+        let mut fcfg = FabricClientConfig::for_socket(&mock.sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let (source_ready_tx, mut source_ready_rx) = watch::channel(None);
+        let (_rec_tx, rec_rx) = watch::channel(0u64);
+        let (source_relay, ctrl) = start_listener_with_fabric(
+            0,
+            source_ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+        let source_port = source_ready_rx.borrow_and_update().unwrap();
+        let source_loopback = SocketAddr::from(([127, 0, 0, 1], source_port));
+
+        // Wait for supervisor to fetch routing table, index `hf-b-relay-isvoro-la`, and reconcile.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ctrl_ready = source_relay
+                    .controller_relay_routes
+                    .read()
+                    .unwrap()
+                    .contains_key("hyonix-la");
+                let reg_ready = mock
+                    .registered_routes
+                    .lock()
+                    .await
+                    .contains_key(&relay_backbone_route_id("103.131.130.148:3478"));
+                if ctrl_ready && reg_ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("supervisor must index controller hf-b-* route and reconcile neighbors");
+
+        // Verify self-IPs (`38.76.210.186`, `10.200.0.1`) and non-neighbor peers (`38.240.55.68`,
+        // `80.64.27.15`) NEVER registered `mh-bb-*` routes (zero loopback-to-self or manual_override leak).
+        {
+            let reqs = mock.registered_routes.lock().await;
+            let bb_targets: BTreeSet<String> = reqs
+                .values()
+                .filter(|r| r.route_id.starts_with(RELAY_FABRIC_BACKBONE_PREFIX))
+                .map(|r| r.target_addr.clone())
+                .collect();
+            let expected_bb: BTreeSet<String> =
+                ["103.131.130.148:3478", "198.51.100.77:3478"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+            assert_eq!(
+                bb_targets, expected_bb,
+                "self-IPs and NonNeighborCarrier peers must never emit local mh-bb-* routes"
+            );
+        }
+
+        // Verify local host interface IP is also rejected by `is_local_self_endpoint` in carrier mode.
+        {
+            let cp = source_relay.carrier_policy.read().unwrap().clone().unwrap();
+            let mut fake_host_ips = std::collections::HashSet::new();
+            fake_host_ips.insert("203.0.113.186".parse::<IpAddr>().unwrap());
+            assert!(is_local_self_endpoint(
+                "203.0.113.186:3478".parse().unwrap(),
+                Some(&cp),
+                &fake_host_ips,
+                Some(3478),
+            ));
+            assert!(is_local_self_endpoint(
+                "[::ffff:38.76.210.186]:3478".parse().unwrap(),
+                Some(&cp),
+                &std::collections::HashSet::new(),
+                Some(3478),
+            ));
+            // Normalized IPv4-mapped IPv6 lookup resolves `hyonix-la` controller route too!
+            let mapped = resolve_controller_multihop_udp_route(
+                &source_relay.carrier_policy,
+                &source_relay.controller_relay_routes,
+                &source_relay.controller_route_tracker,
+                "::ffff:38.240.55.68".parse().unwrap(),
+            )
+            .expect("IPv4-mapped NonNeighborCarrier IP must resolve hf-b-* route");
+            assert_eq!(mapped.route.route_id, "hf-b-relay-isvoro-la");
+            assert_eq!(mapped.route.local_listen_addr, ctrl_listen_addr);
+            assert!(mapped.admission_gen >= 1);
+
+            // `ruvds-fra` decoys must all be ignored (fail closed).
+            assert!(
+                resolve_controller_multihop_udp_route(
+                    &source_relay.carrier_policy,
+                    &source_relay.controller_relay_routes,
+                    &source_relay.controller_route_tracker,
+                    "80.64.27.15".parse().unwrap(),
+                )
+                .is_none(),
+                "stale mh-bb-*, wrong business, TCP, and non-loopback routes must never be picked"
+            );
+        }
+
+        // 2. Fail-closed check: `install_bridge_for` refuses `ruvds-fra` (`80.64.27.15:3478`)
+        //    since no valid controller `hf-b-*` route exists for it.
+        install_bridge_for(
+            &source_relay,
+            meshharbor_remote_control::signaling::RelayBridgeWire {
+                trial_id: ObjectId::new(),
+                generation: 1,
+                source_agent_id: ObjectId::new(),
+                target_agent_id: ObjectId::new(),
+                local_vni: 99,
+                local_generation: 1,
+                local_bind_secret: BASE64.encode([1; 32]),
+                remote_endpoint: "80.64.27.15:3478".into(),
+                remote_vni: 100,
+                remote_generation: 1,
+                remote_bind_secret: BASE64.encode([2; 32]),
+                max_lifetime_secs: 30,
+            },
+            policy.clone(),
+        );
+        assert!(
+            source_relay.bridges.lock().unwrap().is_empty(),
+            "NonNeighborCarrier without a valid controller hf-b-* route must fail closed"
+        );
+
+        // 3. End-to-end real UDP bridge for `NonNeighborCarrier` `hyonix-la` (`38.240.55.68:3478`)
+        //    wired through controller-compiled `hf-b-relay-isvoro-la` (`via_fabric == true`)!
+        for (running, vni, secrets) in [
+            (&source_relay, 41, [[11; 32], [12; 32]]),
+            (&target_relay, 83, [[21; 32], [22; 32]]),
+        ] {
+            let now = Instant::now();
+            assert!(running.handle.install(Session {
+                vni,
+                generation: 1,
+                members: [
+                    Member {
+                        wg_public: [1; 32],
+                        secret: BindSecret::from_bytes(secrets[0]),
+                    },
+                    Member {
+                        wg_public: [2; 32],
+                        secret: BindSecret::from_bytes(secrets[1]),
+                    },
+                ],
+                bound: [None, None],
+                max_lifetime: now + Duration::from_secs(30),
+                idle_deadline: now + Duration::from_secs(30),
+                bind_deadline: now + Duration::from_secs(10),
+            }));
+        }
+        let a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client::bind(
+            &a,
+            source_loopback,
+            41,
+            1,
+            &BindSecret::from_bytes([11; 32]),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        client::bind(
+            &b,
+            target_loopback,
+            83,
+            1,
+            &BindSecret::from_bytes([22; 32]),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        let trial_id = ObjectId::new();
+        install_bridge_for(
+            &source_relay,
+            meshharbor_remote_control::signaling::RelayBridgeWire {
+                trial_id,
+                generation: 1,
+                source_agent_id: ObjectId::new(),
+                target_agent_id: ObjectId::new(),
+                local_vni: 41,
+                local_generation: 1,
+                local_bind_secret: BASE64.encode([12; 32]),
+                remote_endpoint: "38.240.55.68:3478".into(),
+                remote_vni: 83,
+                remote_generation: 1,
+                remote_bind_secret: BASE64.encode([21; 32]),
+                max_lifetime_secs: 30,
+            },
+            policy,
+        );
+        {
+            let bridges = source_relay.bridges.lock().unwrap();
+            let installed = bridges
+                .get(&trial_id)
+                .expect("NonNeighborCarrier with controller hf-b-* route must install NativeBridge");
+            assert!(
+                installed.via_fabric.load(Ordering::SeqCst),
+                "controller-routed NativeBridge must report via_fabric = true"
+            );
+        }
+
+        // Send a real datagram from member `a` -> `source_relay` -> `hf-b-relay-isvoro-la` UDP
+        // loopback proxy -> `target_relay` -> member `b`!
+        let payload = b"multihop-udp-batch-ok";
+        let frame = build_data(41, payload);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut rx_buf = [0u8; 2048];
+            loop {
+                a.send_to(&frame, source_loopback).await.unwrap();
+                if let Ok(Ok((n, _))) =
+                    tokio::time::timeout(Duration::from_millis(80), b.recv_from(&mut rx_buf)).await
+                    && let Some((vni, got)) = parse_data(&rx_buf[..n])
+                    && vni == 83
+                    && got == payload
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("UDP datagram must traverse controller-compiled hf-b-* loopback listener end-to-end");
+        assert!(
+            ctrl_packets.load(Ordering::SeqCst) > 0,
+            "packets must traverse the controller-compiled hf-b-* loopback UDP socket"
+        );
+
+        stop_controller(ctrl).await;
+        ctrl_proxy_task.abort();
+        target_task.abort();
+        let _ = target_task.await;
+        mock.stop().await;
+    }
+
+    #[test]
+    fn index_controller_relay_udp_routes_prefers_udp_batch_and_rejects_tcp_trunks() {
+        let mk = |route_id: &str, dst: &str, port: u16, mode: Option<&str>| {
+            fabric_client::ListedFabricRoute {
+                route_id: route_id.into(),
+                business_id: RELAY_FABRIC_BUSINESS_ID.into(),
+                protocol: fabric_client::L4Protocol::Udp,
+                target_node_id: dst.into(),
+                target_addr: "38.240.55.68:3478".into(),
+                local_listen_addr: Some(SocketAddr::from(([127, 0, 0, 1], port))),
+                kernel_fastpath: true,
+                persistent: true,
+                effective_chain: vec!["isvoro-hk".into(), dst.into()],
+                dataplane_mode: mode.map(str::to_owned),
+            }
+        };
+
+        // 1. Strict preference: `udp_batch` beats `nft_offload` > `auto`/`None` > `userspace`,
+        //    even when the non-preferred route has a lexicographically smaller route_id!
+        let routes = vec![
+            mk("hf-b-0-userspace", "dst-a", 41001, Some("userspace")),
+            mk("hf-b-1-legacy", "dst-a", 41002, None),
+            mk("hf-b-2-nft", "dst-a", 41003, Some("nft_offload")),
+            mk("hf-b-9-batch", "dst-a", 41004, Some("udp_batch")),
+            // `nft_offload` preferred over legacy `None` / `auto` / `userspace`
+            mk("hf-b-0-auto", "dst-b", 41005, Some("auto")),
+            mk("hf-b-9-nft", "dst-b", 41006, Some("nft_offload")),
+            // Legacy fabricd omitting `dataplane_mode` (`None`) stays backward compatible
+            mk("hf-b-legacy-only", "dst-legacy", 41007, None),
+            // HFT1 TCP trunks, splice, prewarmed_splice, and unknown modes MUST ALL BE REJECTED!
+            mk("hf-b-bad-splice", "dst-bad", 41008, Some("splice")),
+            mk("hf-b-bad-prewarm", "dst-bad", 41009, Some("prewarmed_splice")),
+            mk("hf-b-bad-trunk", "dst-bad", 41010, Some("multiplexed_trunk")),
+            mk("hf-b-bad-hft1", "dst-bad", 41011, Some("hft1")),
+            mk("hf-b-bad-tcp", "dst-bad", 41012, Some("tcp_trunk")),
+        ];
+
+        let indexed = index_controller_relay_udp_routes(&routes);
+        assert_eq!(indexed.get("dst-a").unwrap().route_id, "hf-b-9-batch");
+        assert_eq!(indexed.get("dst-b").unwrap().route_id, "hf-b-9-nft");
+        assert_eq!(
+            indexed.get("dst-legacy").unwrap().route_id,
+            "hf-b-legacy-only"
+        );
+        assert!(
+            !indexed.contains_key("dst-bad"),
+            "TCP/HFT1/splice/trunk dataplane modes must NEVER be admitted for UDP relay bridges"
+        );
+    }
+
+    /// Regression test for `P1-2`:
+    /// When a transient failure evicts a controller-compiled `hf-b-*` route from
+    /// `controller_routes_slot`, the supervisor MUST reconcile against the actual
+    /// shared slot (not a stale local snapshot) so recovery with the **identical**
+    /// `(route_id, local_listen_addr)` re-admits the route AND emits
+    /// `CarrierRouteRecovered` — BOTH when `fabricd` momentarily withdraws & restores
+    /// the identical listing AND when `fabricd` keeps listing the identical route
+    /// (with bounded exponential backoff preventing tight-looping on a dead socket).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn controller_route_eviction_recovers_with_identical_listing_and_emits_recovery() {
+        let _guard = global_state_test_lock().lock().await;
+        {
+            let mut st = outcome_delivery().lock().unwrap();
+            st.queue.clear();
+            if let Some(c) = st.active_cancel.take() {
+                c.cancel();
+            }
+            st.sink_gen = 0;
+            st.local_agent_id = None;
+        }
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(32);
+        let _ws_guard = attach_ws_sink(Some(ObjectId::new()), ws_tx);
+
+        let isvoro_table = serde_json::json!({
+            "table_configured": true,
+            "table": {
+                "version": 1,
+                "generation": 15,
+                "local_node_id": "isvoro-hk",
+                "enforcement_mode": "enforce",
+                "no_transit": true,
+                "backup_only": false,
+                "exempt_businesses": [],
+                "local_self_ips": ["38.76.210.186"],
+                "authorized_neighbors": [],
+                "fib": {
+                    "isvoro-hk": {
+                        "dst_node_id": "isvoro-hk",
+                        "dst_ips": ["38.76.210.186"]
+                    },
+                    "hyonix-la": {
+                        "dst_node_id": "hyonix-la",
+                        "dst_ips": ["38.240.55.68/32"]
+                    }
+                },
+                "known_backbone_ips": ["38.240.55.68"]
+            }
+        });
+        let identical_listen = SocketAddr::from(([127, 0, 0, 1], 44777));
+        let identical_route = fabric_client::ListedFabricRoute {
+            route_id: "hf-b-relay-isvoro-la-identical".into(),
+            business_id: RELAY_FABRIC_BUSINESS_ID.into(),
+            protocol: fabric_client::L4Protocol::Udp,
+            target_node_id: "hyonix-la".into(),
+            target_addr: "38.240.55.68:3478".into(),
+            local_listen_addr: Some(identical_listen),
+            kernel_fastpath: true,
+            persistent: true,
+            effective_chain: vec!["isvoro-hk".into(), "hyonix-hk".into(), "hyonix-la".into()],
+            dataplane_mode: Some("udp_batch".into()),
+        };
+
+        let mock = MockCarrierFabricd::start("isvoro-hk", Some((200, isvoro_table))).await;
+        mock.foreign_routes.lock().await.push(identical_route.clone());
+
+        let endpoints = ["38.240.55.68:3478"];
+        let policy = permissive_backbone_policy_for(&endpoints, "eth0");
+        let policy_c = policy.clone();
+        let eps_vec: Vec<String> = endpoints.iter().map(|s| (*s).to_owned()).collect();
+        let desired_provider: RelayDesiredSnapshotFn =
+            Arc::new(move || (Some(policy_c.clone()), eps_vec.clone(), Vec::new()));
+
+        let mut fcfg = FabricClientConfig::for_socket(&mock.sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let (ready_tx, mut ready_rx) = watch::channel(None);
+        let (rec_tx, rec_rx) = watch::channel(0u64);
+        let (relay, ctrl) = start_listener_with_fabric(
+            0,
+            ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+        // Wait until the local relay listener publishes its bound port before installing bridges.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ready_rx.borrow_and_update().is_none() {
+                ready_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("relay listener must publish bound port");
+        // Use fast bounded backoff in test so cooldown + exponential backoff are verified quickly.
+        {
+            let mut tr = relay.controller_route_tracker.lock().unwrap();
+            tr.evict_backoff_base = Duration::from_millis(120);
+            tr.evict_backoff_max = Duration::from_millis(480);
+        }
+
+        let expect_recovery_msg = |msg: meshharbor_remote_control::signaling::ClientMsg| match msg {
+            meshharbor_remote_control::signaling::ClientMsg::OverlayRelayBridgeOutcome {
+                reason,
+                remote_endpoint,
+                ..
+            } => {
+                assert_eq!(remote_endpoint, "38.240.55.68:3478");
+                assert_eq!(
+                    reason,
+                    meshharbor_remote_control::signaling::RelayBridgeOutcomeReason::CarrierRouteRecovered
+                );
+            }
+            other => panic!("expected CarrierRouteRecovered, got {other:?}"),
+        };
+
+        // 1. Initial discovery admits `hf-b-relay-isvoro-la-identical` and emits initial recovery.
+        let initial_msg = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+            .await
+            .expect("initial controller route discovery must emit CarrierRouteRecovered")
+            .unwrap();
+        expect_recovery_msg(initial_msg);
+        assert_eq!(
+            relay
+                .controller_relay_routes
+                .read()
+                .unwrap()
+                .get("hyonix-la")
+                .map(|r| (r.route_id.as_str(), r.local_listen_addr)),
+            Some(("hf-b-relay-isvoro-la-identical", identical_listen))
+        );
+
+        // 2. Evict route while `fabricd` STILL lists the exact identical `(route_id, listen_addr)`:
+        //    - Immediately after eviction, quarantine holds it out (no tight-loop re-admission!).
+        //    - After the bounded cooldown (`120ms`), supervisor re-admits the IDENTICAL route
+        //      and emits a fresh `CarrierRouteRecovered` notification!
+        let gen1 = relay
+            .controller_route_tracker
+            .lock()
+            .unwrap()
+            .admission_gen_by_dst
+            .get("hyonix-la")
+            .copied()
+            .expect("initial admission must assign admission_gen");
+        let evicted = evict_controller_route(
+            &relay.controller_relay_routes,
+            &relay.controller_route_tracker,
+            "hf-b-relay-isvoro-la-identical",
+            identical_listen,
+            gen1,
+            std::time::Instant::now(),
+        );
+        assert!(evicted);
+        assert!(
+            relay.controller_relay_routes.read().unwrap().is_empty(),
+            "eviction must clear controller_routes_slot immediately"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            relay.controller_relay_routes.read().unwrap().is_empty(),
+            "quarantine backoff must prevent immediate tight-loop re-admission while identical listing never disappeared"
+        );
+
+        let recovered_same_listing = tokio::time::timeout(Duration::from_secs(3), ws_rx.recv())
+            .await
+            .expect("evicted controller route with identical listing must recover after cooldown and emit CarrierRouteRecovered")
+            .unwrap();
+        expect_recovery_msg(recovered_same_listing);
+        assert_eq!(
+            relay
+                .controller_relay_routes
+                .read()
+                .unwrap()
+                .get("hyonix-la")
+                .map(|r| (r.route_id.as_str(), r.local_listen_addr)),
+            Some(("hf-b-relay-isvoro-la-identical", identical_listen))
+        );
+
+        // 3. Evict a second time AND simulate `fabricd` temporarily withdrawing the route
+        //    before re-publishing the IDENTICAL `(route_id, local_listen_addr)`:
+        //    - Backoff streak increments (`240ms`) if it had stayed listed,
+        //    - Because `fabricd` drops it (`observed_absent = true`) and then restores the
+        //      identical listing, supervisor re-admits immediately on reappearance and emits
+        //      a fresh `CarrierRouteRecovered`!
+        mock.foreign_routes.lock().await.clear();
+        let gen2 = relay
+            .controller_route_tracker
+            .lock()
+            .unwrap()
+            .admission_gen_by_dst
+            .get("hyonix-la")
+            .copied()
+            .expect("re-admission must assign fresh admission_gen");
+        assert!(gen2 > gen1);
+        let evicted2 = evict_controller_route(
+            &relay.controller_relay_routes,
+            &relay.controller_route_tracker,
+            "hf-b-relay-isvoro-la-identical",
+            identical_listen,
+            gen2,
+            std::time::Instant::now(),
+        );
+        assert!(evicted2);
+        // Wait for supervisor to observe the route absent from `GET /v1/routes`.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let absent_seen = relay
+                    .controller_route_tracker
+                    .lock()
+                    .unwrap()
+                    .evictions
+                    .get(&("hf-b-relay-isvoro-la-identical".to_owned(), identical_listen))
+                    .is_some_and(|ev| ev.observed_absent && ev.consecutive_evictions == 2);
+                if absent_seen {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("supervisor must mark quarantined route observed_absent and preserve backoff streak");
+
+        // Restore the exact identical route and wake reconcile -> immediate re-admission!
+        mock.foreign_routes.lock().await.push(identical_route);
+        rec_tx.send_modify(|n| *n += 1);
+        let recovered_after_absent = tokio::time::timeout(Duration::from_secs(3), ws_rx.recv())
+            .await
+            .expect("identical controller route reappearing after absence must re-admit and emit CarrierRouteRecovered")
+            .unwrap();
+        expect_recovery_msg(recovered_after_absent);
+        assert_eq!(
+            relay
+                .controller_relay_routes
+                .read()
+                .unwrap()
+                .get("hyonix-la")
+                .map(|r| (r.route_id.as_str(), r.local_listen_addr)),
+            Some(("hf-b-relay-isvoro-la-identical", identical_listen))
+        );
+
+        stop_controller(ctrl).await;
+        mock.stop().await;
+    }
+
+    /// Regression test for `P1-R2-6`:
+    /// Capture `admission_gen` with the selected controller `hf-b-*` route and fence BOTH
+    /// `evict_controller_route` AND `CarrierPolicyRefused` reporting against that generation:
+    /// 1. Listener A (`gen=1`) replaced by Listener B (`gen=2`, emitting `CarrierRouteRecovered`):
+    ///    stale A failure arrives (both direct failure handler and real in-flight `install_bridge_for`!)
+    ///    -> B stays live in `controller_relay_routes` AND `CarrierPolicyRefused` is NOT emitted!
+    /// 2. Identical-address replacement (`gen=2` evicted -> re-admitted with identical `(route_id, addr)`
+    ///    at `gen=3`): stale `gen=2` failure arrives -> `gen=3` stays live AND `CarrierPolicyRefused`
+    ///    is NOT emitted!
+    /// 3. Live `gen=3` failure arrives -> DOES evict AND DOES emit `CarrierPolicyRefused`!
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn p1_r2_6_stale_controller_route_failure_fenced_by_admission_gen_never_evicts_or_revokes_replacement() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use meshharbor_remote_control::signaling::{
+            ClientMsg, RelayBridgeOutcomeReason, RelayBridgeWire,
+        };
+
+        let _guard = global_state_test_lock().lock().await;
+        {
+            let mut st = outcome_delivery().lock().unwrap();
+            st.queue.clear();
+            if let Some(c) = st.active_cancel.take() {
+                c.cancel();
+            }
+            st.sink_gen = 0;
+            st.local_agent_id = None;
+        }
+
+        let local_agent_id = ObjectId::new();
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(32);
+        let _sink = attach_ws_sink(Some(local_agent_id), ws_tx);
+
+        // Bind a dead/blackholed UDP socket A (never responds to bridge bind) and a
+        // replacement listener B on a distinct loopback port.
+        let blackhole_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listen_a = blackhole_a.local_addr().unwrap();
+        let sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listen_b = sock_b.local_addr().unwrap();
+        assert_ne!(listen_a, listen_b);
+
+        let route_a = fabric_client::ListedFabricRoute {
+            route_id: "hf-b-relay-isvoro-la-fenced".into(),
+            business_id: RELAY_FABRIC_BUSINESS_ID.into(),
+            protocol: fabric_client::L4Protocol::Udp,
+            target_node_id: "hyonix-la".into(),
+            target_addr: "38.240.55.68:3478".into(),
+            local_listen_addr: Some(listen_a),
+            kernel_fastpath: true,
+            persistent: true,
+            effective_chain: vec!["isvoro-hk".into(), "hyonix-la".into()],
+            dataplane_mode: Some("udp_batch".into()),
+        };
+        let route_b = fabric_client::ListedFabricRoute {
+            local_listen_addr: Some(listen_b),
+            ..route_a.clone()
+        };
+
+        let isvoro_table = serde_json::json!({
+            "table_configured": true,
+            "table": {
+                "version": 1,
+                "generation": 21,
+                "local_node_id": "isvoro-hk",
+                "enforcement_mode": "enforce",
+                "no_transit": true,
+                "backup_only": false,
+                "exempt_businesses": [],
+                "local_self_ips": ["38.76.210.186"],
+                "authorized_neighbors": [],
+                "fib": {
+                    "isvoro-hk": {
+                        "dst_node_id": "isvoro-hk",
+                        "dst_ips": ["38.76.210.186"]
+                    },
+                    "hyonix-la": {
+                        "dst_node_id": "hyonix-la",
+                        "dst_ips": ["38.240.55.68/32"]
+                    }
+                },
+                "known_backbone_ips": ["38.240.55.68"]
+            }
+        });
+        let mock = MockCarrierFabricd::start("isvoro-hk", Some((200, isvoro_table))).await;
+        mock.foreign_routes.lock().await.push(route_a);
+
+        let endpoints = ["38.240.55.68:3478"];
+        let policy = permissive_backbone_policy_for(&endpoints, "eth0");
+        let policy_provider = policy.clone();
+        let eps_vec: Vec<String> = endpoints.iter().map(|s| (*s).to_owned()).collect();
+        let desired_provider: RelayDesiredSnapshotFn =
+            Arc::new(move || (Some(policy_provider.clone()), eps_vec.clone(), Vec::new()));
+
+        let mut fcfg = FabricClientConfig::for_socket(&mock.sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let (ready_tx, mut ready_rx) = watch::channel(None);
+        let (rec_tx, rec_rx) = watch::channel(0u64);
+        let (relay, ctrl) = start_listener_with_fabric(
+            0,
+            ready_tx,
+            Some(fcfg),
+            false,
+            rec_rx,
+            desired_provider,
+        )
+        .await
+        .unwrap();
+        // Wait until the local relay listener publishes its bound port before installing bridges.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ready_rx.borrow_and_update().is_none() {
+                ready_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("relay listener must publish bound port");
+        {
+            let mut tr = relay.controller_route_tracker.lock().unwrap();
+            tr.evict_backoff_base = Duration::from_millis(80);
+            tr.evict_backoff_max = Duration::from_millis(320);
+        }
+
+        async fn recv_for_target(
+            rx: &mut tokio::sync::mpsc::Receiver<ClientMsg>,
+            wait: Duration,
+        ) -> Option<ClientMsg> {
+            let deadline = tokio::time::Instant::now() + wait;
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return None;
+                }
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(Some(msg)) => {
+                        let is_ours = matches!(
+                            &msg,
+                            ClientMsg::OverlayRelayBridgeOutcome {
+                                remote_endpoint,
+                                ..
+                            } if remote_endpoint == "38.240.55.68:3478"
+                        );
+                        if is_ours {
+                            return Some(msg);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        // 1. Wait for initial admission of listener A (`gen=1`) + `CarrierRouteRecovered`.
+        let init_msg = recv_for_target(&mut ws_rx, Duration::from_secs(5))
+            .await
+            .expect("initial admission of A must emit CarrierRouteRecovered");
+        assert!(matches!(
+            init_msg,
+            ClientMsg::OverlayRelayBridgeOutcome {
+                reason: RelayBridgeOutcomeReason::CarrierRouteRecovered,
+                ..
+            }
+        ));
+        let selected_a = resolve_controller_multihop_udp_route(
+            &relay.carrier_policy,
+            &relay.controller_relay_routes,
+            &relay.controller_route_tracker,
+            "38.240.55.68".parse().unwrap(),
+        )
+        .expect("listener A must be selected");
+        assert_eq!(selected_a.route.local_listen_addr, listen_a);
+        assert_eq!(selected_a.admission_gen, 1);
+
+        // Install local session `vni = 11` on `relay` so the LOCAL leg binds cleanly and
+        // bridge A's bind stalls ONLY on the remote leg against blackholed listener A!
+        {
+            use tunnel_core::overlay::orgrelay::{
+                bind::BindSecret,
+                session::{Member, Session},
+            };
+            let now = std::time::Instant::now();
+            assert!(relay.handle.install(Session {
+                vni: 11,
+                generation: 1,
+                members: [
+                    Member {
+                        wg_public: [1; 32],
+                        secret: BindSecret::from_bytes([3; 32]),
+                    },
+                    Member {
+                        wg_public: [2; 32],
+                        secret: BindSecret::from_bytes([5; 32]),
+                    },
+                ],
+                bound: [None, None],
+                max_lifetime: now + Duration::from_secs(30),
+                idle_deadline: now + Duration::from_secs(30),
+                bind_deadline: now + Duration::from_secs(10),
+            }));
+        }
+
+        // Start a REAL bridge against listener A whose remote leg targets blackholed A;
+        // once B replaces A and emits recovery, we close `blackhole_a` so A fails with
+        // `ConnectionRefused` -> `InvalidateAndFallback` -> `CarrierPolicyRefused`!
+        let trial_a = ObjectId::new();
+        install_bridge_for(
+            &relay,
+            RelayBridgeWire {
+                trial_id: trial_a,
+                generation: 1,
+                source_agent_id: local_agent_id,
+                target_agent_id: ObjectId::new(),
+                local_vni: 11,
+                local_generation: 1,
+                local_bind_secret: BASE64.encode([3; 32]),
+                remote_endpoint: "38.240.55.68:3478".into(),
+                remote_vni: 22,
+                remote_generation: 1,
+                remote_bind_secret: BASE64.encode([4; 32]),
+                max_lifetime_secs: 1,
+            },
+            policy.clone(),
+        );
+        assert!(
+            relay.bridges.lock().unwrap().contains_key(&trial_a),
+            "bridge A must be installed in flight against listener A"
+        );
+
+        // Replace listener A with listener B (`gen=2`) BEFORE bridge A's bind fails!
+        *mock.foreign_routes.lock().await = vec![route_b.clone()];
+        rec_tx.send_modify(|n| *n += 1);
+        let rec_b = recv_for_target(&mut ws_rx, Duration::from_secs(5))
+            .await
+            .expect("replacement listener B must emit CarrierRouteRecovered");
+        assert!(matches!(
+            rec_b,
+            ClientMsg::OverlayRelayBridgeOutcome {
+                reason: RelayBridgeOutcomeReason::CarrierRouteRecovered,
+                ..
+            }
+        ));
+        let selected_b_gen2 = resolve_controller_multihop_udp_route(
+            &relay.carrier_policy,
+            &relay.controller_relay_routes,
+            &relay.controller_route_tracker,
+            "38.240.55.68".parse().unwrap(),
+        )
+        .expect("listener B must be live");
+        assert_eq!(selected_b_gen2.route.local_listen_addr, listen_b);
+        assert!(selected_b_gen2.admission_gen > selected_a.admission_gen);
+
+        // Close blackhole listener A now that B is live and recovered, forcing bridge A's
+        // outstanding bind to fail with `ConnectionRefused` -> `CarrierPolicyRefused`.
+        drop(blackhole_a);
+
+        // Wait for stale in-flight bridge A to finish failing against closed listener A.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while relay.bridges.lock().unwrap().contains_key(&trial_a) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("in-flight bridge A must complete and exit registry");
+
+        // Stale A failure MUST leave B live in `controller_relay_routes` AND MUST NOT emit
+        // `CarrierPolicyRefused` (or any revocation) to the controller!
+        assert_eq!(
+            relay
+                .controller_relay_routes
+                .read()
+                .unwrap()
+                .get("hyonix-la")
+                .map(|r| r.local_listen_addr),
+            Some(listen_b),
+            "P1-R2-6: stale listener A failure must leave replacement listener B live"
+        );
+        if let Some(unexpected) = recv_for_target(&mut ws_rx, Duration::from_millis(150)).await {
+            panic!(
+                "P1-R2-6: stale listener A failure MUST NOT emit CarrierPolicyRefused after B replaced A, got: {unexpected:?}"
+            );
+        }
+
+        // Also directly test `report_controller_route_bridge_failure` with stale `selected_a`
+        // carrying `CarrierPolicyRefused` -> returns `false`, emits nothing, and leaves B untouched!
+        assert!(!report_controller_route_bridge_failure(
+            &relay.carrier_policy,
+            &relay.controller_relay_routes,
+            &relay.controller_route_tracker,
+            Some(&selected_a),
+            ObjectId::new(),
+            1,
+            local_agent_id,
+            ObjectId::new(),
+            "38.240.55.68:3478".parse().unwrap(),
+            RelayBridgeOutcomeReason::CarrierPolicyRefused,
+            std::time::Instant::now(),
+        ));
+        assert_eq!(
+            relay
+                .controller_relay_routes
+                .read()
+                .unwrap()
+                .get("hyonix-la")
+                .map(|r| r.local_listen_addr),
+            Some(listen_b)
+        );
+        if let Some(unexpected) = recv_for_target(&mut ws_rx, Duration::from_millis(80)).await {
+            panic!("stale selected_a report must not enqueue any outcome, got: {unexpected:?}");
+        }
+
+        // 2. Identical-address replacement (`gen=2` -> evicted -> re-admitted at `gen=3`
+        //    with the EXACT SAME `(route_id, listen_b)`):
+        //    A stale failure from `gen=2` MUST NOT evict `gen=3` and MUST NOT emit `CarrierPolicyRefused`!
+        let evicted_gen2 = evict_controller_route(
+            &relay.controller_relay_routes,
+            &relay.controller_route_tracker,
+            &selected_b_gen2.route.route_id,
+            listen_b,
+            selected_b_gen2.admission_gen,
+            std::time::Instant::now(),
+        );
+        assert!(evicted_gen2);
+        let rec_b_gen3 = recv_for_target(&mut ws_rx, Duration::from_secs(3))
+            .await
+            .expect("identical-address replacement must re-admit and emit CarrierRouteRecovered");
+        assert!(matches!(
+            rec_b_gen3,
+            ClientMsg::OverlayRelayBridgeOutcome {
+                reason: RelayBridgeOutcomeReason::CarrierRouteRecovered,
+                ..
+            }
+        ));
+        let selected_b_gen3 = resolve_controller_multihop_udp_route(
+            &relay.carrier_policy,
+            &relay.controller_relay_routes,
+            &relay.controller_route_tracker,
+            "38.240.55.68".parse().unwrap(),
+        )
+        .expect("identical-address gen+1 replacement must be live");
+        assert_eq!(selected_b_gen3.route.route_id, selected_b_gen2.route.route_id);
+        assert_eq!(selected_b_gen3.route.local_listen_addr, listen_b);
+        assert!(selected_b_gen3.admission_gen > selected_b_gen2.admission_gen);
+
+        // Stale `gen=2` failure arrives for the IDENTICAL `(route_id, listen_b)`:
+        // MUST be fenced out by `admission_gen`!
+        assert!(
+            !report_controller_route_bridge_failure(
+                &relay.carrier_policy,
+                &relay.controller_relay_routes,
+                &relay.controller_route_tracker,
+                Some(&selected_b_gen2),
+                ObjectId::new(),
+                2,
+                local_agent_id,
+                ObjectId::new(),
+                "38.240.55.68:3478".parse().unwrap(),
+                RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                std::time::Instant::now(),
+            ),
+            "P1-R2-6: stale identical-address gen failure MUST NOT emit CarrierPolicyRefused"
+        );
+        assert_eq!(
+            relay
+                .controller_relay_routes
+                .read()
+                .unwrap()
+                .get("hyonix-la")
+                .map(|r| r.local_listen_addr),
+            Some(listen_b),
+            "P1-R2-6: stale identical-address gen failure MUST NOT evict gen+1 replacement"
+        );
+
+        // 3. Genuine live `gen=3` failure DOES evict AND DOES publish `CarrierPolicyRefused`!
+        let live_trial = ObjectId::new();
+        assert!(
+            report_controller_route_bridge_failure(
+                &relay.carrier_policy,
+                &relay.controller_relay_routes,
+                &relay.controller_route_tracker,
+                Some(&selected_b_gen3),
+                live_trial,
+                3,
+                local_agent_id,
+                ObjectId::new(),
+                "38.240.55.68:3478".parse().unwrap(),
+                RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                std::time::Instant::now(),
+            ),
+            "live admission_gen failure must evict and report CarrierPolicyRefused"
+        );
+        assert!(
+            relay.controller_relay_routes.read().unwrap().is_empty(),
+            "live admission_gen failure must clear controller_relay_routes"
+        );
+        let first_ev = recv_for_target(&mut ws_rx, Duration::from_secs(2))
+            .await
+            .expect("live gen=3 failure must emit CarrierPolicyRefused");
+        assert!(
+            matches!(
+                first_ev,
+                ClientMsg::OverlayRelayBridgeOutcome {
+                    trial_id,
+                    reason: RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                    ..
+                } if trial_id == live_trial
+            ),
+            "live gen=3 failure must enqueue CarrierPolicyRefused BEFORE any subsequent recovery, got: {first_ev:?}"
+        );
+
+        drop(sock_b);
+        stop_controller(ctrl).await;
+        mock.stop().await;
+    }
+
+    /// P1-R3-4 regression test:
+    /// Prove that eviction + `CarrierPolicyRefused(A)` publication and replacement B
+    /// admission + `CarrierRouteRecovered(B)` publication are strictly serialized under
+    /// the SAME `controller_route_tracker` lock so:
+    /// 1. Even when replacement B attempts admission immediately after A is evicted,
+    ///    `CarrierPolicyRefused(A)` is ALWAYS enqueued strictly BEFORE `CarrierRouteRecovered(B)`!
+    /// 2. Any delayed post-B failure for A is suppressed and NEVER emits `CarrierPolicyRefused(A)`
+    ///    after `CarrierRouteRecovered(B)`!
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn p1_r3_4_controller_failure_publication_is_serialized_with_admission_and_recovery() {
+        use meshharbor_remote_control::signaling::{ClientMsg, RelayBridgeOutcomeReason};
+
+        let _guard = global_state_test_lock().lock().await;
+        {
+            let mut st = outcome_delivery().lock().unwrap();
+            st.queue.clear();
+            if let Some(c) = st.active_cancel.take() {
+                c.cancel();
+            }
+            st.sink_gen = 0;
+            st.local_agent_id = None;
+        }
+
+        let local_agent_id = ObjectId::new();
+        let target_agent_id = ObjectId::new();
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(32);
+        let _sink = attach_ws_sink(Some(local_agent_id), ws_tx);
+
+        let remote: SocketAddr = "38.240.55.68:3478".parse().unwrap();
+        let listen_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let listen_b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+        let table: FabricCarrierRoutingTable = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "generation": 1,
+            "local_node_id": "isvoro-hk",
+            "enforcement_mode": "enforce",
+            "no_transit": true,
+            "backup_only": false,
+            "exempt_businesses": [],
+            "local_self_ips": ["198.51.100.1"],
+            "authorized_neighbors": [],
+            "fib": {
+                "hyonix-la": {
+                    "dst_node_id": "hyonix-la",
+                    "dst_ips": ["38.240.55.68/32"]
+                }
+            },
+            "known_backbone_ips": ["38.240.55.68"]
+        }))
+        .expect("carrier routing table fixture must parse");
+        let cp = CarrierRoutingPolicy::from_table(&table, RELAY_FABRIC_BUSINESS_ID)
+            .expect("carrier policy must parse");
+        let carrier_slot: RelayCarrierPolicySlot = Arc::new(RwLock::new(Some(cp.clone())));
+        let controller_routes_slot: RelayControllerRoutesSlot =
+            Arc::new(RwLock::new(HashMap::new()));
+        let tracker: RelayControllerRouteTrackerSlot = Arc::new(Mutex::new(
+            ControllerRouteTracker::with_backoff(
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            ),
+        ));
+        let bb_endpoints = vec![remote.to_string()];
+        let mut last_seen_ctrl_targets = HashMap::new();
+
+        let route_a = fabric_client::ActiveFabricRoute {
+            route_id: "hf-b-relay-p1-r3-4-a".into(),
+            protocol: fabric_client::L4Protocol::Udp,
+            target_node_id: "hyonix-la".into(),
+            target_addr: remote.to_string(),
+            local_listen_addr: listen_a,
+            kernel_fastpath: true,
+        };
+        let route_b = fabric_client::ActiveFabricRoute {
+            route_id: "hf-b-relay-p1-r3-4-b".into(),
+            protocol: fabric_client::L4Protocol::Udp,
+            target_node_id: "hyonix-la".into(),
+            target_addr: remote.to_string(),
+            local_listen_addr: listen_b,
+            kernel_fastpath: true,
+        };
+
+        // 1. Admit generation A (`gen=1`) and drain its initial `CarrierRouteRecovered`.
+        let t0 = std::time::Instant::now();
+        let mut listed_a = HashMap::new();
+        listed_a.insert("hyonix-la".to_string(), route_a.clone());
+        let res_a = reconcile_controller_routes(
+            &controller_routes_slot,
+            &tracker,
+            listed_a,
+            t0,
+            t0,
+            Some((&cp, &bb_endpoints, &mut last_seen_ctrl_targets)),
+        );
+        assert!(res_a.changed);
+        let init_rec = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("initial admission A must emit recovery")
+            .unwrap();
+        assert!(matches!(
+            init_rec,
+            ClientMsg::OverlayRelayBridgeOutcome {
+                reason: RelayBridgeOutcomeReason::CarrierRouteRecovered,
+                ..
+            }
+        ));
+        let selected_a = resolve_controller_multihop_udp_route(
+            &carrier_slot,
+            &controller_routes_slot,
+            &tracker,
+            remote.ip(),
+        )
+        .expect("route A must be live");
+        assert_eq!(selected_a.route.local_listen_addr, listen_a);
+
+        // 2. Simulate the EXACT Codex R3 counterexample window:
+        //    Thread 1 evicts A (`gen=1`) under `tracker` and pauses right before enqueueing
+        //    `CarrierPolicyRefused(A)` (still holding `tracker`!). Thread 2 immediately
+        //    tries to admit replacement B and publish `CarrierRouteRecovered(B)`.
+        //    Because BOTH hold `tracker`, Thread 2 MUST block until `CarrierPolicyRefused(A)`
+        //    is enqueued, guaranteeing strict FIFO order: `[Refused(A), Recovered(B)]`!
+        let (evicted_tx, evicted_rx) = std::sync::mpsc::channel::<()>();
+        let (publish_tx, publish_rx) = std::sync::mpsc::channel::<()>();
+        let trial_a = ObjectId::new();
+        let routes_t1 = Arc::clone(&controller_routes_slot);
+        let tracker_t1 = Arc::clone(&tracker);
+        let route_a_id = selected_a.route.route_id.clone();
+        let gen_a = selected_a.admission_gen;
+        let t1 = std::thread::spawn(move || {
+            let now = std::time::Instant::now();
+            evict_controller_route_with_hook(
+                &routes_t1,
+                &tracker_t1,
+                &route_a_id,
+                listen_a,
+                gen_a,
+                now,
+                move || {
+                    let _ = evicted_tx.send(());
+                    let _ = publish_rx.recv();
+                    emit_bridge_outcome(
+                        trial_a,
+                        1,
+                        local_agent_id,
+                        target_agent_id,
+                        remote,
+                        RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                    );
+                },
+            )
+        });
+        evicted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 1 must evict A under tracker lock");
+
+        // A is already evicted from `controller_routes_slot`, yet Thread 1 still holds `tracker`!
+        assert!(controller_routes_slot.read().unwrap().is_empty());
+
+        let (admit_b_done_tx, admit_b_done_rx) = std::sync::mpsc::channel::<()>();
+        let routes_t2 = Arc::clone(&controller_routes_slot);
+        let tracker_t2 = Arc::clone(&tracker);
+        let cp_t2 = cp.clone();
+        let bb_t2 = bb_endpoints.clone();
+        let route_b_t2 = route_b.clone();
+        let mut last_seen_t2 = last_seen_ctrl_targets.clone();
+        let t2 = std::thread::spawn(move || {
+            let now = std::time::Instant::now();
+            let mut listed_b = HashMap::new();
+            listed_b.insert("hyonix-la".to_string(), route_b_t2);
+            let res_b = reconcile_controller_routes(
+                &routes_t2,
+                &tracker_t2,
+                listed_b,
+                now,
+                now,
+                Some((&cp_t2, &bb_t2, &mut last_seen_t2)),
+            );
+            assert!(res_b.changed);
+            let _ = admit_b_done_tx.send(());
+        });
+
+        // Replacement B admission + recovery MUST NOT sneak ahead of A's refusal publication!
+        assert!(
+            admit_b_done_rx
+                .recv_timeout(Duration::from_millis(40))
+                .is_err(),
+            "P1-R3-4: replacement B admission/recovery must serialize behind A's refusal publication"
+        );
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "P1-R3-4: CarrierRouteRecovered(B) must NEVER be enqueued before CarrierPolicyRefused(A)"
+        );
+
+        // Release Thread 1 -> enqueues `CarrierPolicyRefused(A)`, drops `tracker` ->
+        // Thread 2 immediately acquires `tracker`, admits B, enqueues `CarrierRouteRecovered(B)`!
+        publish_tx.send(()).unwrap();
+        assert!(t1.join().unwrap());
+        admit_b_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 2 must admit B once Thread 1 finishes refusal publication");
+        t2.join().unwrap();
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("first queued outcome must arrive")
+            .unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("second queued outcome must arrive")
+            .unwrap();
+        assert!(
+            matches!(
+                ev1,
+                ClientMsg::OverlayRelayBridgeOutcome {
+                    trial_id,
+                    reason: RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                    ..
+                } if trial_id == trial_a
+            ),
+            "P1-R3-4: Refused(A) MUST strictly precede Recovered(B), got first: {ev1:?}"
+        );
+        assert!(
+            matches!(
+                ev2,
+                ClientMsg::OverlayRelayBridgeOutcome {
+                    reason: RelayBridgeOutcomeReason::CarrierRouteRecovered,
+                    ..
+                }
+            ),
+            "P1-R3-4: Recovered(B) MUST strictly follow Refused(A), got second: {ev2:?}"
+        );
+
+        // 3. Any delayed post-B failure for A (e.g. sibling bridge still holding `selected_a`)
+        //    is strictly suppressed: B stays live and NO `Refused(A)` is emitted after `Recovered(B)`!
+        assert!(
+            !report_controller_route_bridge_failure(
+                &carrier_slot,
+                &controller_routes_slot,
+                &tracker,
+                Some(&selected_a),
+                ObjectId::new(),
+                1,
+                local_agent_id,
+                target_agent_id,
+                remote,
+                RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                std::time::Instant::now(),
+            ),
+            "P1-R3-4: delayed post-B failure for A must be suppressed"
+        );
+        assert_eq!(
+            controller_routes_slot
+                .read()
+                .unwrap()
+                .get("hyonix-la")
+                .map(|r| r.local_listen_addr),
+            Some(listen_b),
+            "replacement B must remain live after suppressed delayed A failure"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ws_rx.recv())
+                .await
+                .is_err(),
+            "P1-R3-4: NO CarrierPolicyRefused(A) may ever appear after CarrierRouteRecovered(B)"
+        );
+    }
+
+    /// P1-R3-4 regression test (metadata-free `mh-bb-*` bridge fallback):
+    /// 1. Simulate an older managed `mh-bb-*` bridge (`initial_ctrl_route_meta = None`)
+    ///    hitting a local transport failure (`ConnectionRefused`) -> direct fallback blocked
+    ///    by enforce carrier policy (`CarrierPolicyRefused`) AFTER a controller-compiled
+    ///    `hf-b-*` route for `dst_node_id` was admitted and published `CarrierRouteRecovered`:
+    ///    assert the stale endpoint-wide `CarrierPolicyRefused` is suppressed, the live
+    ///    controller route remains untouched, and ZERO refusal follows `CarrierRouteRecovered`!
+    /// 2. When NO controller route is live for `dst_node_id`, assert metadata-free
+    ///    `CarrierPolicyRefused` IS published AND strictly serialized under `tracker` ahead
+    ///    of any concurrent controller-route admission + `CarrierRouteRecovered`!
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn p1_r3_4_metadata_free_mh_bb_carrier_refusal_suppressed_when_controller_route_live_and_serialized_when_absent()
+    {
+        use meshharbor_remote_control::signaling::{ClientMsg, RelayBridgeOutcomeReason};
+
+        let _guard = global_state_test_lock().lock().await;
+        {
+            let mut st = outcome_delivery().lock().unwrap();
+            st.queue.clear();
+            if let Some(c) = st.active_cancel.take() {
+                c.cancel();
+            }
+            st.sink_gen = 0;
+            st.local_agent_id = None;
+        }
+
+        let local_agent_id = ObjectId::new();
+        let target_agent_id = ObjectId::new();
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(32);
+        let _sink = attach_ws_sink(Some(local_agent_id), ws_tx);
+
+        let remote: SocketAddr = "38.240.55.68:3478".parse().unwrap();
+        let mh_bb_listen: SocketAddr = "127.0.0.1:41010".parse().unwrap();
+        let ctrl_listen_a: SocketAddr = "127.0.0.1:41011".parse().unwrap();
+        let ctrl_listen_b: SocketAddr = "127.0.0.1:41012".parse().unwrap();
+
+        let table: FabricCarrierRoutingTable = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "generation": 1,
+            "local_node_id": "isvoro-hk",
+            "enforcement_mode": "enforce",
+            "no_transit": true,
+            "backup_only": false,
+            "exempt_businesses": [],
+            "local_self_ips": ["198.51.100.1"],
+            "authorized_neighbors": [],
+            "fib": {
+                "hyonix-la": {
+                    "dst_node_id": "hyonix-la",
+                    "dst_ips": ["38.240.55.68/32"]
+                }
+            },
+            "known_backbone_ips": ["38.240.55.68"]
+        }))
+        .expect("carrier routing table fixture must parse");
+        let cp = CarrierRoutingPolicy::from_table(&table, RELAY_FABRIC_BUSINESS_ID)
+            .expect("carrier policy must parse");
+        let carrier_slot: RelayCarrierPolicySlot = Arc::new(RwLock::new(Some(cp.clone())));
+        let controller_routes_slot: RelayControllerRoutesSlot =
+            Arc::new(RwLock::new(HashMap::new()));
+        let tracker: RelayControllerRouteTrackerSlot = Arc::new(Mutex::new(
+            ControllerRouteTracker::with_backoff(
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            ),
+        ));
+        let bb_endpoints = vec![remote.to_string()];
+        let mut last_seen_ctrl_targets = HashMap::new();
+
+        // 1. Admit live controller route `hf-b-*` for `hyonix-la` -> publishes `CarrierRouteRecovered`.
+        let ctrl_route_a = fabric_client::ActiveFabricRoute {
+            route_id: "hf-b-relay-p1-r3-4-live".into(),
+            protocol: fabric_client::L4Protocol::Udp,
+            target_node_id: "hyonix-la".into(),
+            target_addr: remote.to_string(),
+            local_listen_addr: ctrl_listen_a,
+            kernel_fastpath: true,
+        };
+        let t0 = std::time::Instant::now();
+        let mut listed_a = HashMap::new();
+        listed_a.insert("hyonix-la".to_string(), ctrl_route_a.clone());
+        let res_a = reconcile_controller_routes(
+            &controller_routes_slot,
+            &tracker,
+            listed_a,
+            t0,
+            t0,
+            Some((&cp, &bb_endpoints, &mut last_seen_ctrl_targets)),
+        );
+        assert!(res_a.changed);
+        let rec_a = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("controller route admission must publish CarrierRouteRecovered")
+            .unwrap();
+        assert!(matches!(
+            rec_a,
+            ClientMsg::OverlayRelayBridgeOutcome {
+                reason: RelayBridgeOutcomeReason::CarrierRouteRecovered,
+                ..
+            }
+        ));
+
+        // 2. Older managed `mh-bb-*` bridge (`initial_ctrl_route_meta = None`) fails on
+        //    its stale loopback listener and falls back to direct, hitting carrier policy
+        //    enforcement (`CARRIER_POLICY_DIRECT_FORBIDDEN_ERR` -> `CarrierPolicyRefused`).
+        let old_mh_bb_route = fabric_client::ActiveFabricRoute {
+            route_id: relay_backbone_route_id(&remote.to_string()),
+            protocol: fabric_client::L4Protocol::Udp,
+            target_node_id: RELAY_FABRIC_BACKBONE_TARGET_NODE.into(),
+            target_addr: remote.to_string(),
+            local_listen_addr: mh_bb_listen,
+            kernel_fastpath: false,
+        };
+        let carrier_slot_bridge = Arc::clone(&carrier_slot);
+        let failure_reason = run_bridge_with_fabric_fallback(
+            || AuthorizedBridgeGrant {
+                source_relay_id: local_agent_id.to_hex(),
+                target_relay_id: target_agent_id.to_hex(),
+                local: BridgeLeg {
+                    relay: "127.0.0.1:3478".parse().unwrap(),
+                    vni: 1,
+                    generation: 1,
+                    secret: orgrelay::bind::BindSecret::from_bytes([1u8; 32]),
+                },
+                remote: BridgeLeg {
+                    relay: remote,
+                    vni: 2,
+                    generation: 1,
+                    secret: orgrelay::bind::BindSecret::from_bytes([2u8; 32]),
+                },
+                lifetime: Duration::from_secs(30),
+            },
+            remote,
+            None,
+            Some(old_mh_bb_route),
+            move |grant, via| {
+                let carrier_slot = Arc::clone(&carrier_slot_bridge);
+                async move {
+                    if via.is_some() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            "stale mh-bb-* loopback listener gone",
+                        ));
+                    }
+                    if carrier_blocks_direct(&carrier_slot, grant.remote.relay.ip()) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            CARRIER_POLICY_DIRECT_FORBIDDEN_ERR,
+                        ));
+                    }
+                    Ok::<(), std::io::Error>(())
+                }
+            },
+            |()| async { Ok(()) },
+            |()| {},
+        )
+        .await
+        .expect("older mh-bb-* bridge hitting policy-refused direct fallback must fail");
+        assert_eq!(
+            failure_reason,
+            RelayBridgeOutcomeReason::CarrierPolicyRefused
+        );
+
+        // Reporting with `initial_ctrl_route_meta = None` MUST revalidate under `tracker`,
+        // observe live `ctrl_route_a`, and suppress the stale endpoint-wide refusal!
+        let published = report_controller_route_bridge_failure(
+            &carrier_slot,
+            &controller_routes_slot,
+            &tracker,
+            None,
+            ObjectId::new(),
+            1,
+            local_agent_id,
+            target_agent_id,
+            remote,
+            failure_reason,
+            std::time::Instant::now(),
+        );
+        assert!(
+            !published,
+            "P1-R3-4: stale metadata-free CarrierPolicyRefused MUST be suppressed while a live controller route exists"
+        );
+        assert_eq!(
+            controller_routes_slot
+                .read()
+                .unwrap()
+                .get("hyonix-la")
+                .map(|r| r.local_listen_addr),
+            Some(ctrl_listen_a),
+            "live controller route must remain intact after suppressing stale mh-bb-* refusal"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ws_rx.recv())
+                .await
+                .is_err(),
+            "P1-R3-4: stale mh-bb-* CarrierPolicyRefused MUST NEVER follow CarrierRouteRecovered"
+        );
+
+        // 2b. Exercise the exact production `prepare_bridge_attempt_via_fabric` guard +
+        //     concurrent `prune_prohibited_direct_bridges` while `ctrl_route_a` is live (`P1-R3-4`):
+        //     (a) A managed bridge attempting policy-forbidden direct fallback MUST keep
+        //         `via_fabric == true` so concurrent carrier pruning never misclassifies it.
+        //     (b) Even if a genuine direct bridge (`via_fabric == false`) IS pruned while
+        //         `ctrl_route_a` is live, the bridge is terminated immediately while the stale
+        //         `CarrierPolicyRefused` outcome is suppressed under `tracker`.
+        let managed_via_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fallback_err = prepare_bridge_attempt_via_fabric(
+            &carrier_slot,
+            remote.ip(),
+            false,
+            &managed_via_flag,
+        )
+        .expect_err("forbidden direct fallback must return PermissionDenied");
+        assert_eq!(fallback_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            managed_via_flag.load(std::sync::atomic::Ordering::SeqCst),
+            "P1-R3-4: forbidden direct fallback must NOT flip via_fabric to false before policy check"
+        );
+
+        let bridges_slot: RelayBridgesSlot =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let managed_trial_id = ObjectId::new();
+        let direct_trial_id = ObjectId::new();
+        bridges_slot.lock().unwrap().insert(
+            managed_trial_id,
+            NativeBridge {
+                generation: 1,
+                source_agent_id: local_agent_id,
+                target_agent_id,
+                remote,
+                via_fabric: Arc::clone(&managed_via_flag),
+                task: tokio::spawn(std::future::pending::<()>()),
+                #[cfg(all(any(test, feature = "backbone-test-support"), target_os = "linux"))]
+                sockets: watch::channel(None).1,
+            },
+        );
+        bridges_slot.lock().unwrap().insert(
+            direct_trial_id,
+            NativeBridge {
+                generation: 1,
+                source_agent_id: local_agent_id,
+                target_agent_id,
+                remote,
+                via_fabric: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                task: tokio::spawn(std::future::pending::<()>()),
+                #[cfg(all(any(test, feature = "backbone-test-support"), target_os = "linux"))]
+                sockets: watch::channel(None).1,
+            },
+        );
+        let pruned_count = prune_prohibited_direct_bridges(
+            &bridges_slot,
+            &carrier_slot,
+            &controller_routes_slot,
+            &tracker,
+            Some(&cp),
+            false,
+        );
+        assert_eq!(
+            pruned_count, 1,
+            "P1-R3-4: only the genuine direct bridge is pruned; managed bridge stays untouched"
+        );
+        assert!(
+            bridges_slot.lock().unwrap().contains_key(&managed_trial_id),
+            "managed bridge with via_fabric=true must survive concurrent carrier pruning"
+        );
+        assert!(
+            !bridges_slot.lock().unwrap().contains_key(&direct_trial_id),
+            "prohibited direct bridge must be terminated immediately"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ws_rx.recv())
+                .await
+                .is_err(),
+            "P1-R3-4: pruning a prohibited direct bridge while a live controller route exists MUST suppress stale CarrierPolicyRefused"
+        );
+        // Clean up synthetic managed task.
+        bridges_slot.lock().unwrap().clear();
+
+        // 3. When NO controller route is live for `hyonix-la`, metadata-free
+        //    `CarrierPolicyRefused` IS published AND strictly serialized under `tracker`
+        //    ahead of any concurrent controller-route admission + `CarrierRouteRecovered`!
+        clear_controller_routes(&controller_routes_slot, &tracker);
+        last_seen_ctrl_targets.clear();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let absent_trial = ObjectId::new();
+        let carrier_t1 = Arc::clone(&carrier_slot);
+        let routes_t1 = Arc::clone(&controller_routes_slot);
+        let tracker_t1 = Arc::clone(&tracker);
+        let t1 = std::thread::spawn(move || {
+            report_controller_route_bridge_failure_with_hook(
+                &carrier_t1,
+                &routes_t1,
+                &tracker_t1,
+                None,
+                absent_trial,
+                2,
+                local_agent_id,
+                target_agent_id,
+                remote,
+                RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                std::time::Instant::now(),
+                move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 1 must acquire tracker and confirm no live controller route");
+
+        let (admit_done_tx, admit_done_rx) = std::sync::mpsc::channel::<()>();
+        let routes_t2 = Arc::clone(&controller_routes_slot);
+        let tracker_t2 = Arc::clone(&tracker);
+        let cp_t2 = cp.clone();
+        let bb_t2 = bb_endpoints.clone();
+        let mut last_seen_t2 = last_seen_ctrl_targets.clone();
+        let ctrl_route_b = fabric_client::ActiveFabricRoute {
+            route_id: "hf-b-relay-p1-r3-4-next".into(),
+            protocol: fabric_client::L4Protocol::Udp,
+            target_node_id: "hyonix-la".into(),
+            target_addr: remote.to_string(),
+            local_listen_addr: ctrl_listen_b,
+            kernel_fastpath: true,
+        };
+        let t2 = std::thread::spawn(move || {
+            let now = std::time::Instant::now();
+            let mut listed_b = HashMap::new();
+            listed_b.insert("hyonix-la".to_string(), ctrl_route_b);
+            let res_b = reconcile_controller_routes(
+                &routes_t2,
+                &tracker_t2,
+                listed_b,
+                now,
+                now,
+                Some((&cp_t2, &bb_t2, &mut last_seen_t2)),
+            );
+            assert!(res_b.changed);
+            let _ = admit_done_tx.send(());
+        });
+
+        assert!(
+            admit_done_rx
+                .recv_timeout(Duration::from_millis(40))
+                .is_err(),
+            "P1-R3-4: concurrent controller route admission must serialize behind metadata-free refusal under tracker"
+        );
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "P1-R3-4: CarrierRouteRecovered must NOT sneak ahead of metadata-free CarrierPolicyRefused"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(
+            t1.join().unwrap(),
+            "metadata-free CarrierPolicyRefused must publish when no controller route is live"
+        );
+        admit_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 2 must admit route B once Thread 1 finishes refusal publication");
+        t2.join().unwrap();
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("first outcome must arrive")
+            .unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("second outcome must arrive")
+            .unwrap();
+        assert!(
+            matches!(
+                ev1,
+                ClientMsg::OverlayRelayBridgeOutcome {
+                    trial_id,
+                    reason: RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                    ..
+                } if trial_id == absent_trial
+            ),
+            "P1-R3-4: metadata-free CarrierPolicyRefused MUST strictly precede CarrierRouteRecovered, got first: {ev1:?}"
+        );
+        assert!(
+            matches!(
+                ev2,
+                ClientMsg::OverlayRelayBridgeOutcome {
+                    reason: RelayBridgeOutcomeReason::CarrierRouteRecovered,
+                    ..
+                }
+            ),
+            "P1-R3-4: CarrierRouteRecovered MUST strictly follow metadata-free CarrierPolicyRefused, got second: {ev2:?}"
+        );
+
+        // 4. Policy-transition serialization (`P1-R3-4` R6): start with an old carrier policy
+        //    that has NO FIB mapping for `hyonix-la` (`dst_node_id == None`). A metadata-free
+        //    failure acquires `carrier_slot.read()` and holds it through `tracker.lock()`, so a
+        //    concurrent supervisor installing the new FIB mapping + admitting a controller route
+        //    + emitting `CarrierRouteRecovered` MUST serialize AFTER the refusal rather than
+        //    slipping in between policy lookup and tracker acquisition!
+        clear_controller_routes(&controller_routes_slot, &tracker);
+        last_seen_ctrl_targets.clear();
+        let table_without_fib: FabricCarrierRoutingTable = serde_json::from_value(serde_json::json!({
+            "local_node_id": "po0-hk",
+            "enforcement_mode": "enforce",
+            "no_transit": false,
+            "neighbors": [],
+            "fib": {},
+            "default_route": null,
+            "known_backbone_ips": [remote.ip().to_string()]
+        }))
+        .unwrap();
+        let old_cp = CarrierRoutingPolicy::from_table(&table_without_fib, RELAY_FABRIC_BUSINESS_ID)
+            .expect("old policy without FIB mapping");
+        assert_eq!(
+            resolve_non_neighbor_carrier_dst_node_id_from(Some(&old_cp), remote.ip()),
+            None,
+            "precondition: old policy has no FIB mapping for remote"
+        );
+        *carrier_slot.write().unwrap() = Some(old_cp);
+
+        let (p_entered_tx, p_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (p_release_tx, p_release_rx) = std::sync::mpsc::channel::<()>();
+        let policy_race_trial = ObjectId::new();
+        let carrier_p1 = Arc::clone(&carrier_slot);
+        let routes_p1 = Arc::clone(&controller_routes_slot);
+        let tracker_p1 = Arc::clone(&tracker);
+        let p1 = std::thread::spawn(move || {
+            report_controller_route_bridge_failure_with_hook(
+                &carrier_p1,
+                &routes_p1,
+                &tracker_p1,
+                None,
+                policy_race_trial,
+                3,
+                local_agent_id,
+                target_agent_id,
+                remote,
+                RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                std::time::Instant::now(),
+                move || {
+                    let _ = p_entered_tx.send(());
+                    let _ = p_release_rx.recv();
+                },
+            )
+        });
+        p_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 1 must acquire carrier_slot.read() + tracker.lock() under old policy");
+
+        let (p_admit_done_tx, p_admit_done_rx) = std::sync::mpsc::channel::<()>();
+        let carrier_p2 = Arc::clone(&carrier_slot);
+        let routes_p2 = Arc::clone(&controller_routes_slot);
+        let tracker_p2 = Arc::clone(&tracker);
+        let cp_p2 = cp.clone();
+        let bb_p2 = bb_endpoints.clone();
+        let mut last_seen_p2 = last_seen_ctrl_targets.clone();
+        let ctrl_route_c = fabric_client::ActiveFabricRoute {
+            route_id: "hf-b-relay-p1-r3-4-policy-trans".into(),
+            protocol: fabric_client::L4Protocol::Udp,
+            target_node_id: "hyonix-la".into(),
+            target_addr: remote.to_string(),
+            local_listen_addr: ctrl_listen_b,
+            kernel_fastpath: true,
+        };
+        let p2 = std::thread::spawn(move || {
+            // Supervisor installs new FIB-mapped policy, then reconciles controller routes.
+            *carrier_p2.write().unwrap() = Some(cp_p2.clone());
+            let now = std::time::Instant::now();
+            let mut listed_c = HashMap::new();
+            listed_c.insert("hyonix-la".to_string(), ctrl_route_c);
+            let res_c = reconcile_controller_routes(
+                &routes_p2,
+                &tracker_p2,
+                listed_c,
+                now,
+                now,
+                Some((&cp_p2, &bb_p2, &mut last_seen_p2)),
+            );
+            assert!(res_c.changed);
+            let _ = p_admit_done_tx.send(());
+        });
+
+        assert!(
+            p_admit_done_rx
+                .recv_timeout(Duration::from_millis(40))
+                .is_err(),
+            "P1-R3-4 R6: policy transition + route recovery must serialize behind metadata-free refusal under tracker"
+        );
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "P1-R3-4 R6: CarrierRouteRecovered must not overtake metadata-free CarrierPolicyRefused during policy transition"
+        );
+
+        p_release_tx.send(()).unwrap();
+        assert!(p1.join().unwrap());
+        p_admit_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 2 must finish policy transition + recovery after Thread 1 releases tracker");
+        p2.join().unwrap();
+
+        let pev1 = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("first policy-transition outcome must arrive")
+            .unwrap();
+        let pev2 = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("second policy-transition outcome must arrive")
+            .unwrap();
+        assert!(
+            matches!(
+                pev1,
+                ClientMsg::OverlayRelayBridgeOutcome {
+                    trial_id,
+                    reason: RelayBridgeOutcomeReason::CarrierPolicyRefused,
+                    ..
+                } if trial_id == policy_race_trial
+            ),
+            "P1-R3-4 R6: CarrierPolicyRefused MUST strictly precede CarrierRouteRecovered on policy transition, got first: {pev1:?}"
+        );
+        assert!(
+            matches!(
+                pev2,
+                ClientMsg::OverlayRelayBridgeOutcome {
+                    reason: RelayBridgeOutcomeReason::CarrierRouteRecovered,
+                    ..
+                }
+            ),
+            "P1-R3-4 R6: CarrierRouteRecovered MUST strictly follow CarrierPolicyRefused on policy transition, got second: {pev2:?}"
+        );
     }
 }
 

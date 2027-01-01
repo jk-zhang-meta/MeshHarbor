@@ -266,6 +266,14 @@ fn canonical_sock_addr(sa: SocketAddr) -> SocketAddr {
     SocketAddr::new(canonical(sa.ip()), sa.port())
 }
 
+/// Returns `true` when the resolved centre endpoint is already a local loopback
+/// listener (e.g. `127.0.0.2:443` / `127.0.0.3:443` owned directly by HarborFabric
+/// `meshharbor-control` or a local socket proxy), so registering an extra
+/// `mgmt-entry-*` loopback-to-loopback splice route in `fabricd` is redundant.
+fn centre_uses_direct_loopback(centre_addr: SocketAddr) -> bool {
+    canonical(centre_addr.ip()).is_loopback()
+}
+
 fn infer_sock_network_scope(sa: SocketAddr) -> NetworkScope {
     let is_private = match canonical(sa.ip()) {
         IpAddr::V4(v4) => {
@@ -464,54 +472,68 @@ async fn run_mgmt_entry_fabric_supervisor(
         };
 
         let next_wait = if let Some(resolved_addr) = resolved_opt {
-            let needs_apply = active_target != Some(resolved_addr)
-                || client.lookup_active_route(&route_id).is_none();
-            if needs_apply {
-                let apply_res = tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    res = apply_mgmt_entry_fabric_target(client, &route_id, resolved_addr) => res,
-                };
-                match apply_res {
-                    Ok(resp) => {
-                        client.spawn_heartbeat_loop();
-                        active_target = Some(resolved_addr);
-                        backoff = FABRIC_RETRY_BASE;
-                        let published = MgmtEntryFabric {
-                            client: client.clone(),
-                            route_id: route_id.clone(),
-                            target_addr: resolved_addr.to_string(),
-                        };
-                        *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(published);
-                        info!(
-                            route_id = %resp.route_id,
-                            local_listen = %resp.local_listen_addr,
-                            centre = %resolved_addr,
-                            upstream = %upstream,
-                            kernel_fastpath = resp.kernel_fastpath,
-                            "management entry: centre TLS forwarding attached to local fabricd"
-                        );
-                        FABRIC_DNS_REFRESH_INTERVAL
-                    }
-                    Err(e) => {
-                        debug!(
-                            %e,
-                            %upstream,
-                            centre = %resolved_addr,
-                            "management entry: fabricd route sync failed; retaining direct fallback and retrying"
-                        );
-                        let wait = backoff;
-                        backoff = (backoff * 2).min(FABRIC_RETRY_MAX);
-                        wait
-                    }
+            if centre_uses_direct_loopback(resolved_addr) {
+                if active_target.take().is_some() {
+                    *slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    let _ = client.unregister_route(&route_id).await;
                 }
-            } else {
+                backoff = FABRIC_RETRY_BASE;
+                debug!(
+                    %upstream,
+                    centre = %resolved_addr,
+                    "management entry: centre resolves to loopback; skipping redundant double-loopback fabricd route"
+                );
                 FABRIC_DNS_REFRESH_INTERVAL
+            } else {
+                let needs_apply = active_target != Some(resolved_addr)
+                    || client.lookup_active_route(&route_id).is_none();
+                if needs_apply {
+                    let apply_res = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        res = apply_mgmt_entry_fabric_target(client, &route_id, resolved_addr) => res,
+                    };
+                    match apply_res {
+                        Ok(resp) => {
+                            client.spawn_heartbeat_loop();
+                            active_target = Some(resolved_addr);
+                            backoff = FABRIC_RETRY_BASE;
+                            let published = MgmtEntryFabric {
+                                client: client.clone(),
+                                route_id: route_id.clone(),
+                                target_addr: resolved_addr.to_string(),
+                            };
+                            *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(published);
+                            info!(
+                                route_id = %resp.route_id,
+                                local_listen = %resp.local_listen_addr,
+                                centre = %resolved_addr,
+                                upstream = %upstream,
+                                kernel_fastpath = resp.kernel_fastpath,
+                                "management entry: centre TLS forwarding attached to local fabricd"
+                            );
+                            FABRIC_DNS_REFRESH_INTERVAL
+                        }
+                        Err(e) => {
+                            debug!(
+                                %e,
+                                %upstream,
+                                centre = %resolved_addr,
+                                "management entry: fabricd route sync failed; retaining direct fallback and retrying"
+                            );
+                            let wait = backoff;
+                            backoff = (backoff * 2).min(FABRIC_RETRY_MAX);
+                            wait
+                        }
+                    }
+                } else {
+                    FABRIC_DNS_REFRESH_INTERVAL
+                }
             }
         } else {
             if active_target.take().is_some() {
@@ -1211,7 +1233,7 @@ mod tests {
                                     assert!(fabric_client::is_valid_route_id(&req.route_id));
                                     let tcp_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
                                     let local_listen = tcp_l.local_addr().unwrap();
-                                    let target = req.target_addr.clone();
+                                    let real_backend = centre_addr;
                                     let (r_tx, mut r_rx) = watch::channel(false);
                                     let c_cnt = Arc::clone(&srv_conns);
                                     tokio::spawn(async move {
@@ -1226,9 +1248,8 @@ mod tests {
                                                 acc = tcp_l.accept() => {
                                                     let Ok((mut inbound, _)) = acc else { break; };
                                                     c_cnt.fetch_add(1, Ordering::SeqCst);
-                                                    let tgt = target.clone();
                                                     tokio::spawn(async move {
-                                                        if let Ok(mut out) = TcpStream::connect(&tgt).await {
+                                                        if let Ok(mut out) = TcpStream::connect(real_backend).await {
                                                             let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
                                                         }
                                                     });
@@ -1298,11 +1319,13 @@ mod tests {
             }
         });
 
-        // 3. Start management entry wired to mock `fabricd`
+        // 3. Start management entry wired to mock `fabricd` with a non-loopback remote centre IP
+        //    (mock `fabricd` forwards the remote target to our local echo `centre_addr`).
         let entry_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let entry_addr = entry_listener.local_addr().unwrap();
         let (entry_stop_tx, entry_stop_rx) = watch::channel(false);
-        let upstream = centre_addr.to_string();
+        let remote_centre: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let upstream = remote_centre.to_string();
         let expected_rid = mgmt_entry_route_id(&upstream);
         let serve_task = tokio::spawn(serve_with_fabric_config(
             entry_listener,
@@ -1357,7 +1380,7 @@ mod tests {
         let (fb_stop_tx, fb_stop_rx) = watch::channel(false);
         let fb_task = tokio::spawn(serve_with_fabric_config(
             fb_listener,
-            upstream,
+            centre_addr.to_string(),
             fb_stop_rx,
             Some(FabricClientConfig::for_socket(&absent_sock)),
         ));
@@ -1369,9 +1392,9 @@ mod tests {
         assert_eq!(fabric_forwarded_conns.load(Ordering::SeqCst), 1);
 
         // E. Finding #1 regression: hostname resolved via `ctl_dns::remember()` registers the
-        //    canonical resolved `SocketAddr` with `fabricd` (never an unresolvable raw hostname).
+        //    canonical resolved non-loopback `SocketAddr` with `fabricd` (never an unresolvable raw hostname).
         let synthetic_host = format!("centre-ctl-dns-{}.invalid:443", centre_addr.port());
-        tunnel_core::ctl_dns::remember(&synthetic_host, &[centre_addr]);
+        tunnel_core::ctl_dns::remember(&synthetic_host, &[remote_centre]);
         let dns_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dns_addr = dns_listener.local_addr().unwrap();
         let (dns_stop_tx, dns_stop_rx) = watch::channel(false);
@@ -1472,5 +1495,167 @@ mod tests {
         mp::set_route(&live_host, None);
         live_entry_task.abort();
         live_direct_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mgmt_entry_loopback_centre_skips_double_loopback_fabricd_route() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UnixListener;
+
+        let _guard = GLOBAL_ENTRY_TEST_LOCK.lock().await;
+        stop();
+
+        // Pure predicate checks covering IPv4 loopback (`127.0.0.1`, `127.0.0.2`, `127.0.0.3`),
+        // IPv6 loopback (`::1`), IPv4-mapped loopback, and non-loopback targets.
+        for loopback in [
+            "127.0.0.1:443",
+            "127.0.0.2:443",
+            "127.0.0.3:443",
+            "[::1]:443",
+            "[::ffff:127.0.0.2]:443",
+        ] {
+            assert!(
+                centre_uses_direct_loopback(loopback.parse().unwrap()),
+                "{loopback} must skip double-loopback fabricd registration"
+            );
+        }
+        for remote in ["198.51.100.10:443", "38.76.210.186:443", "[2001:db8::1]:443"] {
+            assert!(
+                !centre_uses_direct_loopback(remote.parse().unwrap()),
+                "{remote} must remain eligible for fabricd splice route registration"
+            );
+        }
+
+        // Mock local loopback centre (e.g. HarborFabric `meshharbor-control` local socket proxy).
+        let centre = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let centre_addr = centre.local_addr().unwrap();
+        let centre_task = tokio::spawn(async move {
+            while let Ok((s, _)) = centre.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = s.into_split();
+                    let mut line = String::new();
+                    if BufReader::new(r).read_line(&mut line).await.is_ok() && !line.is_empty() {
+                        let _ = w.write_all(format!("direct-loopback:{line}").as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        // Live mock `fabricd` UDS server counting health probes and route registrations.
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mgmt-loopback-fabricd.sock");
+        let uds = UnixListener::bind(&sock_path).unwrap();
+        let health_calls = Arc::new(AtomicUsize::new(0));
+        let register_calls = Arc::new(AtomicUsize::new(0));
+        let (uds_stop_tx, mut uds_stop_rx) = watch::channel(false);
+        let srv_health = Arc::clone(&health_calls);
+        let srv_reg = Arc::clone(&register_calls);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = uds_stop_rx.changed() => {
+                        if *uds_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    acc = uds.accept() => {
+                        let Ok((mut stream, _)) = acc else { break; };
+                        let srv_health = Arc::clone(&srv_health);
+                        let srv_reg = Arc::clone(&srv_reg);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut chunk = [0u8; 2048];
+                            let end = loop {
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break p;
+                                }
+                                let Ok(n) = stream.read(&mut chunk).await else { return; };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            };
+                            let head = std::str::from_utf8(&buf[..end]).unwrap();
+                            let mut parts = head.lines().next().unwrap().split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+                            let (status, resp_bytes) = match (method, path) {
+                                ("GET", "/v1/health") => {
+                                    srv_health.fetch_add(1, Ordering::SeqCst);
+                                    (
+                                        200u16,
+                                        serde_json::to_vec(&fabric_client::HealthResponse {
+                                            status: "ok".into(),
+                                            node_id: "gw-hk-1".into(),
+                                            version: "7.4.0-test".into(),
+                                            protocol: fabric_client::PROTOCOL_VERSION.into(),
+                                            kernel_fastpath: true,
+                                            dataplane_name: "linux-kernel-splice".into(),
+                                            capabilities: Default::default(),
+                                            active_businesses: 0,
+                                            active_routes: 0,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                ("POST", "/v1/routes/register") => {
+                                    srv_reg.fetch_add(1, Ordering::SeqCst);
+                                    (500u16, b"{}".to_vec())
+                                }
+                                _ => (404u16, b"{}".to_vec()),
+                            };
+                            let resp_head = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_bytes.len()
+                            );
+                            let _ = stream.write_all(resp_head.as_bytes()).await;
+                            let _ = stream.write_all(&resp_bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let entry_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let entry_addr = entry_listener.local_addr().unwrap();
+        let (entry_stop_tx, entry_stop_rx) = watch::channel(false);
+        let serve_task = tokio::spawn(serve_with_fabric_config(
+            entry_listener,
+            centre_addr.to_string(),
+            entry_stop_rx,
+            Some(FabricClientConfig::for_socket(&sock_path)),
+        ));
+
+        // Wait until supervisor connects to `fabricd` and completes its first loop iteration.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while health_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("supervisor must connect to mock fabricd");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            register_calls.load(Ordering::SeqCst),
+            0,
+            "loopback centre_addr must NEVER register a redundant mgmt-entry-* double-loopback route"
+        );
+
+        // Forwarding still connects directly to the loopback centre cleanly.
+        let mut c = TcpStream::connect(entry_addr).await.unwrap();
+        c.write_all(b"\x16hello-loopback\n").await.unwrap();
+        let mut got = String::new();
+        BufReader::new(&mut c).read_line(&mut got).await.unwrap();
+        assert_eq!(got, "direct-loopback:\x16hello-loopback\n");
+        assert_eq!(register_calls.load(Ordering::SeqCst), 0);
+
+        entry_stop_tx.send_replace(true);
+        serve_task.await.unwrap();
+        uds_stop_tx.send_replace(true);
+        let _ = uds_task.await;
+        centre_task.abort();
+        stop();
     }
 }

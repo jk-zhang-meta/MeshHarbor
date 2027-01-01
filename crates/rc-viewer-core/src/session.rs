@@ -3071,6 +3071,43 @@ pub async fn start_viewer_session(
     .await
 }
 
+/// Run synchronous video codec capability probing (`probe_supported_codecs`) and
+/// initial [`DisplayDecoderPipeline`] construction off the async runtime inside
+/// `tokio::task::spawn_blocking`, selected against `cancel`, so a stalled platform
+/// decoder/driver NEVER blocks a Tokio worker or event loop before the first `.await`
+/// (`P1-R3-1`).
+async fn prepare_decoder_and_caps_cancelable<F, P>(
+    requested_caps: Vec<String>,
+    gpu_ctx: GpuDecodeContext,
+    cancel: &CancellationToken,
+    init_fn: F,
+) -> Result<(Vec<String>, P)>
+where
+    F: FnOnce(Vec<String>, GpuDecodeContext) -> Result<(Vec<String>, P)> + Send + 'static,
+    P: Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(ViewerError::Cancelled);
+    }
+    let handle = tokio::task::spawn_blocking(move || init_fn(requested_caps, gpu_ctx));
+    let (filtered_caps, decoder) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ViewerError::Cancelled),
+        res = handle => match res {
+            Ok(inner) => inner?,
+            Err(e) => {
+                return Err(ViewerError::Decode(crate::decode::DecodeError::SoftwareFailure(
+                    format!("decoder startup task failed: {e}"),
+                )));
+            }
+        },
+    };
+    if cancel.is_cancelled() {
+        return Err(ViewerError::Cancelled);
+    }
+    Ok((filtered_caps, decoder))
+}
+
 /// Spawn a complete `role=user` native viewer session with additive [`ViewerSessionOptions`]
 /// (zero-copy [`GpuDecodeContext`], cross-account superadmin cookie/clipboard hardening, and
 /// explicit QUIC session auth token).
@@ -3085,16 +3122,28 @@ pub async fn start_viewer_session_with_options(
         return Err(ViewerError::Cancelled);
     }
 
-    // Only advertise video codecs this build + GPU context can actually decode.
-    cfg.browser_caps = filter_supported_browser_caps_for_context(&cfg.browser_caps, &opts.gpu_context);
+    // Isolate synchronous codec probing (`probe_supported_codecs`) and initial decoder
+    // construction (`DisplayDecoderPipeline::new_with_gpu_context`) inside
+    // `tokio::task::spawn_blocking` selected against cancellation (`P1-R3-1`).
+    let (filtered_caps, mut decoder) = prepare_decoder_and_caps_cancelable(
+        cfg.browser_caps.clone(),
+        opts.gpu_context.clone(),
+        &cancel,
+        |requested_caps, gpu_ctx| {
+            // Only advertise video codecs this build + GPU context can actually decode.
+            let filtered = filter_supported_browser_caps_for_context(&requested_caps, &gpu_ctx);
+            // Fail loudly during startup if no viable decoder can be initialized (never silent None).
+            let decoder =
+                DisplayDecoderPipeline::new_with_gpu_context(VideoCodec::H264, gpu_ctx)?;
+            Ok((filtered, decoder))
+        },
+    )
+    .await?;
+    cfg.browser_caps = filtered_caps;
     let open_video_bytes_dc = should_open_video_bytes_dc(&cfg);
     if open_video_bytes_dc && cfg.chunk_framing.is_none() {
         cfg.chunk_framing = Some(true);
     }
-
-    // Fail loudly during startup if no viable decoder can be initialized (never silent None).
-    let mut decoder =
-        DisplayDecoderPipeline::new_with_gpu_context(VideoCodec::H264, opts.gpu_context.clone())?;
     let initial_device_gen = opts.gpu_context.device_gen();
 
     let (ev_tx, ev_rx) = ViewerEventSender::channel();
@@ -4008,9 +4057,12 @@ pub async fn start_viewer_session_with_options(
                                 }
                             }
                         }
-                        ServerSignalingEvent::Terminate { reason, .. } => {
+                        ServerSignalingEvent::Terminate { reason, limit, .. } => {
                             // Do NOT emit ViewerState::Closed prematurely before teardown flushes held input!
-                            close_detail = reason;
+                            // Preserve validated codec-specific termination limits (e.g. `no_common_codec`
+                            // emitted by older daemons under `reason: "error"`) so the native viewer can
+                            // trigger its one-shot H.264 RTP compatibility downgrade (`P1-R2-3`).
+                            close_detail = resolve_terminate_close_detail(reason, limit.as_deref());
                             break;
                         }
                         ServerSignalingEvent::Error { code, message } => {
@@ -4899,6 +4951,28 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Resolve the terminal [`ViewerState::Closed`] `detail` from `rc:terminate`.
+///
+/// Older daemons report codec-negotiation incompatibility via
+/// `Terminate { reason: "error", limit: Some("no_common_codec") }` (or
+/// `"unsupported_codec"`). Preserve only validated codec-specific limits under
+/// `reason == "error"` so the viewer surfaces the exact failure and triggers its
+/// one-shot H.264 RTP compatibility downgrade without letting unrelated limits or
+/// normal closures masquerade as codec errors (`P1-R2-3`).
+fn resolve_terminate_close_detail(reason: String, limit: Option<&str>) -> String {
+    if reason.trim().eq_ignore_ascii_case("error")
+        && let Some(lim) = limit.map(str::trim).filter(|s| !s.is_empty())
+    {
+        if lim.eq_ignore_ascii_case("no_common_codec") {
+            return "no_common_codec".to_string();
+        }
+        if lim.eq_ignore_ascii_case("unsupported_codec") {
+            return "unsupported_codec".to_string();
+        }
+    }
+    reason
 }
 
 #[cfg(test)]
@@ -5860,6 +5934,118 @@ mod tests {
             }
         }
         assert!(saw_closed, "end-to-end shutdown must publish ViewerState::Closed");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_r2_3_terminate_no_common_codec_limit_preserved_through_session_closure() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        // Unit boundary checks on `resolve_terminate_close_detail`:
+        assert_eq!(
+            resolve_terminate_close_detail("error".into(), Some("no_common_codec")),
+            "no_common_codec"
+        );
+        assert_eq!(
+            resolve_terminate_close_detail("ERROR".into(), Some(" unsupported_codec ")),
+            "unsupported_codec"
+        );
+        assert_eq!(
+            resolve_terminate_close_detail("error".into(), Some("concurrent_sessions")),
+            "error",
+            "non-codec termination limits must stay mapped to the termination reason"
+        );
+        assert_eq!(
+            resolve_terminate_close_detail("normal".into(), Some("no_common_codec")),
+            "normal",
+            "non-error closures must never be rewritten into codec errors"
+        );
+        assert_eq!(
+            resolve_terminate_close_detail("error".into(), None),
+            "error"
+        );
+
+        // End-to-end session test: an older daemon replies to `rc:sdp.offer` with
+        // `rc:terminate { reason: "error", limit: "no_common_codec" }` -> session MUST
+        // emit `ViewerState::Closed { detail: "no_common_codec" }`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Receive rc:session.request
+            let _ = ws.next().await;
+            let created = serde_json::json!({
+                "t": "rc:session.created",
+                "session_id": "sess-p1-r2-3",
+                "agent_id": "65f100000000000000000002",
+                "permissions": "VIEW"
+            });
+            ws.send(Message::text(created.to_string())).await.unwrap();
+            let ready = serde_json::json!({
+                "t": "rc:ready",
+                "session_id": "sess-p1-r2-3",
+                "ice_servers": []
+            });
+            ws.send(Message::text(ready.to_string())).await.unwrap();
+
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                if txt.contains("rc:sdp.offer") {
+                    let term = serde_json::json!({
+                        "t": "rc:terminate",
+                        "session_id": "sess-p1-r2-3",
+                        "reason": "error",
+                        "limit": "no_common_codec"
+                    });
+                    ws.send(Message::text(term.to_string())).await.unwrap();
+                    break;
+                }
+            }
+        });
+
+        let cfg = ViewerSessionConfig {
+            server_url: format!("http://{addr}"),
+            ws_token: crate::signaling::RedactedToken::new("tok-p1-r2-3"),
+            tenant_id: "65f100000000000000000001".into(),
+            agent_id: "65f100000000000000000002".into(),
+            share_grant_id: None,
+            permissions: Permissions::VIEW,
+            audio_enabled: false,
+            browser_caps: vec!["h265".into(), "h264".into()],
+            preferred_transport: Some("data-channel-hevc".into()),
+            quic_endpoint: None,
+            quic_cert_sha256: None,
+            chroma_pref: None,
+            chunk_framing: Some(true),
+            initial_resolution: None,
+        };
+
+        let cancel = CancellationToken::new();
+        let (_handle, mut ev_rx) = start_viewer_session(cfg, EscapeHotkey::default(), None, cancel)
+            .await
+            .expect("start_viewer_session");
+
+        let closed_detail = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match ev_rx.recv().await {
+                    Some(ViewerEvent::State {
+                        state: ViewerState::Closed,
+                        detail,
+                    }) => break detail,
+                    Some(_) => {}
+                    None => panic!("lifecycle channel closed before emitting ViewerState::Closed"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for ViewerState::Closed");
+
+        assert_eq!(
+            closed_detail, "no_common_codec",
+            "P1-R2-3: session closure must preserve validated no_common_codec limit"
+        );
         srv.abort();
     }
 
@@ -8124,5 +8310,61 @@ mod tests {
             },
             "P1-07: stale stream_gen 11 must never overwrite live stream_gen 12 HostInputCaps"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn p1_r3_1_decoder_init_runs_in_spawn_blocking_and_cancels_cleanly_while_stalled() {
+        // Prove on a single-threaded Tokio runtime that synchronous decoder initialization
+        // runs on a blocking worker thread (never stalling the async runtime!) AND cancels
+        // immediately when `cancel` fires while the decoder constructor is blocked (`P1-R3-1`).
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let cancel = CancellationToken::new();
+
+        let init_task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                prepare_decoder_and_caps_cancelable(
+                    vec!["h264".into()],
+                    GpuDecodeContext::None,
+                    &cancel,
+                    move |caps, _ctx| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok((caps, 42u32))
+                    },
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("decoder init must begin on spawn_blocking worker without stalling runtime")
+            .unwrap();
+
+        // Another task on the exact same single-threaded runtime completes immediately
+        // while the blocking decoder constructor is stalled!
+        let probe_t0 = Instant::now();
+        let concurrent_ok = tokio::spawn(async { 7u32 }).await.unwrap();
+        assert_eq!(concurrent_ok, 7);
+        assert!(
+            probe_t0.elapsed() < Duration::from_millis(50),
+            "P1-R3-1: stalled decoder init must never block the Tokio worker thread"
+        );
+
+        // Cancelling immediately returns `Err(ViewerError::Cancelled)` without waiting for
+        // the stalled blocking thread!
+        let cancel_t0 = Instant::now();
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_millis(250), init_task)
+            .await
+            .expect("P1-R3-1: cancellation must abort stalled decoder init immediately")
+            .unwrap();
+        assert!(matches!(res, Err(ViewerError::Cancelled)));
+        assert!(cancel_t0.elapsed() < Duration::from_millis(100));
+
+        // Release blocked thread so test runtime tears down cleanly.
+        let _ = release_tx.send(());
     }
 }

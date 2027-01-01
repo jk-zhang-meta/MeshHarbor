@@ -11,7 +11,9 @@
 
 use meshharbor_rc_viewer_core::{HudRect, HudTextureSurface};
 
-use crate::hud::layout::{HudControlId, HudLayout, HudPalette, HudState, RgbaColor};
+use crate::hud::layout::{
+    HudControlId, HudErrorButton, HudLayout, HudPalette, HudState, RgbaColor,
+};
 
 /// Rasterized alpha-mask glyph run returned by OS-native or embedded text engines.
 struct RasterTextMask {
@@ -19,6 +21,58 @@ struct RasterTextMask {
     height: u32,
     /// Premultiplied RGBA8 pixels (`width * height * 4` bytes).
     rgba: Vec<u8>,
+}
+
+/// Wrap an error message across up to `max_lines` lines of roughly `max_chars` characters,
+/// truncating cleanly with an ellipsis if it overflows.
+fn wrap_error_lines(msg: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let limit = max_chars.max(8);
+    let mut lines: Vec<String> = Vec::with_capacity(max_lines);
+    let mut current = String::new();
+    let mut truncated = false;
+
+    for word in msg.split_whitespace() {
+        let word_len = word.chars().count();
+        let cur_len = current.chars().count();
+        let needed = if current.is_empty() {
+            word_len
+        } else {
+            cur_len + 1 + word_len
+        };
+        if needed <= limit {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        } else if lines.len() + 1 < max_lines {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            if word_len <= limit {
+                current.push_str(word);
+            } else {
+                current.extend(word.chars().take(limit.saturating_sub(1)));
+                current.push('…');
+            }
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    if truncated && let Some(last) = lines.last_mut() {
+        let mut chars: Vec<char> = last.chars().collect();
+        if chars.len() >= limit {
+            chars.truncate(limit.saturating_sub(1));
+        }
+        if !chars.ends_with(&['…']) {
+            chars.push('…');
+        }
+        *last = chars.into_iter().collect();
+    }
+    lines
 }
 
 /// Platform-native text rasterizer with dirty-cached [`HudTextureSurface`] output.
@@ -85,6 +139,168 @@ impl HudTextRasterizer {
         let ox = bounds.x;
         let oy = bounds.y;
         let mut canvas = PremulCanvas::new(surf_w, surf_h);
+
+        // 0. Centered Sequoia fatal-error card (replaces top RC capsule until Retry/Close).
+        if let Some(ref err) = state.fatal_error {
+            let cap = offset_rect(layout.capsule_rect, -ox, -oy);
+            let card_r = 16.0 * s;
+            let pad = 20.0 * s;
+            canvas.fill_rounded_rect(cap, card_r, palette.popover_bg);
+            canvas.stroke_rounded_rect(cap, card_r, 1.0 * s, palette.glass_border);
+            let top_glint = HudRect::new(
+                cap.x + card_r,
+                cap.y + 1.0 * s,
+                (cap.width - card_r * 2.0).max(0.0),
+                1.0 * s,
+            );
+            canvas.fill_rect(top_glint, palette.glass_highlight);
+
+            // Title row with semantic failure / retrying indicator dot.
+            let title_y = cap.y + pad;
+            let title_h = 24.0 * s;
+            let dot_color = if err.retrying {
+                palette.status_elevated
+            } else {
+                palette.status_stalled
+            };
+            canvas.fill_circle(
+                cap.x + pad + 5.0 * s,
+                title_y + title_h * 0.5,
+                5.0 * s,
+                dot_color,
+            );
+            let text_w = (cap.width - pad * 2.0).max(40.0);
+            self.draw_text_centered_v(
+                &mut canvas,
+                &err.title,
+                cap.x + pad + 18.0 * s,
+                title_y,
+                (text_w - 18.0 * s).max(40.0),
+                title_h,
+                (15.0 * s).clamp(12.0, 32.0),
+                palette.text_primary,
+            );
+
+            // Human-readable reason wrapped cleanly across up to 2 lines.
+            let msg_font = (12.5 * s).clamp(10.0, 26.0);
+            let approx_chars = ((text_w / (msg_font * 0.56)).floor() as usize).clamp(24, 96);
+            let lines = wrap_error_lines(&err.message, approx_chars, 2);
+            let line_h = 20.0 * s;
+            let msg_y0 = title_y + title_h + 10.0 * s;
+            for (idx, line) in lines.iter().enumerate() {
+                self.draw_text_centered_v(
+                    &mut canvas,
+                    line,
+                    cap.x + pad,
+                    msg_y0 + (idx as f32) * line_h,
+                    text_w,
+                    line_h,
+                    msg_font,
+                    palette.text_primary,
+                );
+            }
+
+            // Exact diagnostic error code for instant triage.
+            let code_y = msg_y0 + 2.0 * line_h + 6.0 * s;
+            let code_label = format!("Error code: {}", err.code);
+            self.draw_text_centered_v(
+                &mut canvas,
+                &code_label,
+                cap.x + pad,
+                code_y,
+                text_w,
+                18.0 * s,
+                (11.0 * s).clamp(9.5, 22.0),
+                palette.text_secondary,
+            );
+
+            // Bottom-left keyboard hint + bottom-right Close & Retry buttons.
+            if let Some(close_abs) = layout.error_close_rect {
+                let cr = offset_rect(close_abs, -ox, -oy);
+                let hint_w = (cr.x - (cap.x + pad) - 8.0 * s).max(0.0);
+                if hint_w > 60.0 * s {
+                    let hint_text = if err.retrying {
+                        "Retrying... · Esc close"
+                    } else {
+                        "Enter retry · Esc close"
+                    };
+                    self.draw_text_centered_v(
+                        &mut canvas,
+                        hint_text,
+                        cap.x + pad,
+                        cr.y,
+                        hint_w,
+                        cr.height,
+                        (10.5 * s).clamp(9.0, 20.0),
+                        palette.text_secondary,
+                    );
+                }
+                let hovered = state.hovered_error_btn == Some(HudErrorButton::Close);
+                let bg = if hovered {
+                    palette.pill_hover
+                } else {
+                    RgbaColor::rgba(
+                        palette.pill_hover.r,
+                        palette.pill_hover.g,
+                        palette.pill_hover.b,
+                        palette.pill_hover.a / 2 + 10,
+                    )
+                };
+                canvas.fill_rounded_rect(cr, 9.0 * s, bg);
+                canvas.stroke_rounded_rect(cr, 9.0 * s, 1.0 * s, palette.glass_border);
+                self.draw_text_centered_v(
+                    &mut canvas,
+                    "Close",
+                    cr.x + 22.0 * s,
+                    cr.y,
+                    (cr.width - 28.0 * s).max(16.0),
+                    cr.height,
+                    (12.5 * s).clamp(10.0, 26.0),
+                    palette.text_primary,
+                );
+            }
+            if let Some(retry_abs) = layout.error_retry_rect {
+                let rr = offset_rect(retry_abs, -ox, -oy);
+                let hovered = !err.retrying && state.hovered_error_btn == Some(HudErrorButton::Retry);
+                let (bg, fg, label, text_inset) = if err.retrying {
+                    (
+                        RgbaColor::rgba(
+                            palette.pill_active_bg.r,
+                            palette.pill_active_bg.g,
+                            palette.pill_active_bg.b,
+                            145,
+                        ),
+                        palette.pill_active_fg,
+                        "Retrying...",
+                        14.0 * s,
+                    )
+                } else {
+                    (palette.pill_active_bg, palette.pill_active_fg, "Retry", 32.0 * s)
+                };
+                canvas.fill_rounded_rect(rr, 9.0 * s, bg);
+                if hovered {
+                    canvas.stroke_rounded_rect(rr, 9.0 * s, (1.5 * s).max(1.0), palette.focus_ring);
+                }
+                self.draw_text_centered_v(
+                    &mut canvas,
+                    label,
+                    rr.x + text_inset,
+                    rr.y,
+                    (rr.width - text_inset - 8.0 * s).max(16.0),
+                    rr.height,
+                    (12.5 * s).clamp(10.0, 26.0),
+                    fg,
+                );
+            }
+
+            self.revision = self.revision.wrapping_add(1).max(1);
+            return Some(HudTextureSurface {
+                rgba8: canvas.pixels,
+                width: surf_w,
+                height: surf_h,
+                revision: self.revision,
+            });
+        }
 
         // 1. Floating Sequoia glass capsule background + subtle top specular rim + hairline border.
         let cap = offset_rect(layout.capsule_rect, -ox, -oy);

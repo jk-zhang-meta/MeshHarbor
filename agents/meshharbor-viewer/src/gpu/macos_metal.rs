@@ -1201,6 +1201,37 @@ mod native {
                 .ok_or_else(|| "CVMetalTextureGetTexture returned null".to_string())?;
             Ok((guard, mtl_tex))
         }
+
+        /// Reset all per-session media state (`stream_gen`, staged CoreVideo/CPU frames,
+        /// pending lossless tiles, cursor overlay, and counters) at a session boundary
+        /// after draining in-flight Metal command buffers (`P1-7`).
+        pub fn reset_for_new_session(&mut self) {
+            if let Err(err) = self.drain_completed_in_flight(true) {
+                self.last_gpu_error = Some(err);
+            }
+            self.stream_gen = 0;
+            self.staged_cv = None;
+            self.staged_meta = None;
+            self.cpu_plane_rings = std::array::from_fn(|_| [None, None, None]);
+            self.cpu_ring_idx = 0;
+            self.tile_tex = None;
+            self.tile_state.reset_for_new_session();
+            self.cursor_state = CursorOverlayState::default();
+            self.cursor_tex = None;
+            self.cursor_dirty = false;
+            self.frames_presented = 0;
+            self.zero_copy_frames = 0;
+            self.staged_unpresented = false;
+            self.staged_zero_copy_pending = false;
+            self.last_yuvj_normalized = false;
+            unsafe { CVMetalTextureCacheFlush(self.tex_cache.0, 0) };
+        }
+    }
+
+    impl crate::presenter::SessionResettablePresenter for MacosMetalPresenter {
+        fn reset_for_new_session(&mut self) {
+            MacosMetalPresenter::reset_for_new_session(self);
+        }
     }
 
     impl Drop for MacosMetalPresenter {

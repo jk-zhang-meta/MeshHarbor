@@ -1976,9 +1976,49 @@ pub fn evaluate_bulk_v3_revalidation(
     }
 }
 
+const ENV_FABRIC_NODE_ALIASES: &str = "MESHHARBOR_FABRIC_NODE_ALIASES";
+
+fn parse_fabric_node_aliases(raw: &str) -> std::collections::HashMap<String, String> {
+    let mut aliases = std::collections::HashMap::new();
+    for entry in raw.split(',') {
+        let Some((src, dst)) = entry.split_once('=') else {
+            continue;
+        };
+        let src = src.trim();
+        let dst = dst.trim();
+        if !src.is_empty() && !dst.is_empty() {
+            aliases.insert(src.to_ascii_lowercase(), dst.to_owned());
+        }
+    }
+    aliases
+}
+
+fn bulk_v3_node_slug_with_aliases(
+    agent_name: &str,
+    aliases: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let trimmed = agent_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(mapped) = aliases.get(&trimmed.to_ascii_lowercase()) {
+        return Some(mapped.clone());
+    }
+    Some(trimmed.to_owned())
+}
+
 fn bulk_v3_node_slug(agent_name: &str) -> Option<String> {
     let trimmed = agent_name.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(raw) = std::env::var(ENV_FABRIC_NODE_ALIASES)
+        && !raw.trim().is_empty()
+    {
+        let aliases = parse_fabric_node_aliases(&raw);
+        return bulk_v3_node_slug_with_aliases(trimmed, &aliases);
+    }
+    Some(trimmed.to_owned())
 }
 
 struct LiveBulkV3Context {
@@ -6409,6 +6449,27 @@ mod service_route_tests {
         assert_eq!(bulk_v3_node_slug("po0-gz").as_deref(), Some("po0-gz"));
         assert_eq!(bulk_v3_node_slug(""), None);
         assert_eq!(bulk_v3_node_slug("   \t "), None);
+    }
+
+    #[test]
+    fn bulk_v3_node_slug_resolves_optional_fabric_node_aliases() {
+        let aliases = parse_fabric_node_aliases(
+            " edge-alpha = vm-node-100 , EDGE-BETA=vm-node-101 , malformed , =missing-src , missing-dst= , ",
+        );
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(
+            bulk_v3_node_slug_with_aliases("edge-alpha", &aliases).as_deref(),
+            Some("vm-node-100")
+        );
+        assert_eq!(
+            bulk_v3_node_slug_with_aliases("  Edge-Beta \n", &aliases).as_deref(),
+            Some("vm-node-101")
+        );
+        assert_eq!(
+            bulk_v3_node_slug_with_aliases("hyonix-la", &aliases).as_deref(),
+            Some("hyonix-la")
+        );
+        assert_eq!(bulk_v3_node_slug_with_aliases("   ", &aliases), None);
     }
 
     #[test]

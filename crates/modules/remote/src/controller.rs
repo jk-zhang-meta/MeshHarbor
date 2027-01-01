@@ -656,6 +656,7 @@ async fn dispatch_controller_rc(
                     lock_on_end,
                     org_session_cap,
                     silent_monitor,
+                    superadmin_override,
                     &frame_val,
                 )
                 .await
@@ -779,6 +780,7 @@ async fn dispatch_controller_rc(
                         lock_on_end,
                         org_session_cap,
                         silent_monitor,
+                        superadmin_override,
                         &frame_val,
                     )
                     .await
