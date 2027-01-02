@@ -52,6 +52,12 @@ pub struct AdvancedVpnSettings {
     pub dns_fallback: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_fake_ip_filter: Option<Vec<String>>,
+    /// Monotonic `DeviceVpnService` epoch & revision at which Game Boost managed DNS fake-ip
+    /// filter changes were durably synced into `vpn-runtime-settings.json` (`P1-05`, `R5 P2-02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_boost_filter_sync_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_boost_filter_sync_rev: Option<u64>,
     pub unified_delay: bool,
     pub tcp_concurrent: bool,
     pub log_level: String,
@@ -79,6 +85,8 @@ impl Default for AdvancedVpnSettings {
             dns_nameservers: None,
             dns_fallback: None,
             dns_fake_ip_filter: None,
+            game_boost_filter_sync_epoch: None,
+            game_boost_filter_sync_rev: None,
             unified_delay: DEFAULT_UNIFIED_DELAY,
             tcp_concurrent: DEFAULT_TCP_CONCURRENT,
             log_level: DEFAULT_LOG_LEVEL.to_string(),
@@ -92,9 +100,44 @@ impl Default for AdvancedVpnSettings {
     }
 }
 
+/// Fallible load outcome for crash/startup recovery paths (`R5 P1-09`): distinguishes
+/// a genuinely absent `vpn-runtime-settings.json` from I/O errors or corrupt JSON so
+/// recovery NEVER overwrites unreadable/corrupt user settings with defaults.
+#[derive(Debug)]
+pub enum LoadRuntimeSettingsOutcome {
+    Loaded(Box<AdvancedVpnSettings>),
+    Absent,
+    Error(String),
+}
+
 impl AdvancedVpnSettings {
     pub fn config_path(vpn_data_dir: &Path) -> PathBuf {
         vpn_data_dir.join(RUNTIME_SETTINGS_FILE)
+    }
+
+    /// Fallible loader for startup/crash repair (`R5 P1-09`).
+    pub fn load_checked(vpn_data_dir: &Path) -> LoadRuntimeSettingsOutcome {
+        let path = Self::config_path(vpn_data_dir);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(mut cfg) => {
+                    cfg.sanitize_in_place();
+                    LoadRuntimeSettingsOutcome::Loaded(Box::new(cfg))
+                }
+                Err(e) => LoadRuntimeSettingsOutcome::Error(format!(
+                    "corrupt {} ({e})",
+                    path.display()
+                )),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                LoadRuntimeSettingsOutcome::Absent
+            }
+            Err(e) => LoadRuntimeSettingsOutcome::Error(format!(
+                "I/O read error on {} ({:?}): {e}",
+                path.display(),
+                e.kind()
+            )),
+        }
     }
 
     /// Load persisted advanced settings from disk, clamping/normalizing any out-of-range
@@ -444,6 +487,8 @@ mod tests {
             dns_nameservers: Some(vec!["https://doh.pub/dns-query".into()]),
             dns_fallback: Some(vec!["https://1.1.1.1/dns-query".into()]),
             dns_fake_ip_filter: Some(vec!["+.corp.example".into()]),
+            game_boost_filter_sync_epoch: None,
+            game_boost_filter_sync_rev: None,
             unified_delay: false,
             tcp_concurrent: false,
             log_level: "debug".into(),

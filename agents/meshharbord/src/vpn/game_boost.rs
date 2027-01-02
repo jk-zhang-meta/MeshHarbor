@@ -389,6 +389,39 @@ pub fn collect_game_boost_selectors(cfg: &GameBoostConfig) -> (Vec<String>, Vec<
     (procs, cidrs)
 }
 
+/// Collect validated, deduplicated active-preset game domains for encrypted DoH
+/// `dns.nameserver-policy` resolution in standalone `GameOnly` mode so game domains never
+/// receive upstream LAN/router Fake-IPs (`198.18.0.0/15`).
+pub fn collect_game_boost_domains(cfg: &GameBoostConfig) -> Vec<String> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let mut domains = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(preset) = meshharbor_node_core::vpn_policy::builtin_game_boost_presets()
+        .into_iter()
+        .find(|p| p.id.eq_ignore_ascii_case(cfg.active_preset_id.trim()))
+    {
+        for raw in preset.bypass_domains {
+            let norm = raw
+                .trim()
+                .trim_start_matches("+.")
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if !norm.is_empty()
+                && !norm
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || matches!(c, ',' | '/' | '\\'))
+                && seen.insert(norm.clone())
+            {
+                domains.push(norm);
+            }
+        }
+    }
+    domains
+}
+
 /// Strip any legacy `# BEGIN MESHHARBOR GAME BOOST` .. `# END MESHHARBOR GAME BOOST` block
 /// from `__global__.override.yaml`. Runtime Game Boost rules and hidden `__mh_game_accel__`
 /// credentials are generated exclusively in-memory by the Mihomo config compiler.
@@ -467,6 +500,36 @@ pub async fn collect_game_auth_context() -> Option<super::game_udp::GameSessionA
 }
 
 /// Reconcile the managed [`GameAccelRuntime`] for `vpn_data_dir` at an optional monotonic
+/// `config_gen` fence and optional intended daily VPN running state override (`P1-07`),
+/// returning its live telemetry (caller holds `game_boost_op_lock`).
+pub async fn reconcile_game_accel_runtime_at_gen_with_vpn_state(
+    vpn_data_dir: &Path,
+    cfg: &GameBoostConfig,
+    config_gen: Option<u64>,
+    vpn_running_override: Option<bool>,
+) -> Result<(
+    GameAccelLiveTelemetry,
+    Vec<GameNodeDescriptor>,
+    Vec<GameNodeDescriptor>,
+)> {
+    let (entries, exits, live_vpn_running) = collect_topology_context().await;
+    let auth_ctx = collect_game_auth_context().await;
+    let runtime = GameAccelRuntime::for_data_dir(vpn_data_dir);
+    runtime.set_auth_context(auth_ctx);
+    let effective_vpn_running = vpn_running_override.unwrap_or(live_vpn_running);
+    let telemetry = runtime
+        .reconcile_at_config_gen(
+            config_gen,
+            to_runtime_config(cfg),
+            effective_vpn_running,
+            &entries,
+            &exits,
+        )
+        .await?;
+    Ok((telemetry, entries, exits))
+}
+
+/// Reconcile the managed [`GameAccelRuntime`] for `vpn_data_dir` at an optional monotonic
 /// `config_gen` fence and return its live telemetry (caller holds `game_boost_op_lock`).
 pub async fn reconcile_game_accel_runtime_at_gen(
     vpn_data_dir: &Path,
@@ -477,20 +540,7 @@ pub async fn reconcile_game_accel_runtime_at_gen(
     Vec<GameNodeDescriptor>,
     Vec<GameNodeDescriptor>,
 )> {
-    let (entries, exits, vpn_running) = collect_topology_context().await;
-    let auth_ctx = collect_game_auth_context().await;
-    let runtime = GameAccelRuntime::for_data_dir(vpn_data_dir);
-    runtime.set_auth_context(auth_ctx);
-    let telemetry = runtime
-        .reconcile_at_config_gen(
-            config_gen,
-            to_runtime_config(cfg),
-            vpn_running,
-            &entries,
-            &exits,
-        )
-        .await?;
-    Ok((telemetry, entries, exits))
+    reconcile_game_accel_runtime_at_gen_with_vpn_state(vpn_data_dir, cfg, config_gen, None).await
 }
 
 /// Reconcile the managed [`GameAccelRuntime`] for `vpn_data_dir` and return its live telemetry.

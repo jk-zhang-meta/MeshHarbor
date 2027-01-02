@@ -665,6 +665,17 @@ impl Default for ProtocolSelector {
     }
 }
 
+/// Plan returned by [`ProtocolSelector::preferred_restore_plan_ex`] to restore a selector
+/// group back to its user-preferred target (either a direct leaf proxy or a group name such as
+/// `"♻️ 自动选择"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreferredRestorePlan {
+    /// Exact member name to select in `group_name` via `PUT /proxies/{group_name}`.
+    pub target_member: String,
+    /// Concrete leaf proxy candidate to health-probe and track cooldown/tier on before restoring.
+    pub probe_candidate: ProxyProtocolCandidate,
+}
+
 impl ProtocolSelector {
     pub fn new() -> Self {
         let boot = NetworkFingerprint::boot();
@@ -978,22 +989,77 @@ impl ProtocolSelector {
         allow_roam_reprobe: bool,
         now: Instant,
     ) -> Option<ProxyProtocolCandidate> {
+        let plan = self.preferred_restore_plan_ex(
+            group_name,
+            Some(current_name),
+            current_name,
+            all_candidates,
+            None,
+            allow_roam_reprobe,
+            now,
+        )?;
+        Some(plan.probe_candidate)
+    }
+
+    /// Resolve a restore plan for `group_name` that handles BOTH direct leaf preferences AND
+    /// group-pointing preferred targets (e.g. `"🚀 节点选择" -> "♻️ 自动选择"`).
+    ///
+    /// - `current_direct_member`: the group's current direct `now` member (may be a group name
+    ///   like `"♻️ 自动选择"` or a leaf proxy name). If it already equals the preferred member,
+    ///   returns `None`.
+    /// - `current_leaf_name`: the currently active leaf proxy name.
+    /// - `resolved_preferred_leaf`: when `preferred_members[group_name]` is a group name (not in
+    ///   `all_candidates`), the leaf proxy currently resolved by that group (falls back to
+    ///   `active_failovers[group_name].switched_from` when unavailable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn preferred_restore_plan_ex(
+        &self,
+        group_name: &str,
+        current_direct_member: Option<&str>,
+        current_leaf_name: &str,
+        all_candidates: &[ProxyProtocolCandidate],
+        resolved_preferred_leaf: Option<&str>,
+        allow_roam_reprobe: bool,
+        now: Instant,
+    ) -> Option<PreferredRestorePlan> {
         let preferred = self.preferred_members.get(group_name)?;
-        if preferred == current_name || is_non_failover_proxy_name(preferred) {
+        if is_non_failover_proxy_name(preferred)
+            || current_direct_member.is_some_and(|cur| cur == preferred)
+            || preferred == current_leaf_name
+        {
             return None;
         }
-        if !allow_roam_reprobe && self.is_in_cooldown(preferred, now) {
-            return None;
-        }
-        let pref_cand = all_candidates.iter().find(|c| c.name == *preferred)?;
-        let cur_cand = all_candidates.iter().find(|c| c.name == current_name);
         let in_active_failover = self.active_failovers.contains_key(group_name);
-        let faster_tier = cur_cand.is_some_and(|cur| pref_cand.tier < cur.tier);
-        if in_active_failover || faster_tier {
-            Some(pref_cand.clone())
-        } else {
-            None
+        let cur_cand = all_candidates.iter().find(|c| c.name == current_leaf_name);
+
+        // Case 1: Direct leaf preferred member.
+        if let Some(pref_cand) = all_candidates.iter().find(|c| c.name == *preferred) {
+            if !allow_roam_reprobe && self.is_in_cooldown(&pref_cand.name, now) {
+                return None;
+            }
+            let faster_tier = cur_cand.is_some_and(|cur| pref_cand.tier < cur.tier);
+            return (in_active_failover || faster_tier).then(|| PreferredRestorePlan {
+                target_member: pref_cand.name.clone(),
+                probe_candidate: pref_cand.clone(),
+            });
         }
+
+        // Case 2: Group-pointing preferred target (e.g. `"🚀 节点选择" -> "♻️ 自动选择"`).
+        // Require a live resolved group member (`resolved_preferred_leaf`) rather than a stale
+        // historical failover leaf so we never restore an unverified group (`P2-03`).
+        let probe_leaf_name = resolved_preferred_leaf?;
+        let probe_cand = all_candidates.iter().find(|c| c.name == probe_leaf_name)?;
+        if !allow_roam_reprobe
+            && (self.is_in_cooldown(preferred, now) || self.is_in_cooldown(&probe_cand.name, now))
+        {
+            return None;
+        }
+        let faster_tier = probe_cand.name != current_leaf_name
+            && cur_cand.is_some_and(|cur| probe_cand.tier < cur.tier);
+        (in_active_failover || faster_tier).then(|| PreferredRestorePlan {
+            target_member: preferred.clone(),
+            probe_candidate: probe_cand.clone(),
+        })
     }
 
     /// Record an active automatic protocol failover for telemetry and future roam restore.
@@ -1528,6 +1594,117 @@ mod tests {
         assert!(
             !selector.is_in_cooldown("Houston(po0-gz)", t0 + Duration::from_secs(3)),
             "home network must remain clean after rejected pre-roam write"
+        );
+    }
+
+    #[test]
+    fn restores_group_pointing_preferred_target_after_failover_and_clean_network_roam() {
+        let mut selector = ProtocolSelector::new();
+        let t0 = Instant::now();
+        let candidates = vec![
+            make_candidate(
+                "Houston(po0-gz)",
+                "exit-houston",
+                "Houston",
+                Some("23.133.1.1"),
+                "Houston",
+                "ss2022",
+                58120,
+                1_000_000,
+            ),
+            make_candidate(
+                "Houston(gen2)",
+                "exit-houston",
+                "Houston",
+                Some("23.133.1.1"),
+                "Houston",
+                "vless_reality",
+                18443,
+                500_000,
+            ),
+        ];
+
+        // User's persisted preference points to a sub-group (`♻️ 自动选择`), not a leaf proxy.
+        selector.ensure_preferred_member("🚀 节点选择", "♻️ 自动选择");
+
+        // When `🚀 节点选择` is already directly selecting `♻️ 自动选择`, never propose a restore!
+        assert!(
+            selector
+                .preferred_restore_plan_ex(
+                    "🚀 节点选择",
+                    Some("♻️ 自动选择"),
+                    "Houston(po0-gz)",
+                    &candidates,
+                    Some("Houston(po0-gz)"),
+                    true,
+                    t0,
+                )
+                .is_none(),
+            "already-selected preferred group must not trigger redundant restore probes"
+        );
+
+        // On campus Wi-Fi, `Houston(po0-gz)` blackholes and watchdog fails `🚀 节点选择` over to `Houston(gen2)`.
+        selector.on_network_roam("wifi:cernet-campus", t0);
+        selector.record_blackhole("Houston(po0-gz)", t0);
+        selector.record_failover(AutoProtocolFailoverEvent {
+            group_name: "🚀 节点选择".into(),
+            switched_from: "Houston(po0-gz)".into(),
+            switched_to: "Houston(gen2)".into(),
+            from_tier: ProtocolTraversalTier::Fast,
+            to_tier: ProtocolTraversalTier::StealthHighPort,
+            reason: "downlink_blackhole_confirmed".into(),
+            network_fingerprint: selector.active_fingerprint().to_string(),
+            switched_at_ms: 1_000,
+        });
+
+        // While still on campus Wi-Fi in cooldown (and not a roam reprobe), do NOT restore!
+        assert!(
+            selector
+                .preferred_restore_plan_ex(
+                    "🚀 节点选择",
+                    Some("Houston(gen2)"),
+                    "Houston(gen2)",
+                    &candidates,
+                    Some("Houston(po0-gz)"),
+                    false,
+                    t0 + Duration::from_secs(60),
+                )
+                .is_none(),
+            "in-cooldown underlying leaf must suppress group restore on bad network"
+        );
+
+        // Roam to clean home broadband -> MUST restore `target_member = "♻️ 自动选择"` after probing `Houston(po0-gz)`!
+        let t_home = t0 + Duration::from_secs(120);
+        selector.on_network_roam("wifi:home-fiber", t_home);
+        let plan = selector
+            .preferred_restore_plan_ex(
+                "🚀 节点选择",
+                Some("Houston(gen2)"),
+                "Houston(gen2)",
+                &candidates,
+                Some("Houston(po0-gz)"),
+                true,
+                t_home,
+            )
+            .expect("must return restore plan for group-pointing preference `♻️ 自动选择`");
+        assert_eq!(plan.target_member, "♻️ 自动选择");
+        assert_eq!(plan.probe_candidate.name, "Houston(po0-gz)");
+
+        // When live `resolved_preferred_leaf` is unavailable, refuse to blindly restore an
+        // unverified group based on stale failover history (`P2-03`).
+        assert!(
+            selector
+                .preferred_restore_plan_ex(
+                    "🚀 节点选择",
+                    Some("Houston(gen2)"),
+                    "Houston(gen2)",
+                    &candidates,
+                    None,
+                    false,
+                    t_home,
+                )
+                .is_none(),
+            "unresolvable preferred group must not be restored without a verified live leaf"
         );
     }
 }

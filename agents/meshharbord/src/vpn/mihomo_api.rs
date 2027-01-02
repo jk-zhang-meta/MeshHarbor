@@ -643,6 +643,29 @@ impl WinJobGuard {
     }
 }
 
+/// Terminate and reap a newly spawned Mihomo child after a post-spawn startup
+/// failure (before `MihomoRuntimeHandle` is constructed) and flush the OS DNS
+/// resolver cache when the child was launched with TUN enabled (`R7 P2-01`).
+#[cfg(any(target_os = "windows", test))]
+async fn cleanup_post_spawn_failure(
+    child: &mut Child,
+    expected_tun_enabled: bool,
+    #[cfg(test)] test_dns_flush_counter: &Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    if expected_tun_enabled {
+        #[cfg(test)]
+        {
+            test_dns_flush_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(all(target_os = "windows", not(test)))]
+        {
+            let _ = tokio::task::spawn_blocking(flush_os_dns_cache_after_tun_stop).await;
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 async fn attach_mandatory_win_job(child: &mut Child, label: &str) -> Result<WinJobGuard> {
     let assign_res = match child.raw_handle() {
@@ -789,6 +812,62 @@ fn spawn_child_watchdog(
     })
 }
 
+/// Flush the Windows OS DNS resolver cache (`dnsapi.dll!DnsFlushResolverCache`)
+/// after stopping a TUN-owning Mihomo child or switching incompatible TUN DNS
+/// policies (`Daily Fake-IP <-> GameOnly redir-host`, preset domain changes, or
+/// `TUN -> non-TUN`) so stale entries never linger (`P1-4`, `P1-08`).
+///
+/// Under `#[cfg(test)]`, NEVER touches the host OS DNS cache (`P2-05`); instead
+/// dispatches through an isolated per-handle observer (or no-op) so parallel unit
+/// tests never cross-contaminate global counters or clear the developer's DNS cache.
+pub fn flush_os_dns_cache_after_tun_stop() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        type DnsFlushFn = unsafe extern "system" fn() -> i32;
+
+        let dll: Vec<u16> = "dnsapi.dll\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated UTF-16 DLL name; module is freed before returning.
+        let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if module.is_null() {
+            tracing::warn!("mihomo: LoadLibraryW(dnsapi.dll) failed during TUN teardown DNS flush");
+            return false;
+        }
+        let ok = if let Some(raw_fn) =
+            unsafe { GetProcAddress(module, b"DnsFlushResolverCache\0".as_ptr()) }
+        {
+            // SAFETY: `DnsFlushResolverCache` takes no args and returns BOOL (`i32`).
+            let flush_fn: DnsFlushFn = unsafe { std::mem::transmute(raw_fn) };
+            let res = unsafe { flush_fn() };
+            if res == 0 {
+                tracing::warn!("mihomo: DnsFlushResolverCache returned 0 after TUN teardown");
+                false
+            } else {
+                tracing::debug!("mihomo: flushed Windows DNS resolver cache after TUN teardown");
+                true
+            }
+        } else {
+            tracing::warn!("mihomo: GetProcAddress(DnsFlushResolverCache) returned null");
+            false
+        };
+        // SAFETY: `module` was returned non-null by `LoadLibraryW`.
+        unsafe {
+            FreeLibrary(module);
+        }
+        ok
+    }
+    #[cfg(all(not(target_os = "windows"), not(test)))]
+    {
+        false
+    }
+}
+
 /// Managed running Mihomo process + authenticated loopback controller client.
 pub struct MihomoRuntimeHandle {
     binary_path: PathBuf,
@@ -805,6 +884,13 @@ pub struct MihomoRuntimeHandle {
     stop_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     log_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    owns_tun: std::sync::atomic::AtomicBool,
+    /// Fingerprint of the currently active TUN DNS ownership/policy (e.g. Daily Fake-IP vs
+    /// GameOnly redir-host + active preset domains) so hot-reloading between incompatible DNS
+    /// policies also flushes stale Windows DNS cache entries (`P1-08`).
+    dns_policy_key: std::sync::Mutex<Option<String>>,
+    #[cfg(test)]
+    test_dns_flush_counter: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(target_os = "windows")]
     _win_job: Option<WinJobGuard>,
 }
@@ -820,13 +906,37 @@ impl MihomoRuntimeHandle {
         ctrl_port: u16,
         ctrl_secret: String,
     ) -> Result<Self> {
-        Self::start_with_exit_callback(
+        Self::start_with_tun_hint(
+            binary_path,
+            home_dir,
+            config_path,
+            ctrl_port,
+            ctrl_secret,
+            false,
+        )
+        .await
+    }
+
+    /// [`Self::start`] with explicit `expected_tun_enabled` hint recorded on the handle
+    /// BEFORE waiting for controller readiness so a child that brings up its TUN interface
+    /// and then fails controller readiness still flushes stale OS DNS cache entries during
+    /// `stop_and_wait()` teardown (`R6 P2-01`).
+    pub async fn start_with_tun_hint(
+        binary_path: PathBuf,
+        home_dir: PathBuf,
+        config_path: PathBuf,
+        ctrl_port: u16,
+        ctrl_secret: String,
+        expected_tun_enabled: bool,
+    ) -> Result<Self> {
+        Self::start_with_exit_callback_and_tun_hint(
             binary_path,
             home_dir,
             config_path,
             ctrl_port,
             ctrl_secret,
             None,
+            expected_tun_enabled,
         )
         .await
     }
@@ -841,17 +951,94 @@ impl MihomoRuntimeHandle {
         ctrl_secret: String,
         on_exit: Option<MihomoExitCallback>,
     ) -> Result<Self> {
+        Self::start_with_exit_callback_and_tun_hint(
+            binary_path,
+            home_dir,
+            config_path,
+            ctrl_port,
+            ctrl_secret,
+            on_exit,
+            false,
+        )
+        .await
+    }
+
+    async fn start_with_exit_callback_and_tun_hint(
+        binary_path: PathBuf,
+        home_dir: PathBuf,
+        config_path: PathBuf,
+        ctrl_port: u16,
+        ctrl_secret: String,
+        on_exit: Option<MihomoExitCallback>,
+        expected_tun_enabled: bool,
+    ) -> Result<Self> {
+        Self::start_with_exit_callback_and_tun_hint_inner(
+            binary_path,
+            home_dir,
+            config_path,
+            ctrl_port,
+            ctrl_secret,
+            on_exit,
+            expected_tun_enabled,
+            #[cfg(test)]
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            false,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_exit_callback_and_tun_hint_inner(
+        binary_path: PathBuf,
+        home_dir: PathBuf,
+        config_path: PathBuf,
+        ctrl_port: u16,
+        ctrl_secret: String,
+        on_exit: Option<MihomoExitCallback>,
+        expected_tun_enabled: bool,
+        #[cfg(test)] test_dns_flush_counter: Arc<std::sync::atomic::AtomicUsize>,
+        #[cfg(test)] skip_validate_for_test: bool,
+        #[cfg(test)] test_post_spawn_hook: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&home_dir)
             .with_context(|| format!("create Mihomo home dir {}", home_dir.display()))?;
 
-        validate_mihomo_config(&binary_path, &home_dir, &config_path).await?;
+        #[cfg(test)]
+        let should_validate = !skip_validate_for_test;
+        #[cfg(not(test))]
+        let should_validate = true;
+        if should_validate {
+            validate_mihomo_config(&binary_path, &home_dir, &config_path).await?;
+        }
+
+        // Build loopback controller HTTP client BEFORE spawning the child process so
+        // HTTP client construction can never fail post-spawn (`R7 P2-01`).
+        // Loopback controller client MUST bypass system proxy via FR-135 `builder_with(false)`.
+        let http = meshharbor_node_core::http_client::builder_with(false)
+            .timeout(Duration::from_secs(6))
+            .build()
+            .context("build loopback Mihomo controller HTTP client")?;
+        let ctrl_base_url = format!("http://127.0.0.1:{ctrl_port}");
 
         let mut cmd = Command::new(&binary_path);
-        cmd.arg("-d")
-            .arg(&home_dir)
-            .arg("-f")
-            .arg(&config_path)
-            .stdin(Stdio::null())
+        #[cfg(test)]
+        if !skip_validate_for_test {
+            cmd.arg("-d")
+                .arg(&home_dir)
+                .arg("-f")
+                .arg(&config_path);
+        }
+        #[cfg(not(test))]
+        {
+            cmd.arg("-d")
+                .arg(&home_dir)
+                .arg("-f")
+                .arg(&config_path);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -870,7 +1057,28 @@ impl MihomoRuntimeHandle {
         let started_at = Instant::now();
 
         #[cfg(target_os = "windows")]
-        let win_job = Some(attach_mandatory_win_job(&mut child, "mihomo").await?);
+        let win_job = match attach_mandatory_win_job(&mut child, "mihomo").await {
+            Ok(job) => Some(job),
+            Err(err) => {
+                cleanup_post_spawn_failure(
+                    &mut child,
+                    expected_tun_enabled,
+                    #[cfg(test)]
+                    &test_dns_flush_counter,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        #[cfg(test)]
+        if let Some(hook) = test_post_spawn_hook
+            && let Err(err) = hook()
+        {
+            cleanup_post_spawn_failure(&mut child, expected_tun_enabled, &test_dns_flush_counter)
+                .await;
+            return Err(err);
+        }
 
         let mut tasks = Vec::new();
         if let Some(stdout) = child.stdout.take() {
@@ -889,13 +1097,6 @@ impl MihomoRuntimeHandle {
                 }
             }));
         }
-
-        // Loopback controller client MUST bypass system proxy via FR-135 `builder_with(false)`.
-        let http = meshharbor_node_core::http_client::builder_with(false)
-            .timeout(Duration::from_secs(6))
-            .build()
-            .context("build loopback Mihomo controller HTTP client")?;
-        let ctrl_base_url = format!("http://127.0.0.1:{ctrl_port}");
 
         // Spawn the proactive `child.wait()` watchdog immediately so unexpected
         // crashes during OR after startup are detected without waiting for polling.
@@ -930,6 +1131,10 @@ impl MihomoRuntimeHandle {
             stop_tx: std::sync::Mutex::new(Some(stop_tx)),
             watchdog_task: Mutex::new(Some(watchdog_task)),
             log_tasks: Mutex::new(tasks),
+            owns_tun: std::sync::atomic::AtomicBool::new(expected_tun_enabled),
+            dns_policy_key: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_dns_flush_counter,
             #[cfg(target_os = "windows")]
             _win_job: win_job,
         };
@@ -1108,6 +1313,26 @@ impl MihomoRuntimeHandle {
             return None;
         }
         guard.exited.as_ref().map(|ev| ev.reason.clone())
+    }
+
+    /// Authoritative non-blocking liveness check for activation publication (`R4 P1-02`).
+    /// Rejects handles that exited unexpectedly, were already stopped (e.g. by a prior
+    /// watchdog eviction during hot reload), or have no live child process.
+    pub fn check_liveness_for_activation(&self) -> std::result::Result<(), String> {
+        let guard = self
+            .watchdog_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref ev) = guard.exited {
+            return Err(ev.reason.clone());
+        }
+        if guard.stopped {
+            return Err("Mihomo child handle was already stopped during activation".to_string());
+        }
+        if !guard.has_child {
+            return Err("Mihomo child process handle is absent".to_string());
+        }
+        Ok(())
     }
 
     pub async fn is_alive(&self) -> bool {
@@ -2107,7 +2332,66 @@ impl MihomoRuntimeHandle {
         Ok(())
     }
 
+    /// Record whether this managed Mihomo instance currently owns an OS TUN interface.
+    /// Returns the previous value so callers can also detect hot-reload TUN -> non-TUN transitions.
+    pub fn set_owns_tun(&self, owns: bool) -> bool {
+        self.owns_tun
+            .swap(owns, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub fn owns_tun(&self) -> bool {
+        self.owns_tun.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Update the active TUN DNS ownership/policy fingerprint (`None` when TUN is disabled) and
+    /// flush the OS DNS resolver cache whenever activating TUN for the first time OR transitioning
+    /// away from a previously active TUN DNS policy (e.g. `non-TUN -> TUN`,
+    /// `Daily Fake-IP <-> GameOnly redir-host`, active Game Boost preset domain change, or
+    /// `TUN -> non-TUN`, `P1-08`).
+    ///
+    /// Returns `true` if a DNS cache flush was triggered.
+    pub async fn update_tun_dns_policy(&self, owns_tun: bool, dns_policy_key: Option<String>) -> bool {
+        let prev_owns = self.set_owns_tun(owns_tun);
+        let next_key = if owns_tun {
+            dns_policy_key.or_else(|| Some("tun-default".to_string()))
+        } else {
+            None
+        };
+        let prev_key = {
+            let mut guard = self
+                .dns_policy_key
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, next_key.clone())
+        };
+        let should_flush = prev_owns != owns_tun || prev_key != next_key;
+        if should_flush {
+            self.trigger_os_dns_flush().await;
+        }
+        should_flush
+    }
+
+    async fn trigger_os_dns_flush(&self) {
+        #[cfg(test)]
+        {
+            self.test_dns_flush_counter
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = tokio::task::spawn_blocking(flush_os_dns_cache_after_tun_stop).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_dns_flush_count(&self) -> usize {
+        self.test_dns_flush_counter
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Gracefully terminate Mihomo (SIGTERM -> 3s wait -> hard kill) and reap child + log tasks.
+    /// On Windows, flushes the OS DNS resolver cache after tearing down a TUN-owning child so
+    /// stale Fake-IP (`198.18.x.x`) entries never linger after `TerminateProcess`.
     pub async fn stop_and_wait(&self) {
         {
             let mut guard = self
@@ -2115,6 +2399,7 @@ impl MihomoRuntimeHandle {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.stopped = true;
+            guard.has_child = false;
             guard.callback = None;
         }
         if let Some(tx) = self
@@ -2132,6 +2417,19 @@ impl MihomoRuntimeHandle {
         let tasks = std::mem::take(&mut *self.log_tasks.lock().await);
         for t in tasks {
             t.abort();
+        }
+        let had_policy = self
+            .dns_policy_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some();
+        if self
+            .owns_tun
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            || had_policy
+        {
+            self.trigger_os_dns_flush().await;
         }
     }
 
@@ -2178,8 +2476,51 @@ impl MihomoRuntimeHandle {
             stop_tx: std::sync::Mutex::new(Some(stop_tx)),
             watchdog_task: Mutex::new(watchdog_task),
             log_tasks: Mutex::new(Vec::new()),
+            owns_tun: std::sync::atomic::AtomicBool::new(false),
+            dns_policy_key: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_dns_flush_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(target_os = "windows")]
             _win_job: None,
+        }
+    }
+
+    /// Test helper creating a simulated live controller handle (`has_child = true`) so
+    /// activation tests exercise the exact unconditional `check_liveness_for_activation()`
+    /// production path (`R4 P1-02`).
+    #[cfg(test)]
+    pub(super) fn test_live_handle_for_controller(ctrl_port: u16) -> MihomoRuntimeHandle {
+        let h = Self::test_handle_for_controller(ctrl_port, None);
+        h.watchdog_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_child = true;
+        h
+    }
+
+    /// Test helper marking this handle as unexpectedly exited (optionally firing any
+    /// attached exit watchdog callback) to exercise post-publication exit detection (`P1-03`).
+    #[cfg(test)]
+    pub(super) fn test_mark_exited(&self, reason: &str, fire_callback: bool) {
+        let ev = MihomoExitEvent {
+            reason: reason.to_string(),
+            exit_code: Some(1),
+            pid: self.pid,
+            uptime_ms: 1,
+            unexpected: true,
+        };
+        let cb = {
+            let mut wd = self.watchdog_state.lock().unwrap_or_else(|e| e.into_inner());
+            wd.has_child = false;
+            wd.exited = Some(ev.clone());
+            if fire_callback {
+                wd.callback.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = cb {
+            cb(ev);
         }
     }
 }
@@ -3617,5 +3958,169 @@ mod tests {
         assert!(!clean.contains("topsecret"));
         assert!(clean.contains("error parsing proxy"));
         assert!(clean.contains("ok line"));
+    }
+
+    #[tokio::test]
+    async fn stop_and_wait_and_dns_policy_transitions_flush_os_dns_cache_cleanly() {
+        // 1. Non-TUN handle (e.g. proxy mode or standby probe) must NOT flush DNS cache on stop.
+        let non_tun = test_handle_for_controller(19991, None);
+        assert!(!non_tun.owns_tun());
+        non_tun.stop_and_wait().await;
+        assert_eq!(
+            non_tun.test_dns_flush_count(),
+            0,
+            "stopping non-TUN Mihomo handle must not flush OS DNS cache"
+        );
+
+        // 2. TUN-owning handle MUST flush OS DNS cache on:
+        //    - First TUN activation (clears pre-existing stale router/OS DNS entries!)
+        //    - Daily TUN (fake-ip) -> GameOnly (redir-host)
+        //    - GameOnly (dota2 preset) -> GameOnly (cs2 preset)
+        //    - GameOnly -> Daily TUN (fake-ip)
+        //    - Daily TUN -> non-TUN (proxy)
+        //    - Re-enabling TUN
+        //    - stop_and_wait (idempotently, once!)
+        //    while NOT spuriously flushing when DNS policy fingerprint is unchanged!
+        let tun_handle = test_handle_for_controller(19992, None);
+        // Non-TUN -> Non-TUN must not flush.
+        assert!(!tun_handle.update_tun_dns_policy(false, None).await);
+        assert_eq!(tun_handle.test_dns_flush_count(), 0);
+        // First TUN activation -> MUST flush pre-existing cached answers (`P1-08`).
+        assert!(tun_handle.update_tun_dns_policy(true, Some("daily:hash1".into())).await);
+        assert_eq!(tun_handle.test_dns_flush_count(), 1);
+        // Same policy reload -> no flush.
+        assert!(!tun_handle.update_tun_dns_policy(true, Some("daily:hash1".into())).await);
+        assert_eq!(tun_handle.test_dns_flush_count(), 1);
+        // Daily TUN -> GameOnly (dota2) -> MUST flush (`P1-08`).
+        assert!(tun_handle.update_tun_dns_policy(true, Some("game_only:dota2".into())).await);
+        assert_eq!(tun_handle.test_dns_flush_count(), 2);
+        // GameOnly preset switch (dota2 -> cs2) -> MUST flush (`P1-08`).
+        assert!(tun_handle.update_tun_dns_policy(true, Some("game_only:cs2".into())).await);
+        assert_eq!(tun_handle.test_dns_flush_count(), 3);
+        // GameOnly -> Daily TUN -> MUST flush (`P1-08`).
+        assert!(tun_handle.update_tun_dns_policy(true, Some("daily:hash1".into())).await);
+        assert_eq!(tun_handle.test_dns_flush_count(), 4);
+        // Daily TUN -> non-TUN (proxy) -> MUST flush.
+        assert!(tun_handle.update_tun_dns_policy(false, None).await);
+        assert_eq!(tun_handle.test_dns_flush_count(), 5);
+        // Re-enable TUN -> MUST flush, and stop_and_wait flushes once and is idempotent.
+        assert!(tun_handle.update_tun_dns_policy(true, Some("daily:hash2".into())).await);
+        assert_eq!(tun_handle.test_dns_flush_count(), 6);
+        assert!(tun_handle.owns_tun());
+        tun_handle.stop_and_wait().await;
+        assert!(!tun_handle.owns_tun());
+        assert_eq!(tun_handle.test_dns_flush_count(), 7);
+        tun_handle.stop_and_wait().await;
+        assert_eq!(
+            tun_handle.test_dns_flush_count(),
+            7,
+            "repeated stop_and_wait must not double-flush OS DNS cache"
+        );
+
+        // 3. R6 P2-01: A handle created with `expected_tun_enabled = true` (e.g. during
+        //    `start_with_tun_hint` before controller readiness completes) MUST flush OS DNS
+        //    cache when `stop_and_wait()` aborts startup, AND still flush on initial
+        //    `update_tun_dns_policy(true, Some(fp))` if startup succeeds!
+        let startup_tun_abort = test_handle_for_controller(19993, None);
+        startup_tun_abort.set_owns_tun(true);
+        startup_tun_abort.stop_and_wait().await;
+        assert_eq!(
+            startup_tun_abort.test_dns_flush_count(),
+            1,
+            "aborting a TUN-intended child before controller readiness must flush OS DNS cache (R6 P2-01)"
+        );
+        let startup_tun_ok = test_handle_for_controller(19994, None);
+        startup_tun_ok.set_owns_tun(true);
+        assert!(
+            startup_tun_ok
+                .update_tun_dns_policy(true, Some("daily:first-policy".into()))
+                .await,
+            "initial policy fingerprint transition None -> Some(fp) must still flush OS DNS cache"
+        );
+        assert_eq!(startup_tun_ok.test_dns_flush_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn real_start_post_spawn_and_readiness_failures_flush_dns_when_tun_intended() {
+        let dir = tempfile::tempdir().unwrap();
+        let home_dir = dir.path().join("home");
+        let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(&cfg_path, "mixed-port: 0\n").unwrap();
+
+        // Cross-platform benign executable that exits immediately when invoked with no args
+        // (Unix `/bin/true`, Windows `cmd.exe` — or `sh` / `cmd.exe` with stdin=null exits cleanly).
+        #[cfg(unix)]
+        let benign_bin = PathBuf::from("/bin/sh");
+        #[cfg(windows)]
+        let benign_bin = PathBuf::from("cmd.exe");
+
+        // 1. Post-spawn failure BEFORE `MihomoRuntimeHandle` construction (e.g. mandatory
+        //    Windows Job Object assignment failure) with `expected_tun_enabled = true` MUST
+        //    terminate child and flush OS DNS cache (`R7 P2-01`).
+        let flush_tun_post_spawn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let res_tun_post = MihomoRuntimeHandle::start_with_exit_callback_and_tun_hint_inner(
+            benign_bin.clone(),
+            home_dir.clone(),
+            cfg_path.clone(),
+            19995,
+            "sec".into(),
+            None,
+            true,
+            Arc::clone(&flush_tun_post_spawn),
+            true,
+            Some(Box::new(|| bail!("simulated post-spawn job assignment failure"))),
+        )
+        .await;
+        assert!(res_tun_post.is_err());
+        assert_eq!(
+            flush_tun_post_spawn.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "post-spawn failure with expected_tun_enabled=true must flush OS DNS cache (R7 P2-01)"
+        );
+
+        // 2. Same post-spawn failure with `expected_tun_enabled = false` must NOT flush DNS cache.
+        let flush_non_tun_post_spawn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let res_non_tun_post = MihomoRuntimeHandle::start_with_exit_callback_and_tun_hint_inner(
+            benign_bin.clone(),
+            home_dir.clone(),
+            cfg_path.clone(),
+            19996,
+            "sec".into(),
+            None,
+            false,
+            Arc::clone(&flush_non_tun_post_spawn),
+            true,
+            Some(Box::new(|| bail!("simulated post-spawn failure"))),
+        )
+        .await;
+        assert!(res_non_tun_post.is_err());
+        assert_eq!(
+            flush_non_tun_post_spawn.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "post-spawn failure with expected_tun_enabled=false must not flush OS DNS cache"
+        );
+
+        // 3. Real `wait_for_controller_ready()` failure (child exits with stdin=null before
+        //    controller becomes ready) with `expected_tun_enabled = true` MUST flush DNS cache.
+        let flush_tun_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let res_ready = MihomoRuntimeHandle::start_with_exit_callback_and_tun_hint_inner(
+            benign_bin,
+            home_dir,
+            cfg_path,
+            19997,
+            "sec".into(),
+            None,
+            true,
+            Arc::clone(&flush_tun_ready),
+            true,
+            None,
+        )
+        .await;
+        assert!(res_ready.is_err());
+        assert_eq!(
+            flush_tun_ready.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "real controller-readiness failure with expected_tun_enabled=true must flush OS DNS cache (R7 P2-01)"
+        );
     }
 }

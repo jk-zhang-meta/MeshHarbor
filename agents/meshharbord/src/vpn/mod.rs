@@ -1343,24 +1343,49 @@ mod runtime {
     }
 
     impl GatewayRuntimeConfig {
+        #[cfg(test)]
         fn from_agent_config(cfg: &AgentConfig, vpn_data_dir: &std::path::Path) -> Self {
-            Self {
-                enabled: cfg.vpn_enabled,
-                gateway_mode: normalize_gateway_mode(&cfg.vpn_gateway_mode),
-                route_mode: normalize_route_mode(&cfg.vpn_route_mode),
-                listen_port: cfg.vpn_listen_port.max(1),
-                allow_lan: cfg.vpn_allow_lan,
-                system_proxy: cfg.vpn_system_proxy,
-                dns_port: cfg.vpn_dns_port.max(1),
-                template_preset: normalize_template_preset(&cfg.vpn_template_preset),
-                cn_bypass: cfg.vpn_cn_bypass,
-                adblock_enabled: cfg.vpn_adblock,
-                ipv6_policy: normalize_ipv6_policy(&cfg.vpn_ipv6_policy),
-                lan_fail_policy: normalize_lan_fail_policy(&cfg.vpn_lan_fail_policy),
-                group_selections: cfg.vpn_group_selections.clone(),
-                custom_rules: cfg.vpn_custom_rules.clone(),
-                advanced: runtime_settings::AdvancedVpnSettings::load_or_default(vpn_data_dir),
-            }
+            Self::from_agent_config_checked(cfg, vpn_data_dir).0
+        }
+
+        fn from_agent_config_checked(
+            cfg: &AgentConfig,
+            vpn_data_dir: &std::path::Path,
+        ) -> (Self, bool) {
+            let (advanced, unresolved) =
+                match runtime_settings::AdvancedVpnSettings::load_checked(vpn_data_dir) {
+                    runtime_settings::LoadRuntimeSettingsOutcome::Loaded(adv) => (*adv, false),
+                    runtime_settings::LoadRuntimeSettingsOutcome::Absent => {
+                        (runtime_settings::AdvancedVpnSettings::default(), false)
+                    }
+                    runtime_settings::LoadRuntimeSettingsOutcome::Error(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "vpn: startup failed to load vpn-runtime-settings.json; marking advanced settings unresolved to prevent default overwrite"
+                        );
+                        (runtime_settings::AdvancedVpnSettings::default(), true)
+                    }
+                };
+            (
+                Self {
+                    enabled: cfg.vpn_enabled,
+                    gateway_mode: normalize_gateway_mode(&cfg.vpn_gateway_mode),
+                    route_mode: normalize_route_mode(&cfg.vpn_route_mode),
+                    listen_port: cfg.vpn_listen_port.max(1),
+                    allow_lan: cfg.vpn_allow_lan,
+                    system_proxy: cfg.vpn_system_proxy,
+                    dns_port: cfg.vpn_dns_port.max(1),
+                    template_preset: normalize_template_preset(&cfg.vpn_template_preset),
+                    cn_bypass: cfg.vpn_cn_bypass,
+                    adblock_enabled: cfg.vpn_adblock,
+                    ipv6_policy: normalize_ipv6_policy(&cfg.vpn_ipv6_policy),
+                    lan_fail_policy: normalize_lan_fail_policy(&cfg.vpn_lan_fail_policy),
+                    group_selections: cfg.vpn_group_selections.clone(),
+                    custom_rules: cfg.vpn_custom_rules.clone(),
+                    advanced,
+                },
+                unresolved,
+            )
         }
     }
 
@@ -1369,7 +1394,7 @@ mod runtime {
     /// (`Daily OFF + Game Boost ON`) and transient latency-probe standby so two TUN owners can
     /// never collide and `LocalVpnStatus.running` always stays truthful for Daily VPN.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum MihomoPurpose {
+    pub(crate) enum MihomoPurpose {
         Off,
         GameOnly,
         Daily,
@@ -1378,6 +1403,10 @@ mod runtime {
 
     struct ManagerState {
         cfg: GatewayRuntimeConfig,
+        /// Set when startup encountered a read/JSON error loading `vpn-runtime-settings.json`
+        /// (`R6 P1-07`): blocks writing default-based `cfg.advanced` over the existing file
+        /// until a checked reload/merge succeeds.
+        advanced_settings_unresolved: bool,
         running: bool,
         mihomo_purpose: MihomoPurpose,
         listen_addr: Option<String>,
@@ -1571,18 +1600,28 @@ mod runtime {
     /// Healthy runtime window after which the consecutive crash streak resets.
     const MIHOMO_HEALTHY_RESET_WINDOW: Duration = Duration::from_secs(60);
 
-    /// Tracks automatic Mihomo crash-recovery scheduling, bounded exponential
-    /// backoff, and crash telemetry across rapid consecutive crashes so a
-    /// second crash inside `cooldown` is deferred (never silently discarded, P1-9).
+    /// Upper cap for automatic recovery retries when refresh/startup keeps failing (`P1-07`).
+    const MIHOMO_MAX_AUTO_RECOVERY_ATTEMPTS: u32 = 8;
+
+    /// Tracks automatic Mihomo crash-recovery and pending-refresh scheduling, bounded
+    /// exponential backoff, and crash telemetry across rapid consecutive failures so a
+    /// failure inside `cooldown` is deferred (never silently discarded, P1-9, P1-07).
     struct MihomoRecoveryState {
         cooldown: Duration,
         max_cooldown: Duration,
         in_flight: bool,
         last_attempt_at: Option<std::time::Instant>,
         pending_recovery_at: Option<std::time::Instant>,
+        /// True when a live Mihomo instance (e.g. preserved `GameOnly` child) needs a
+        /// deferred refresh retry even though `st.mihomo.is_some()` (`P1-07`).
+        refresh_pending: bool,
         timer_armed: bool,
         consecutive_crashes: u32,
         total_crashes: u64,
+        /// Monotonic counter incremented on every recorded crash/exit so an in-flight
+        /// recovery completion can fence against newer crashes that arrived while
+        /// post-publish cleanup was still running (`P1-06`).
+        crash_seq: u64,
         last_crash_at: Option<std::time::Instant>,
         last_crash_reason: Option<String>,
     }
@@ -1595,9 +1634,11 @@ mod runtime {
                 in_flight: false,
                 last_attempt_at: None,
                 pending_recovery_at: None,
+                refresh_pending: false,
                 timer_armed: false,
                 consecutive_crashes: 0,
                 total_crashes: 0,
+                crash_seq: 0,
                 last_crash_at: None,
                 last_crash_reason: None,
             }
@@ -1890,9 +1931,15 @@ mod runtime {
         /// Non-blocking OS system-proxy controller executing all `networksetup`/`reg.exe`/`gsettings`
         /// work inside `tokio::task::spawn_blocking` strictly outside `self.state`.
         sys_proxy_ctrl: sys_proxy::AsyncSystemProxyController,
-        /// Cancellable System Proxy Guard supervisor configuration channel `(enabled, interval_secs)`.
-        sys_proxy_guard_tx: watch::Sender<(bool, u64)>,
+        /// Cancellable System Proxy Guard supervisor configuration channel
+        /// `(guard_enabled, pending_activation, pending_restore, interval_secs)` (`P1-05`, `P1-09`).
+        sys_proxy_guard_tx: watch::Sender<(bool, bool, bool, u64)>,
         sys_proxy_guard_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+        /// Transient staged `GameBoostConfig` override held ONLY while `reconcile_lock` is
+        /// locked during a single-commit Game Boost transaction (`P1-02`, `P1-03`), allowing
+        /// Mihomo to activate the candidate config BEFORE durably committing `device-vpn-service.json`.
+        staged_game_boost_override:
+            std::sync::Mutex<Option<meshharbor_node_core::vpn_policy::GameBoostConfig>>,
         /// Bounded live Mihomo `/logs` WebSocket collector + 5,000-entry redacted ring buffer.
         log_collector: logs::MihomoLogCollector,
         /// Network-aware automatic protocol selection & downlink-blackhole state machine
@@ -1935,6 +1982,18 @@ mod runtime {
         /// so an older ON revision can NEVER overwrite a newer OFF revision (P1-1) and a
         /// topology refresh can NEVER supersede a Teardown (P0-2).
         reconcile_lock: tokio::sync::Mutex<()>,
+        /// Counts in-flight Daily VPN reconciles so asynchronous old-child exit cleanup
+        /// never stops a newly prepared `GameAccelRuntime` loopback adapter (`R5 P1-03`).
+        active_daily_reconcile_depth: Arc<std::sync::atomic::AtomicUsize>,
+        /// Lock-free mirror of `st.mihomo.is_some()` used by lock-free predicates (`R6 P1-01`).
+        mihomo_published: Arc<std::sync::atomic::AtomicBool>,
+        /// Lock-free mirror of `st.running` (live Daily proxy/TUN/router listener published)
+        /// used inside `sys_proxy_ctrl.op_lock` predicates (`R7 P1-01`, `R7 P1-02`).
+        daily_listener_published: Arc<std::sync::atomic::AtomicBool>,
+        /// Deferred old-child exit proxy cleanup generation captured when
+        /// `active_daily_reconcile_depth > 0` suppressed exit cleanup so a subsequent failed
+        /// replacement still disables the orphaned OS system proxy (`R7 P1-01`).
+        deferred_exit_proxy_cleanup: Arc<std::sync::Mutex<Option<u64>>>,
         /// Monotonic gateway lifecycle epoch bumped on every transition/teardown.
         lifecycle_epoch: std::sync::atomic::AtomicU64,
         /// Monotonic ID generator for bounded router rollback watchdog transactions.
@@ -1994,6 +2053,107 @@ mod runtime {
         last_reconcile_force_reapply_drift: std::sync::Mutex<Option<bool>>,
         #[cfg(test)]
         force_sys_proxy_error: std::sync::Mutex<Option<String>>,
+        #[cfg(test)]
+        fail_next_game_boost_filter_persist_once: std::sync::atomic::AtomicBool,
+        #[cfg(test)]
+        force_reconcile_errors: std::sync::Mutex<std::collections::VecDeque<Result<(), String>>>,
+        #[cfg(test)]
+        force_game_boost_sync_error: std::sync::Mutex<std::collections::VecDeque<Option<String>>>,
+        #[cfg(test)]
+        post_reconcile_crash_once: std::sync::Mutex<Option<String>>,
+        #[cfg(test)]
+        test_kill_mihomo_before_status_once: std::sync::Mutex<Option<String>>,
+        #[cfg(test)]
+        game_boost_mihomo_sync_calls: std::sync::atomic::AtomicUsize,
+        #[cfg(test)]
+        reconcile_gateway_locked_calls: std::sync::atomic::AtomicUsize,
+        #[cfg(test)]
+        sys_proxy_supervisor_retry_ms: std::sync::atomic::AtomicU64,
+        #[cfg(test)]
+        test_mihomo_launch_hook: std::sync::Mutex<Option<TestMihomoLaunchHook>>,
+    }
+
+    #[cfg(test)]
+    pub(crate) struct TestMihomoLaunchPlan {
+        pub handle: Arc<mihomo_api::MihomoRuntimeHandle>,
+        pub reused_existing_child: bool,
+        pub pre_publish_exit_reason: Option<String>,
+        pub post_publish_exit_reason: Option<String>,
+        pub post_publish_record_crash: Option<String>,
+    }
+
+    #[cfg(test)]
+    pub(crate) type TestMihomoLaunchHook = Arc<
+        dyn Fn(bool, &mihomo_config::MihomoRenderedConfig) -> Result<TestMihomoLaunchPlan>
+            + Send
+            + Sync,
+    >;
+
+    /// Snapshot of an activated Mihomo handle & generation used to revalidate child liveness
+    /// immediately before committing `device-vpn-service.json` (`R4 P1-03`, `R5 P1-02`).
+    #[derive(Clone)]
+    pub(crate) struct ActivatedMihomoIdentity {
+        pub handle: Arc<mihomo_api::MihomoRuntimeHandle>,
+        pub core_gen: u64,
+        pub purpose: MihomoPurpose,
+    }
+
+    /// Explicit activation outcome returned directly from publication (`R5 P1-02`):
+    /// distinguishes a published managed Mihomo child (which MUST remain alive through commit)
+    /// from genuinely childless operation (OFF or no Mihomo binary installed).
+    #[derive(Clone)]
+    pub(crate) enum MihomoActivationOutcome {
+        Active(ActivatedMihomoIdentity),
+        IntentionallyAbsent,
+    }
+
+    impl std::fmt::Debug for MihomoActivationOutcome {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Active(id) => f
+                    .debug_struct("Active")
+                    .field("core_gen", &id.core_gen)
+                    .field("purpose", &id.purpose)
+                    .finish(),
+                Self::IntentionallyAbsent => f.write_str("IntentionallyAbsent"),
+            }
+        }
+    }
+
+    struct DailyReconcileFenceGuard {
+        depth: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for DailyReconcileFenceGuard {
+        fn drop(&mut self) {
+            self.depth
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Snapshot of live Mihomo child availability, intended Daily VPN enablement, and
+    /// GameAccel loopback UDP adapter presence used for transactional rollback checks (`P1-03`, `P1-07`).
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct MihomoRuntimeSnapshot {
+        pub active: bool,
+        pub intended_daily_enabled: bool,
+        pub game_accel_adapter_active: bool,
+    }
+
+    /// RAII guard scoping an in-memory staged `GameBoostConfig` override strictly to a caller
+    /// holding `reconcile_lock` (`P1-02`, `P1-03`).
+    pub(crate) struct StagedGameBoostGuard<'a> {
+        vpn: &'a VpnRuntimeManager,
+    }
+
+    impl Drop for StagedGameBoostGuard<'_> {
+        fn drop(&mut self) {
+            *self
+                .vpn
+                .staged_game_boost_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 
     impl VpnRuntimeManager {
@@ -2285,9 +2445,16 @@ mod runtime {
         ) {
             let (topo_opt, vpn_running) = {
                 let st = self.state.lock().await;
+                let daily_reconciling = self
+                    .active_daily_reconcile_depth
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0;
                 (
                     st.topology.clone(),
-                    st.running && st.mihomo_purpose != MihomoPurpose::GameOnly,
+                    (st.running && st.mihomo_purpose != MihomoPurpose::GameOnly)
+                        || (daily_reconciling
+                            && st.cfg.enabled
+                            && !st.cfg.gateway_mode.eq_ignore_ascii_case("off")),
                 )
             };
             let Some(topo) = topo_opt else {
@@ -2404,6 +2571,33 @@ mod runtime {
             &self,
             vpn_running_override: Option<bool>,
         ) {
+            self.reconcile_game_accel_from_disk_inner(vpn_running_override, None)
+                .await;
+        }
+
+        /// Fenced asynchronous cleanup helper used by `handle_unexpected_mihomo_exit`:
+        /// re-checks activation epoch, active Daily reconcile fence, live `GameAccelRuntime`
+        /// reconcile generation, persisted GameBoost config generation, and live `st.mihomo`
+        /// AFTER acquiring `game_boost_op_lock` so stale old-child cleanup can NEVER stop or
+        /// overwrite a replacement activation's adapter (`R5 P1-03`).
+        async fn reconcile_game_accel_from_disk_fenced(
+            &self,
+            exit_epoch: u64,
+            exit_accel_gen: u64,
+            exit_config_gen: u64,
+        ) {
+            self.reconcile_game_accel_from_disk_inner(
+                None,
+                Some((exit_epoch, exit_accel_gen, exit_config_gen)),
+            )
+            .await;
+        }
+
+        async fn reconcile_game_accel_from_disk_inner(
+            &self,
+            vpn_running_override: Option<bool>,
+            fence: Option<(u64, u64, u64)>,
+        ) {
             if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
@@ -2412,8 +2606,25 @@ mod runtime {
             if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
+            if let Some((exit_epoch, exit_accel_gen, exit_config_gen)) = fence {
+                let superseded = self
+                    .lifecycle_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != exit_epoch
+                    || self
+                        .active_daily_reconcile_depth
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        > 0
+                    || self.game_accel.reconcile_generation() != exit_accel_gen
+                    || game_boost::current_game_boost_config_gen(&self.vpn_data_dir)
+                        != exit_config_gen
+                    || self.state.lock().await.mihomo.is_some();
+                if superseded {
+                    return;
+                }
+            }
             let config_gen = game_boost::current_game_boost_config_gen(&self.vpn_data_dir);
-            let cfg = game_boost::load_game_boost(&self.vpn_data_dir);
+            let cfg = self.effective_game_boost_config();
             let (entries, exits, live_vpn_running) = self.game_accel_topology_nodes().await;
             let auth_ctx = self.game_accel_auth_context().await;
             self.game_accel.set_auth_context(auth_ctx);
@@ -2433,6 +2644,115 @@ mod runtime {
             }
         }
 
+        /// Acquire `reconcile_lock` for serialized multi-step transactions (e.g. `DeviceVpnService`
+        /// Game Boost filter staging -> Mihomo activation -> single atomic commit, `P1-02`, `P1-04`).
+        ///
+        /// Lock DAG: `game_boost_put_lock -> DeviceVpnService::inner -> reconcile_lock -> game_boost_op_lock`.
+        pub(crate) async fn lock_reconcile(&self) -> tokio::sync::MutexGuard<'_, ()> {
+            self.reconcile_lock.lock().await
+        }
+
+        /// Return the active staged candidate `GameBoostConfig` (when inside a locked
+        /// transaction) or fall back to the authoritative persisted config on disk (`P1-02`).
+        fn effective_game_boost_config(&self) -> meshharbor_node_core::vpn_policy::GameBoostConfig {
+            if let Some(staged) = self
+                .staged_game_boost_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                return staged;
+            }
+            game_boost::load_game_boost(&self.vpn_data_dir)
+        }
+
+        /// Stage a candidate `GameBoostConfig` strictly while the caller holds `reconcile_lock`
+        /// so Mihomo activation runs against the candidate BEFORE durably committing
+        /// `device-vpn-service.json`, automatically clearing on drop (`P1-02`).
+        pub(crate) fn stage_game_boost_for_reconcile_locked<'a>(
+            &'a self,
+            _reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            cfg: &meshharbor_node_core::vpn_policy::GameBoostConfig,
+        ) -> StagedGameBoostGuard<'a> {
+            *self
+                .staged_game_boost_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
+            StagedGameBoostGuard { vpn: self }
+        }
+
+        /// Snapshot live Mihomo runtime availability, intended Daily VPN enablement, and
+        /// live GameAccel loopback UDP adapter presence for transactional rollback checks (`P1-03`, `P1-07`).
+        pub(crate) async fn snapshot_mihomo_runtime_availability(&self) -> MihomoRuntimeSnapshot {
+            let (active, intended_daily_enabled) = {
+                let st = self.state.lock().await;
+                (
+                    st.mihomo
+                        .as_ref()
+                        .is_some_and(|m| m.check_liveness_for_activation().is_ok()),
+                    st.cfg.enabled
+                        && !st.cfg.gateway_mode.trim().is_empty()
+                        && !st.cfg.gateway_mode.eq_ignore_ascii_case("off"),
+                )
+            };
+            let game_accel_adapter_active = self.game_accel.adapter_info().await.is_some();
+            MihomoRuntimeSnapshot {
+                active,
+                intended_daily_enabled,
+                game_accel_adapter_active,
+            }
+        }
+
+        /// Revalidate that the expected activated Mihomo child & generation returned directly
+        /// by publication are STILL alive immediately before committing `device-vpn-service.json`
+        /// (`R4 P1-03`, `R5 P1-02`).
+        pub(crate) async fn verify_expected_game_boost_mihomo_alive_locked(
+            &self,
+            _reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            expected: &MihomoActivationOutcome,
+        ) -> Result<()> {
+            let MihomoActivationOutcome::Active(exp) = expected else {
+                return Ok(());
+            };
+            let (cur_opt, cur_gen, cur_purpose, last_err) = {
+                let st = self.state.lock().await;
+                (
+                    st.mihomo.clone(),
+                    st.mihomo_core_gen,
+                    st.mihomo_purpose,
+                    st.last_error.clone(),
+                )
+            };
+            let Some(cur) = cur_opt else {
+                let detail = last_err
+                    .unwrap_or_else(|| "managed Mihomo core exited before command commit".into());
+                bail!("managed Mihomo core exited before command commit: {detail}");
+            };
+            if !Arc::ptr_eq(&cur, &exp.handle)
+                || cur_gen != exp.core_gen
+                || cur_purpose != exp.purpose
+            {
+                bail!(
+                    "managed Mihomo core changed or restarted before command commit (gen {cur_gen} vs {})",
+                    exp.core_gen
+                );
+            }
+            if let Err(reason) = cur.check_liveness_for_activation() {
+                self.handle_unexpected_mihomo_exit(&cur, reason.clone(), true)
+                    .await;
+                bail!("managed Mihomo core exited before command commit: {reason}");
+            }
+            Ok(())
+        }
+
+        fn enter_daily_reconcile_fence(&self) -> DailyReconcileFenceGuard {
+            self.active_daily_reconcile_depth
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            DailyReconcileFenceGuard {
+                depth: Arc::clone(&self.active_daily_reconcile_depth),
+            }
+        }
+
         /// Reconcile live Mihomo coexistence / `GameOnly` TUN state after a Game Boost config
         /// or `GameAccelRuntime` adapter change.
         ///
@@ -2441,9 +2761,33 @@ mod runtime {
             if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(());
             }
-            let _guard = self.reconcile_lock.lock().await;
+            let guard = self.reconcile_lock.lock().await;
+            let _ = self.sync_mihomo_for_game_boost_change_locked(&guard).await?;
+            Ok(())
+        }
+
+        /// Same as [`Self::sync_mihomo_for_game_boost_change`], called while the caller already
+        /// holds `reconcile_lock` across filter staging + Mihomo activation + durable commit
+        /// (`P1-04`, `P1-07`, `R5 P1-02`). Returns the exact published activation outcome directly
+        /// from publication so post-publication eviction can never be masked by a `None` capture.
+        pub(crate) async fn sync_mihomo_for_game_boost_change_locked(
+            &self,
+            _reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+        ) -> Result<MihomoActivationOutcome> {
+            #[cfg(test)]
+            self.game_boost_mihomo_sync_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(test)]
+            if let Some(Some(err_msg)) = self
+                .force_game_boost_sync_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+            {
+                bail!("{err_msg}");
+            }
             if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(());
+                return Ok(MihomoActivationOutcome::IntentionallyAbsent);
             }
             self.bump_preview_config_rev();
             let (daily_active, cur_purpose) = {
@@ -2455,15 +2799,174 @@ mod runtime {
                     st.mihomo_purpose,
                 )
             };
+            let pre_reconcile_proxy_gen = self.sys_proxy_ctrl.enable_generation();
+            let _daily_fence = daily_active.then(|| self.enter_daily_reconcile_fence());
+            // Pre-reconcile Pure-Rust GameAccelRuntime using intended Daily VPN state BEFORE
+            // recompiling Mihomo so rollback after a transient `st.running = false` NEVER loses
+            // the hidden `__mh_game_accel__` UDP loopback adapter (`P1-07`, `R5 P1-03`)!
+            if daily_active {
+                self.reconcile_game_accel_from_disk_with_vpn_state(Some(true))
+                    .await;
+            }
             let wants_game_only = !daily_active && self.wants_standalone_game_only_mihomo().await;
             if !daily_active && cur_purpose != MihomoPurpose::GameOnly && !wants_game_only {
-                return Ok(());
+                self.clear_pending_mihomo_recovery();
+                drop(_daily_fence);
+                self.flush_deferred_exit_proxy_cleanup_if_dead_locked(
+                    pre_reconcile_proxy_gen,
+                    false,
+                )
+                .await;
+                return Ok(MihomoActivationOutcome::IntentionallyAbsent);
             }
             let epoch = self
                 .lifecycle_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 .wrapping_add(1);
-            self.reconcile_gateway_inner_locked(epoch).await
+            let outcome_res = self.reconcile_gateway_inner_locked(epoch).await;
+            drop(_daily_fence);
+            if outcome_res.is_err() && daily_active {
+                self.reconcile_game_accel_from_disk().await;
+            }
+            self.flush_deferred_exit_proxy_cleanup_if_dead_locked(
+                pre_reconcile_proxy_gen,
+                outcome_res.is_err(),
+            )
+            .await;
+            let outcome = outcome_res?;
+            if !daily_active {
+                self.reconcile_game_accel_from_disk().await;
+                self.verify_expected_game_boost_mihomo_alive_locked(_reconcile_guard, &outcome)
+                    .await?;
+            }
+            Ok(outcome)
+        }
+
+        #[cfg(test)]
+        pub fn test_game_boost_mihomo_sync_calls(&self) -> usize {
+            self.game_boost_mihomo_sync_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        #[cfg(test)]
+        pub fn test_reconcile_gateway_locked_calls(&self) -> usize {
+            self.reconcile_gateway_locked_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        #[cfg(test)]
+        pub fn test_reset_reconcile_counters(&self) {
+            self.game_boost_mihomo_sync_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.reconcile_gateway_locked_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[cfg(test)]
+        pub async fn test_wants_standalone_game_only_mihomo(&self) -> bool {
+            self.wants_standalone_game_only_mihomo().await
+        }
+
+        #[cfg(test)]
+        pub fn test_set_force_game_boost_sync_error(&self, err: Option<String>) {
+            let mut q = self
+                .force_game_boost_sync_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.clear();
+            if let Some(e) = err {
+                q.push_back(Some(e));
+            }
+        }
+
+        #[cfg(test)]
+        pub fn test_push_force_game_boost_sync_result(&self, err: Option<String>) {
+            self.force_game_boost_sync_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(err);
+        }
+
+        #[cfg(test)]
+        pub fn test_push_force_reconcile_error(&self, err: String) {
+            self.force_reconcile_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(Err(err));
+        }
+
+        #[cfg(test)]
+        pub fn test_push_force_reconcile_ok(&self) {
+            self.force_reconcile_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(Ok(()));
+        }
+
+        #[cfg(test)]
+        pub fn test_set_post_reconcile_crash_once(&self, reason: Option<String>) {
+            *self
+                .post_reconcile_crash_once
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = reason;
+        }
+
+        #[cfg(test)]
+        pub fn test_set_kill_mihomo_before_status_once(&self, reason: Option<String>) {
+            *self
+                .test_kill_mihomo_before_status_once
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = reason;
+        }
+
+        #[cfg(test)]
+        pub(crate) async fn test_install_fake_live_mihomo(&self, purpose: MihomoPurpose) {
+            let handle = Arc::new(
+                mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(19999),
+            );
+            let mut st = self.state.lock().await;
+            st.mihomo = Some(handle);
+            st.mihomo_purpose = purpose;
+            st.running = purpose == MihomoPurpose::Daily;
+            self.mihomo_published
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.daily_listener_published.store(
+                purpose == MihomoPurpose::Daily,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+
+        #[cfg(test)]
+        pub(crate) fn test_set_fail_next_game_boost_filter_persist_once(&self, fail: bool) {
+            self.fail_next_game_boost_filter_persist_once
+                .store(fail, std::sync::atomic::Ordering::Release);
+        }
+
+        #[cfg(test)]
+        pub(crate) fn test_set_mihomo_launch_hook(&self, hook: Option<TestMihomoLaunchHook>) {
+            *self
+                .test_mihomo_launch_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = hook;
+        }
+
+        #[cfg(test)]
+        pub(crate) fn test_set_sys_proxy_supervisor_retry_ms(&self, ms: u64) {
+            self.sys_proxy_supervisor_retry_ms
+                .store(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[cfg(test)]
+        pub(crate) fn test_game_accel_runtime(&self) -> Arc<game_udp::GameAccelRuntime> {
+            Arc::clone(&self.game_accel)
+        }
+
+        #[cfg(test)]
+        pub async fn test_clear_live_mihomo(&self) {
+            let mut st = self.state.lock().await;
+            st.mihomo = None;
+            st.mihomo_purpose = MihomoPurpose::Off;
+            st.running = false;
         }
 
         /// Return `true` when Daily VPN is in `proxy` mode and Game Boost is
@@ -2471,7 +2974,7 @@ mod runtime {
         /// cached Mihomo core (coexistence Proxy+Game TUN without requiring
         /// `standalone_without_vpn`, `Codex R5 #2`).
         async fn wants_coexistence_game_tun_mihomo(&self) -> bool {
-            let gb = game_boost::load_game_boost(&self.vpn_data_dir);
+            let gb = self.effective_game_boost_config();
             if !gb.enabled {
                 return false;
             }
@@ -2489,7 +2992,7 @@ mod runtime {
         /// at least one explicit process/CIDR selector, a live `GameAccelRuntime` loopback adapter,
         /// and a locally cached Mihomo core binary for minimal `GameOnly` TUN capture.
         async fn wants_standalone_game_only_mihomo(&self) -> bool {
-            let gb = game_boost::load_game_boost(&self.vpn_data_dir);
+            let gb = self.effective_game_boost_config();
             if !gb.enabled || !gb.standalone_without_vpn {
                 return false;
             }
@@ -2512,7 +3015,7 @@ mod runtime {
             game_only_mode: bool,
             redact_for_preview: bool,
         ) -> Option<mihomo_config::GameBoostMihomoTuning> {
-            let gb = game_boost::load_game_boost(&self.vpn_data_dir);
+            let gb = self.effective_game_boost_config();
             if !gb.enabled {
                 return None;
             }
@@ -2521,7 +3024,7 @@ mod runtime {
                     socks5_port: info.socks5_tcp_addr.port(),
                     username: info.username,
                     password: info.password,
-                    adapter_gen: self.game_accel.reconcile_generation(),
+                    adapter_gen: self.game_accel.adapter_instance_generation(),
                 }
             });
             let tel = self.game_accel.telemetry_snapshot();
@@ -2551,6 +3054,40 @@ mod runtime {
             cfg: &AgentConfig,
             overlay_rx: watch::Receiver<OverlayView>,
             config_persist: Option<(PathBuf, WriteLock)>,
+        ) -> Arc<Self> {
+            Self::new_inner(
+                cfg,
+                overlay_rx,
+                config_persist,
+                sys_proxy::AsyncSystemProxyController::new(sys_proxy::default_backup_path()),
+                #[cfg(test)]
+                0,
+            )
+        }
+
+        #[cfg(test)]
+        pub(crate) fn new_with_test_sys_proxy_ctrl(
+            cfg: &AgentConfig,
+            overlay_rx: watch::Receiver<OverlayView>,
+            config_persist: Option<(PathBuf, WriteLock)>,
+            sys_proxy_ctrl: sys_proxy::AsyncSystemProxyController,
+            supervisor_retry_ms: u64,
+        ) -> Arc<Self> {
+            Self::new_inner(
+                cfg,
+                overlay_rx,
+                config_persist,
+                sys_proxy_ctrl,
+                supervisor_retry_ms,
+            )
+        }
+
+        fn new_inner(
+            cfg: &AgentConfig,
+            overlay_rx: watch::Receiver<OverlayView>,
+            config_persist: Option<(PathBuf, WriteLock)>,
+            sys_proxy_ctrl: sys_proxy::AsyncSystemProxyController,
+            #[cfg(test)] init_supervisor_retry_ms: u64,
         ) -> Arc<Self> {
             let profile = select_memory_profile();
             #[cfg(target_os = "linux")]
@@ -2622,14 +3159,17 @@ mod runtime {
                 ),
                 None => ("rust-builtin".to_string(), None, false),
             };
-            let gw_cfg = GatewayRuntimeConfig::from_agent_config(cfg, &vpn_data_dir);
-            let (sys_proxy_guard_tx, _sys_proxy_guard_rx) = watch::channel((
-                gw_cfg.advanced.system_proxy_guard,
-                gw_cfg.advanced.system_proxy_guard_interval_secs,
-            ));
-            let sys_proxy_ctrl =
-                sys_proxy::AsyncSystemProxyController::new(sys_proxy::default_backup_path());
+            let (gw_cfg, advanced_settings_unresolved) =
+                GatewayRuntimeConfig::from_agent_config_checked(cfg, &vpn_data_dir);
             let init_sys_proxy_snap = sys_proxy_ctrl.snapshot_sync();
+            let init_guard_on = gw_cfg.advanced.system_proxy_guard;
+            let init_guard_int = gw_cfg.advanced.system_proxy_guard_interval_secs;
+            let (sys_proxy_guard_tx, _sys_proxy_guard_rx) = watch::channel((
+                init_guard_on,
+                false,
+                init_sys_proxy_snap.recovery_pending,
+                init_guard_int,
+            ));
             let lkg_path = vpn_data_dir.join("last_known_good.json");
             let router_tx = RouterApplyTransaction::new(lkg_path);
             let init_applied_rev = router_tx.applied_rev;
@@ -2657,6 +3197,7 @@ mod runtime {
                 sys_proxy_ctrl,
                 sys_proxy_guard_tx,
                 sys_proxy_guard_task: std::sync::Mutex::new(None),
+                staged_game_boost_override: std::sync::Mutex::new(None),
                 log_collector: logs::MihomoLogCollector::new(),
                 protocol_selector: Arc::new(std::sync::Mutex::new(
                     meshharbor_vpn_core::protocol_selector::ProtocolSelector::new(),
@@ -2687,12 +3228,17 @@ mod runtime {
                 #[cfg(feature = "overlay-netstack")]
                 netstack_rx,
                 reconcile_lock: tokio::sync::Mutex::new(()),
+                active_daily_reconcile_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                mihomo_published: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                daily_listener_published: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                deferred_exit_proxy_cleanup: Arc::new(std::sync::Mutex::new(None)),
                 lifecycle_epoch: std::sync::atomic::AtomicU64::new(1),
                 rollback_tx_seq: std::sync::atomic::AtomicU64::new(1),
                 #[cfg(not(feature = "router"))]
                 xray_sidecar,
                 state: tokio::sync::Mutex::new(ManagerState {
                     cfg: gw_cfg,
+                    advanced_settings_unresolved,
                     running: false,
                     mihomo_purpose: MihomoPurpose::Off,
                     listen_addr: None,
@@ -2777,7 +3323,33 @@ mod runtime {
                 last_reconcile_force_reapply_drift: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 force_sys_proxy_error: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                force_reconcile_errors: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                #[cfg(test)]
+                force_game_boost_sync_error: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                #[cfg(test)]
+                post_reconcile_crash_once: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                test_kill_mihomo_before_status_once: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                game_boost_mihomo_sync_calls: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                reconcile_gateway_locked_calls: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                sys_proxy_supervisor_retry_ms: std::sync::atomic::AtomicU64::new(
+                    init_supervisor_retry_ms,
+                ),
+                #[cfg(test)]
+                test_mihomo_launch_hook: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                fail_next_game_boost_filter_persist_once: std::sync::atomic::AtomicBool::new(false),
             });
+            // If an unloaded Windows user hive or prior crash left a pending system proxy
+            // recovery snapshot on disk at startup, schedule automatic restoration retries
+            // immediately even while VPN remains disabled (`P1-09`).
+            if init_sys_proxy_snap.recovery_pending {
+                mgr.sync_system_proxy_guard_supervisor(init_guard_on, init_guard_int);
+            }
             // Auto-restore persisted enabled Game Accelerator on startup without waiting for HTTP (`P1-03`).
             if game_boost::load_game_boost(&mgr.vpn_data_dir).enabled
                 && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -2785,6 +3357,24 @@ mod runtime {
                 let mgr_boot = Arc::clone(&mgr);
                 rt.spawn(async move {
                     mgr_boot.reconcile_game_accel_from_disk().await;
+                    let daily_active = {
+                        let st = mgr_boot.state.lock().await;
+                        st.cfg.enabled
+                            && !st.cfg.gateway_mode.trim().is_empty()
+                            && !st.cfg.gateway_mode.eq_ignore_ascii_case("off")
+                    };
+                    if !daily_active
+                        && let Err(e) = mgr_boot.sync_mihomo_for_game_boost_change().await
+                    {
+                        let err_msg = e.to_string();
+                        tracing::warn!(
+                            %e,
+                            "vpn: boot standalone GameOnly Mihomo reconcile failed; scheduling bounded retry"
+                        );
+                        mgr_boot.state.lock().await.last_error = Some(err_msg.clone());
+                        mgr_boot.record_pending_mihomo_refresh_recovery(Some(&err_msg));
+                        mgr_boot.maybe_trigger_pending_mihomo_recovery();
+                    }
                 });
             }
             // Live debounced TUN exclude watcher (`P1-8`, `Codex R4 F5`): observes
@@ -3154,6 +3744,26 @@ mod runtime {
             if !should_start {
                 // Restore standalone Pure-Rust Game Accelerator even when daily VPN is OFF (`P1-03`).
                 self.reconcile_game_accel_from_disk().await;
+                let needs_game_only = {
+                    let st = self.state.lock().await;
+                    st.mihomo_purpose == MihomoPurpose::GameOnly
+                } || self.wants_standalone_game_only_mihomo().await;
+                if needs_game_only {
+                    let epoch = self
+                        .lifecycle_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        .wrapping_add(1);
+                    if let Err(e) = self.reconcile_gateway_inner_locked(epoch).await {
+                        let err_msg = e.to_string();
+                        tracing::warn!(
+                            %e,
+                            "vpn: bootstrap standalone GameOnly Mihomo reconciliation failed; scheduling bounded retry"
+                        );
+                        self.state.lock().await.last_error = Some(err_msg.clone());
+                        self.record_pending_mihomo_refresh_recovery(Some(&err_msg));
+                        self.maybe_trigger_pending_mihomo_recovery();
+                    }
+                }
                 // On router hosts whose RAM `/tmp` was cleared on reboot, quietly pre-warm
                 // the managed Mihomo core in the background so it is ready before Start VPN.
                 self.maybe_spawn_router_core_prewarm("bootstrap");
@@ -3221,12 +3831,27 @@ mod runtime {
         }
 
         /// Update or wake the single cancellable System Proxy Guard supervisor task.
-        /// Spawns lazily only when enabled; parks with zero wakeups when disabled.
+        ///
+        /// Keeps the background system proxy supervisor running whenever either:
+        /// - System Proxy Guard is explicitly enabled (`enabled`),
+        /// - Windows service-context activation is still pending interactive user login (`P1-05`), OR
+        /// - an unloaded Windows user hive left a pending system proxy restore snapshot behind (`P1-09`).
+        ///
+        /// Parks with zero wakeups once none of those conditions hold.
         fn sync_system_proxy_guard_supervisor(&self, enabled: bool, interval_secs: u64) {
             let clamped =
                 runtime_settings::clamp_system_proxy_guard_interval_secs(interval_secs);
-            self.sys_proxy_guard_tx.send_replace((enabled, clamped));
-            if !enabled || self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+            let pending_activation = self.sys_proxy_ctrl.is_activation_pending();
+            let pending_restore = self.sys_proxy_ctrl.is_restore_pending();
+            self.sys_proxy_guard_tx.send_replace((
+                enabled,
+                pending_activation,
+                pending_restore,
+                clamped,
+            ));
+            if (!enabled && !pending_activation && !pending_restore)
+                || self.shutting_down.load(std::sync::atomic::Ordering::Acquire)
+            {
                 return;
             }
             let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -3243,16 +3868,41 @@ mod runtime {
             let weak = self.self_weak.clone();
             *slot = Some(rt.spawn(async move {
                 loop {
-                    let (guard_on, secs) = *rx.borrow_and_update();
-                    if !guard_on {
+                    let (guard_on, pending_act, pending_res, secs) = *rx.borrow_and_update();
+                    if !guard_on && !pending_act && !pending_res {
                         if rx.changed().await.is_err() {
                             break;
                         }
                         continue;
                     }
-                    let period = Duration::from_secs(
+                    // Pending activation or unloaded-hive restoration ALWAYS retries at the fast
+                    // 5-second cadence even when System Proxy Guard is also enabled with a longer
+                    // drift-check interval (`R4 P2-04`).
+                    let guard_period = Duration::from_secs(
                         runtime_settings::clamp_system_proxy_guard_interval_secs(secs),
                     );
+                    let period = if pending_act || pending_res {
+                        #[cfg(test)]
+                        let custom_ms = weak
+                            .upgrade()
+                            .map(|m| {
+                                m.sys_proxy_supervisor_retry_ms
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                            })
+                            .unwrap_or(0);
+                        #[cfg(test)]
+                        if custom_ms > 0 {
+                            Duration::from_millis(custom_ms)
+                        } else {
+                            Duration::from_secs(5).min(guard_period)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            Duration::from_secs(5).min(guard_period)
+                        }
+                    } else {
+                        guard_period
+                    };
                     tokio::select! {
                         biased;
                         changed = rx.changed() => {
@@ -3268,11 +3918,46 @@ mod runtime {
                             if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
                                 break;
                             }
-                            mgr.reconcile_system_proxy_drift_if_active(true).await;
+                            if mgr.sys_proxy_ctrl.is_restore_pending() {
+                                mgr.retry_pending_system_proxy_restore().await;
+                            } else {
+                                mgr.reconcile_system_proxy_drift_if_active(guard_on).await;
+                            }
                         }
                     }
                 }
             }));
+        }
+
+        /// Automatically retry pending OS system proxy restoration while VPN/system-proxy
+        /// is OFF (e.g. after an unloaded Windows user hive logs back in, `P1-09`, `R7 P1-02`).
+        async fn retry_pending_system_proxy_restore(&self) {
+            let wants_active_proxy = {
+                let st = self.state.lock().await;
+                st.running
+                    && st.cfg.enabled
+                    && st.cfg.gateway_mode == "proxy"
+                    && st.cfg.system_proxy
+            };
+            if wants_active_proxy || !self.sys_proxy_ctrl.is_restore_pending() {
+                return;
+            }
+            match self.disable_system_proxy_if_restore_pending().await {
+                Ok(true) => {
+                    tracing::info!("vpn: deferred system proxy restore succeeded cleanly");
+                }
+                Ok(false) => {
+                    tracing::debug!(
+                        "vpn: deferred system proxy restore skipped (superseded by newer activation)"
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        %e,
+                        "vpn: deferred system proxy restore retry still waiting (e.g. Windows user hive unloaded)"
+                    );
+                }
+            }
         }
 
         async fn reconcile_system_proxy_drift_if_active(&self, force_reapply_drift: bool) {
@@ -3293,12 +3978,14 @@ mod runtime {
                     Some((
                         st.cfg.listen_port,
                         st.cfg.advanced.system_proxy_bypass.clone(),
+                        st.cfg.advanced.system_proxy_guard,
+                        st.cfg.advanced.system_proxy_guard_interval_secs,
                     ))
                 } else {
                     None
                 }
             };
-            let Some((port, bypass)) = target else {
+            let Some((port, bypass, guard_enabled, interval_secs)) = target else {
                 return;
             };
             let (res, snap) = self
@@ -3310,25 +3997,28 @@ mod runtime {
                     force_reapply_drift,
                 )
                 .await;
-            let mut st = self.state.lock().await;
-            st.sys_proxy_enabled = snap.enabled;
-            st.sys_proxy_recovery_pending = snap.recovery_pending;
-            match res {
-                Ok(reapplied) => {
-                    st.sys_proxy_error = None;
-                    if reapplied {
-                        tracing::info!(
-                            port,
-                            "vpn: system proxy guard repaired OS proxy drift"
-                        );
+            {
+                let mut st = self.state.lock().await;
+                st.sys_proxy_enabled = snap.enabled;
+                st.sys_proxy_recovery_pending = snap.recovery_pending;
+                match res {
+                    Ok(reapplied) => {
+                        st.sys_proxy_error = snap.error;
+                        if reapplied {
+                            tracing::info!(
+                                port,
+                                "vpn: system proxy guard repaired OS proxy drift or completed pending activation"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        tracing::warn!(%msg, "vpn: system proxy drift reconciliation failed");
+                        st.sys_proxy_error = Some(msg);
                     }
                 }
-                Err(e) => {
-                    let msg = e.to_string();
-                    tracing::warn!(%msg, "vpn: system proxy drift reconciliation failed");
-                    st.sys_proxy_error = Some(msg);
-                }
             }
+            self.sync_system_proxy_guard_supervisor(guard_enabled, interval_secs);
         }
 
         async fn background_sync_subscriptions_and_reconcile(
@@ -3352,8 +4042,9 @@ mod runtime {
             let _reconcile_guard = self.reconcile_lock.lock().await;
             let should_reconcile = {
                 let st = self.state.lock().await;
-                st.cfg.enabled && st.cfg.gateway_mode != "off"
-            };
+                (st.cfg.enabled && st.cfg.gateway_mode != "off")
+                    || st.mihomo_purpose == MihomoPurpose::GameOnly
+            } || self.wants_standalone_game_only_mihomo().await;
             if !should_reconcile {
                 return;
             }
@@ -3433,6 +4124,10 @@ mod runtime {
                     .is_some_and(|cur| Arc::ptr_eq(cur, target))
                 {
                     st.mihomo = None;
+                    self.mihomo_published
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    self.daily_listener_published
+                        .store(false, std::sync::atomic::Ordering::Release);
                     st.mihomo_purpose = MihomoPurpose::Off;
                     st.mihomo_gateway_mode = None;
                     st.mihomo_ctrl_port = None;
@@ -3450,6 +4145,11 @@ mod runtime {
                     st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
                     st.groups_revision = st.groups_revision.wrapping_add(1);
                     st.tls_fallback_enabled = false;
+                    st.mihomo_owns_tun = false;
+                    *self
+                        .last_applied_tun_excludes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
                     st.running = false;
                     st.listen_addr = None;
                     true
@@ -3480,6 +4180,38 @@ mod runtime {
             }
         }
 
+        /// Full transactional unwind for ANY late pre-publication or post-publication
+        /// activation failure, including unpublished newly launched children (`R5 P1-04`):
+        /// tears down Linux `router_mix` firewall, disables OS desktop system proxy when
+        /// `effective_gateway_mode == "proxy"`, stops the child, detaches log/watchdog,
+        /// restores `config.prev.yaml -> config.yaml`, and records `st.last_error`.
+        async fn unwind_failed_mihomo_activation_locked(
+            &self,
+            active: Arc<mihomo_api::MihomoRuntimeHandle>,
+            effective_gateway_mode: &str,
+            had_prev_config: bool,
+            backup_path: &std::path::Path,
+            config_path: &std::path::Path,
+            reason: &str,
+        ) {
+            tracing::warn!(
+                reason = %reason,
+                gateway_mode = %effective_gateway_mode,
+                "vpn: unwinding failed Mihomo activation (OS proxy / firewall / child / config backup)"
+            );
+            #[cfg(target_os = "linux")]
+            if effective_gateway_mode == "router_mix" {
+                let _ = self.teardown_openwrt_if_active(false).await;
+                self.mark_binder.set_require_mark(false);
+            }
+            if effective_gateway_mode == "proxy" {
+                let _ = self.disable_system_proxy_async().await;
+            }
+            self.abort_mihomo_activation(active, had_prev_config, backup_path, config_path)
+                .await;
+            self.state.lock().await.last_error = Some(reason.to_string());
+        }
+
         async fn stop_mihomo_and_bridge(&self) {
             self.stop_protocol_watchdog_and_wait().await;
             self.log_collector.detach();
@@ -3507,6 +4239,10 @@ mod runtime {
                     .last_applied_tun_excludes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = None;
+                self.mihomo_published
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.daily_listener_published
+                    .store(false, std::sync::atomic::Ordering::Release);
                 (st.mihomo.take(), st.smart_bridge.take())
             };
             if let Some(m) = mihomo_opt {
@@ -3544,22 +4280,33 @@ mod runtime {
                 .sys_proxy_ctrl
                 .enable(host.to_string(), port, bypass)
                 .await;
-            let mut st = self.state.lock().await;
-            st.sys_proxy_enabled = snap.enabled;
-            st.sys_proxy_recovery_pending = snap.recovery_pending;
-            match res {
-                Ok(_) => {
-                    st.sys_proxy_error = None;
-                    Ok(())
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    tracing::warn!(%msg, "vpn: could not enable OS system proxy; mixed proxy remains active");
-                    st.sys_proxy_error = Some(msg.clone());
-                    st.last_error = Some(msg);
-                    Err(e)
-                }
-            }
+            let (guard_enabled, interval_secs, out) = {
+                let mut st = self.state.lock().await;
+                st.sys_proxy_enabled = snap.enabled;
+                st.sys_proxy_recovery_pending = snap.recovery_pending;
+                let g_on = st.cfg.advanced.system_proxy_guard;
+                let g_int = st.cfg.advanced.system_proxy_guard_interval_secs;
+                let out = match res {
+                    Ok(_) => {
+                        *self
+                            .deferred_exit_proxy_cleanup
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        st.sys_proxy_error = None;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        tracing::warn!(%msg, "vpn: could not enable OS system proxy; mixed proxy remains active");
+                        st.sys_proxy_error = Some(msg.clone());
+                        st.last_error = Some(msg);
+                        Err(e)
+                    }
+                };
+                (g_on, g_int, out)
+            };
+            self.sync_system_proxy_guard_supervisor(guard_enabled, interval_secs);
+            out
         }
 
         /// Disable/restore OS system proxy inside `spawn_blocking` outside `self.state`,
@@ -3580,21 +4327,220 @@ mod runtime {
                 }
             }
             let (res, snap) = self.sys_proxy_ctrl.disable().await;
-            let mut st = self.state.lock().await;
-            st.sys_proxy_enabled = snap.enabled;
-            st.sys_proxy_recovery_pending = snap.recovery_pending;
-            match res {
-                Ok(()) => {
-                    st.sys_proxy_error = None;
-                    Ok(())
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    st.sys_proxy_error = Some(msg.clone());
-                    st.last_error = Some(msg);
-                    Err(e)
-                }
+            let (guard_enabled, interval_secs, out) = {
+                let mut st = self.state.lock().await;
+                st.sys_proxy_enabled = snap.enabled;
+                st.sys_proxy_recovery_pending = snap.recovery_pending;
+                let g_on = st.cfg.advanced.system_proxy_guard;
+                let g_int = st.cfg.advanced.system_proxy_guard_interval_secs;
+                let out = match res {
+                    Ok(()) => {
+                        st.sys_proxy_error = None;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        st.sys_proxy_error = Some(msg.clone());
+                        st.last_error = Some(msg);
+                        Err(e)
+                    }
+                };
+                (g_on, g_int, out)
+            };
+            self.sync_system_proxy_guard_supervisor(guard_enabled, interval_secs);
+            out
+        }
+
+        /// Fenced variant of [`Self::disable_system_proxy_async`] used by asynchronous
+        /// old-child exit cleanup (`R6 P1-01`, `R7 P1-01`): checks `enable_generation`,
+        /// `lifecycle_epoch`, `active_daily_reconcile_depth`, and `daily_listener_published`
+        /// atomically WHILE holding `sys_proxy_ctrl.op_lock` so old-child cleanup can NEVER
+        /// disable a replacement activation's OS system proxy, while recording deferred
+        /// cleanup if suppressed during an in-flight reconcile that subsequently fails!
+        async fn disable_system_proxy_if_unreplaced(
+            &self,
+            exit_epoch: u64,
+            exit_proxy_gen: u64,
+        ) -> Result<bool> {
+            let (res, snap) = self
+                .sys_proxy_ctrl
+                .disable_if(exit_proxy_gen, || {
+                    let depth = self
+                        .active_daily_reconcile_depth
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let daily_live = self
+                        .daily_listener_published
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if depth > 0 && !daily_live {
+                        *self
+                            .deferred_exit_proxy_cleanup
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(exit_proxy_gen);
+                        return false;
+                    }
+                    self.lifecycle_epoch
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == exit_epoch
+                        && depth == 0
+                        && !daily_live
+                })
+                .await;
+            let did_disable = match &res {
+                Ok(ran) => *ran,
+                Err(_) => true,
+            };
+            if !did_disable {
+                return Ok(false);
             }
+            let (guard_enabled, interval_secs, out) = {
+                let mut st = self.state.lock().await;
+                st.sys_proxy_enabled = snap.enabled;
+                st.sys_proxy_recovery_pending = snap.recovery_pending;
+                let g_on = st.cfg.advanced.system_proxy_guard;
+                let g_int = st.cfg.advanced.system_proxy_guard_interval_secs;
+                let out = match res {
+                    Ok(ran) => {
+                        st.sys_proxy_error = None;
+                        Ok(ran)
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        st.sys_proxy_error = Some(msg.clone());
+                        st.last_error = Some(msg);
+                        Err(e)
+                    }
+                };
+                (g_on, g_int, out)
+            };
+            self.sync_system_proxy_guard_supervisor(guard_enabled, interval_secs);
+            out
+        }
+
+        /// Reevaluate any suppressed old-child exit proxy cleanup (or failed Daily reconcile)
+        /// once the outermost `_daily_fence` drops (`R7 P1-01`): if no live Daily listener
+        /// exists, atomically disable the orphaned OS proxy under `op_lock` (guarded by
+        /// `expected_proxy_gen`, `active_daily_reconcile_depth == 0`, and `!daily_listener_published`).
+        async fn flush_deferred_exit_proxy_cleanup_if_dead_locked(
+            &self,
+            pre_reconcile_proxy_gen: u64,
+            reconcile_failed: bool,
+        ) {
+            if self
+                .active_daily_reconcile_depth
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+            {
+                return;
+            }
+            let deferred_gen = self
+                .deferred_exit_proxy_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let expected_proxy_gen = match deferred_gen {
+                Some(g) => g,
+                None if reconcile_failed => pre_reconcile_proxy_gen,
+                None => return,
+            };
+            let has_live_daily_listener = {
+                let st = self.state.lock().await;
+                st.running
+                    && st
+                        .mihomo
+                        .as_ref()
+                        .is_none_or(|m| m.check_liveness_for_activation().is_ok())
+            };
+            if has_live_daily_listener {
+                return;
+            }
+            if !self.sys_proxy_ctrl.snapshot_sync().enabled
+                && !self.sys_proxy_ctrl.is_activation_pending()
+                && !self.sys_proxy_ctrl.is_restore_pending()
+            {
+                return;
+            }
+            let (res, snap) = self
+                .sys_proxy_ctrl
+                .disable_if(expected_proxy_gen, || {
+                    self.active_daily_reconcile_depth
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == 0
+                        && !self
+                            .daily_listener_published
+                            .load(std::sync::atomic::Ordering::Acquire)
+                })
+                .await;
+            let did_disable = match &res {
+                Ok(ran) => *ran,
+                Err(_) => true,
+            };
+            if !did_disable {
+                return;
+            }
+            let (guard_enabled, interval_secs) = {
+                let mut st = self.state.lock().await;
+                st.sys_proxy_enabled = snap.enabled;
+                st.sys_proxy_recovery_pending = snap.recovery_pending;
+                match res {
+                    Ok(_) => st.sys_proxy_error = None,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        st.sys_proxy_error = Some(msg.clone());
+                        st.last_error = Some(msg);
+                    }
+                }
+                (
+                    st.cfg.advanced.system_proxy_guard,
+                    st.cfg.advanced.system_proxy_guard_interval_secs,
+                )
+            };
+            self.sync_system_proxy_guard_supervisor(guard_enabled, interval_secs);
+        }
+
+        /// Serialized deferred-restoration retry (`R7 P1-02`): revalidates restore eligibility
+        /// under `sys_proxy_ctrl.op_lock` immediately before mutating so a concurrent replacement
+        /// activation can never be undone.
+        async fn disable_system_proxy_if_restore_pending(&self) -> Result<bool> {
+            let (res, snap) = self
+                .sys_proxy_ctrl
+                .disable_if_restore_pending_with(|| {
+                    self.active_daily_reconcile_depth
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == 0
+                        && !self
+                            .daily_listener_published
+                            .load(std::sync::atomic::Ordering::Acquire)
+                })
+                .await;
+            let did_disable = match &res {
+                Ok(ran) => *ran,
+                Err(_) => true,
+            };
+            if !did_disable {
+                return Ok(false);
+            }
+            let (guard_enabled, interval_secs, out) = {
+                let mut st = self.state.lock().await;
+                st.sys_proxy_enabled = snap.enabled;
+                st.sys_proxy_recovery_pending = snap.recovery_pending;
+                let g_on = st.cfg.advanced.system_proxy_guard;
+                let g_int = st.cfg.advanced.system_proxy_guard_interval_secs;
+                let out = match res {
+                    Ok(ran) => {
+                        st.sys_proxy_error = None;
+                        Ok(ran)
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        st.sys_proxy_error = Some(msg.clone());
+                        st.last_error = Some(msg);
+                        Err(e)
+                    }
+                };
+                (g_on, g_int, out)
+            };
+            self.sync_system_proxy_guard_supervisor(guard_enabled, interval_secs);
+            out
         }
 
         /// Graceful daemon shutdown: stop Mihomo, SmartExitBridge, proxy, DNS, OpenWrt firewall
@@ -3618,7 +4564,8 @@ mod runtime {
             {
                 task.abort();
             }
-            self.sys_proxy_guard_tx.send_replace((false, 30));
+            self.sys_proxy_guard_tx
+                .send_replace((false, false, false, 30));
             if let Some(task) = self
                 .sys_proxy_guard_task
                 .lock()
@@ -3875,16 +4822,25 @@ mod runtime {
         }
 
         fn record_pending_mihomo_recovery(&self, reason: Option<&str>) {
-            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
-                return;
-            }
-            let mut rec = self
-                .mihomo_recovery
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            self.record_pending_mihomo_recovery_inner(reason, false);
+        }
+
+        fn record_pending_mihomo_refresh_recovery(&self, reason: Option<&str>) {
+            self.record_pending_mihomo_recovery_inner(reason, true);
+        }
+
+        fn record_pending_mihomo_recovery_locked(
+            rec: &mut MihomoRecoveryState,
+            reason: Option<&str>,
+            refresh_pending: bool,
+        ) {
             let now = std::time::Instant::now();
             rec.total_crashes = rec.total_crashes.saturating_add(1);
+            rec.crash_seq = rec.crash_seq.wrapping_add(1);
             rec.last_crash_at = Some(now);
+            if refresh_pending {
+                rec.refresh_pending = true;
+            }
             if let Some(r) = reason {
                 rec.last_crash_reason = Some(r.to_string());
             }
@@ -3912,21 +4868,71 @@ mod runtime {
             rec.pending_recovery_at = Some(ready_at);
         }
 
+        /// Atomically finalize an erroring automatic recovery attempt under ONE recovery lock:
+        /// if a newer crash arrived AND already scheduled its own recovery deadline
+        /// (`rec.crash_seq != pre_attempt_crash_seq && rec.pending_recovery_at.is_some()`),
+        /// preserve its state untouched (`R5 P1-01`); a telemetry-only `crash_seq` increment
+        /// without an outstanding deadline (`trigger_recovery == false`) must NEVER suppress
+        /// rescheduling an eligible retry (`R7 P2-02`).
+        fn finalize_recovery_error_locked(
+            rec: &mut MihomoRecoveryState,
+            pre_attempt_crash_seq: u64,
+            err_str: &str,
+            refresh_pending: bool,
+        ) {
+            if rec.crash_seq != pre_attempt_crash_seq && rec.pending_recovery_at.is_some() {
+                // Newer crash already scheduled its own recovery deadline; keep its streak &
+                // deadline intact without double-counting or erasing it even at the retry limit.
+                return;
+            }
+            if rec.consecutive_crashes < MIHOMO_MAX_AUTO_RECOVERY_ATTEMPTS {
+                Self::record_pending_mihomo_recovery_locked(rec, Some(err_str), refresh_pending);
+            } else {
+                rec.refresh_pending = false;
+                rec.pending_recovery_at = None;
+            }
+        }
+
+        fn record_pending_mihomo_recovery_inner(&self, reason: Option<&str>, refresh_pending: bool) {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let mut rec = self
+                .mihomo_recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Self::record_pending_mihomo_recovery_locked(&mut rec, reason, refresh_pending);
+        }
+
+        fn current_mihomo_crash_seq(&self) -> u64 {
+            self.mihomo_recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .crash_seq
+        }
+
         fn clear_pending_mihomo_recovery(&self) {
             let mut rec = self
                 .mihomo_recovery
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             rec.pending_recovery_at = None;
+            rec.refresh_pending = false;
             rec.consecutive_crashes = 0;
         }
 
-        fn clear_pending_mihomo_recovery_keep_streak(&self) {
+        /// Conditionally clear pending recovery ONLY if no newer crash arrived since
+        /// `expected_crash_seq`, preserving `consecutive_crashes` so backoff only resets
+        /// after `MIHOMO_HEALTHY_RESET_WINDOW` elapses (`P1-02`, `P1-06`, `R4 P1-01`).
+        fn clear_pending_mihomo_recovery_if_seq_keep_streak(&self, expected_crash_seq: u64) {
             let mut rec = self
                 .mihomo_recovery
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            rec.pending_recovery_at = None;
+            if rec.crash_seq == expected_crash_seq || rec.pending_recovery_at.is_none() {
+                rec.pending_recovery_at = None;
+                rec.refresh_pending = false;
+            }
         }
 
         fn is_pending_mihomo_recovery_ready(&self) -> bool {
@@ -3961,7 +4967,14 @@ mod runtime {
         ) {
             tracing::warn!(reason = %reason, "vpn: managed Mihomo child exited unexpectedly");
             self.log_collector.detach();
-            let (removed, should_recover) = {
+            let (
+                removed,
+                should_recover,
+                exit_epoch,
+                exit_proxy_gen,
+                exit_accel_gen,
+                exit_config_gen,
+            ) = {
                 let mut st = self.state.lock().await;
                 let matches = st
                     .mihomo
@@ -3970,10 +4983,25 @@ mod runtime {
                 if !matches {
                     return;
                 }
+                let exit_epoch = self
+                    .lifecycle_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let exit_proxy_gen = self.sys_proxy_ctrl.enable_generation();
+                let exit_accel_gen = self.game_accel.reconcile_generation();
+                let exit_config_gen = game_boost::current_game_boost_config_gen(&self.vpn_data_dir);
                 let was_game_only = st.mihomo_purpose == MihomoPurpose::GameOnly;
                 let removed = st.mihomo.take();
+                self.mihomo_published
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.daily_listener_published
+                    .store(false, std::sync::atomic::Ordering::Release);
                 st.mihomo_purpose = MihomoPurpose::Off;
                 st.mihomo_gateway_mode = None;
+                st.mihomo_owns_tun = false;
+                *self
+                    .last_applied_tun_excludes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 st.mihomo_ctrl_port = None;
                 st.mihomo_ctrl_secret = None;
                 st.mihomo_group_order.clear();
@@ -4005,17 +5033,34 @@ mod runtime {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     rec.total_crashes = rec.total_crashes.saturating_add(1);
+                    rec.crash_seq = rec.crash_seq.wrapping_add(1);
                     rec.last_crash_at = Some(std::time::Instant::now());
                     rec.last_crash_reason = Some(reason);
                 }
-                (removed, recover)
+                (
+                    removed,
+                    recover,
+                    exit_epoch,
+                    exit_proxy_gen,
+                    exit_accel_gen,
+                    exit_config_gen,
+                )
             };
             self.stop_protocol_watchdog_and_wait().await;
-            let _ = self.disable_system_proxy_async().await;
+            // Atomically fence OS proxy cleanup under `sys_proxy_ctrl.op_lock` against any
+            // replacement activation (`R6 P1-01`).
+            let _ = self
+                .disable_system_proxy_if_unreplaced(exit_epoch, exit_proxy_gen)
+                .await;
             if let Some(m) = removed {
                 m.stop_and_wait().await;
             }
-            self.reconcile_game_accel_from_disk().await;
+            self.reconcile_game_accel_from_disk_fenced(
+                exit_epoch,
+                exit_accel_gen,
+                exit_config_gen,
+            )
+            .await;
             if should_recover {
                 self.maybe_trigger_pending_mihomo_recovery();
             }
@@ -4120,34 +5165,100 @@ mod runtime {
                 if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
-                let needs_reconcile = {
+                let (
+                    daily_active,
+                    mihomo_absent,
+                    not_running,
+                    refresh_pending,
+                    pre_attempt_crash_seq,
+                ) = {
                     let st = mgr.state.lock().await;
-                    st.cfg.enabled
-                        && st.cfg.gateway_mode != "off"
-                        && !st.running
-                        && st.mihomo.is_none()
+                    let rec = mgr
+                        .mihomo_recovery
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (
+                        st.cfg.enabled
+                            && !st.cfg.gateway_mode.trim().is_empty()
+                            && !st.cfg.gateway_mode.eq_ignore_ascii_case("off"),
+                        st.mihomo.is_none(),
+                        !st.running,
+                        rec.refresh_pending,
+                        rec.crash_seq,
+                    )
+                };
+                let needs_reconcile = if daily_active {
+                    (not_running && mihomo_absent) || refresh_pending
+                } else {
+                    (mihomo_absent || refresh_pending)
+                        && mgr.wants_standalone_game_only_mihomo().await
                 };
                 if !needs_reconcile {
+                    // Fence early-return clear against any newer crash recorded after the
+                    // atomic runtime/recovery snapshot (`R4 P1-01`).
+                    mgr.clear_pending_mihomo_recovery_if_seq_keep_streak(pre_attempt_crash_seq);
                     return;
                 }
                 let epoch = mgr
                     .lifecycle_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                     .wrapping_add(1);
-                tracing::info!("vpn: triggering automatic gateway recovery reconcile after unexpected Mihomo exit");
+                tracing::info!(
+                    refresh_pending,
+                    mihomo_absent,
+                    "vpn: triggering automatic gateway recovery reconcile"
+                );
                 let res = mgr.reconcile_gateway_locked(epoch).await;
-                let mut st = mgr.state.lock().await;
                 match res {
                     Ok(()) => {
-                        st.apply_state = "applied".to_string();
-                        st.apply_error = None;
-                        st.last_error = st.sys_proxy_error.clone();
+                        // Fence recovery completion against any newer crash recorded while
+                        // post-publish cleanup (e.g. GameAccel refresh) was finishing (`P1-06`),
+                        // AND keep `consecutive_crashes` intact so backoff only resets after
+                        // the full `MIHOMO_HEALTHY_RESET_WINDOW` elapses!
+                        let mut st = mgr.state.lock().await;
+                        let mut rec = mgr
+                            .mihomo_recovery
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let newer_crash = rec.pending_recovery_at.is_some()
+                            || (rec.crash_seq != pre_attempt_crash_seq && st.mihomo.is_none());
+                        if newer_crash {
+                            tracing::warn!(
+                                pre_attempt_crash_seq,
+                                cur_crash_seq = rec.crash_seq,
+                                "vpn: preserving newer Mihomo crash recorded during recovery completion"
+                            );
+                        } else {
+                            rec.pending_recovery_at = None;
+                            rec.refresh_pending = false;
+                            st.apply_state = "applied".to_string();
+                            st.apply_error = None;
+                            st.last_error = st.sys_proxy_error.clone();
+                        }
                     }
                     Err(e) => {
-                        tracing::warn!(%e, "vpn: automatic recovery reconcile after Mihomo exit failed");
-                        st.apply_state = "failed".to_string();
-                        st.apply_error = Some(e.to_string());
-                        st.last_error = Some(e.to_string());
+                        let err_str = e.to_string();
+                        tracing::warn!(%e, refresh_pending, "vpn: automatic recovery reconcile failed");
+                        {
+                            let mut st = mgr.state.lock().await;
+                            st.apply_state = "failed".to_string();
+                            st.apply_error = Some(err_str.clone());
+                            st.last_error = Some(err_str.clone());
+                        }
+                        // Atomically perform sequence comparison, retry-limit decision, and
+                        // recovery-state mutation under ONE lock (`R5 P1-01`).
+                        if !mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                            let mut rec = mgr
+                                .mihomo_recovery
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            VpnRuntimeManager::finalize_recovery_error_locked(
+                                &mut rec,
+                                pre_attempt_crash_seq,
+                                &err_str,
+                                refresh_pending,
+                            );
+                        }
                     }
                 }
             });
@@ -4156,15 +5267,42 @@ mod runtime {
         /// Handle `ServerMsg::VpnTopology`: convert wire payload to `VpnTopologySnapshot`,
         /// download/refresh the server-hosted template when ETag changed, and compile/hot-apply.
         pub async fn handle_topology(&self, payload: VpnTopologyPayload) -> Result<()> {
-            let res = {
-                let _reconcile_guard = self.reconcile_lock.lock().await;
-                self.handle_topology_inner_locked(payload, true).await
+            let (res, topo_for_browser) = {
+                let reconcile_guard = self.reconcile_lock.lock().await;
+                let res = self.handle_topology_inner_locked(payload, true).await;
+                let topo_for_browser = if res.is_ok() {
+                    // Serialize topology-driven GameAccel reconciliation & standalone GameOnly
+                    // sync under `reconcile_lock` (obeying `reconcile_lock -> game_boost_op_lock`)
+                    // so topology refresh can never overlap an active Daily activation (`R6 P1-02`).
+                    self.reconcile_game_accel_from_disk().await;
+                    let daily_active = {
+                        let st = self.state.lock().await;
+                        st.cfg.enabled
+                            && !st.cfg.gateway_mode.trim().is_empty()
+                            && !st.cfg.gateway_mode.eq_ignore_ascii_case("off")
+                    };
+                    if !daily_active
+                        && let Err(e) = self
+                            .sync_mihomo_for_game_boost_change_locked(&reconcile_guard)
+                            .await
+                    {
+                        let err_msg = e.to_string();
+                        tracing::warn!(
+                            %e,
+                            "vpn: topology standalone GameOnly Mihomo reconcile failed; scheduling bounded retry"
+                        );
+                        self.state.lock().await.last_error = Some(err_msg.clone());
+                        self.record_pending_mihomo_refresh_recovery(Some(&err_msg));
+                        self.maybe_trigger_pending_mihomo_recovery();
+                    }
+                    self.state.lock().await.topology.clone()
+                } else {
+                    None
+                };
+                (res, topo_for_browser)
             };
-            if res.is_ok() {
-                if let Some(topo) = self.state.lock().await.topology.clone() {
-                    crate::safe_browser::notify_topology_changed(&topo).await;
-                }
-                self.reconcile_game_accel_from_disk().await;
+            if let Some(topo) = topo_for_browser {
+                crate::safe_browser::notify_topology_changed(&topo).await;
             }
             // Server notifies connected agents via topology sync whenever Web/other clients
             // update subscriptions; trigger a non-blocking subscription refresh!
@@ -6378,24 +7516,25 @@ mod runtime {
             let has_subscription = active_sub.is_some();
             let compiled_profile_id = active_sub.as_ref().map(|p| p.profile_id.clone());
 
-            let (parsed_global_override, parsed_override) = if game_only_mode {
-                (None, None)
+            // Always load `__global__.override.yaml` even in standalone `GameOnly` mode so
+            // `render_game_only_mihomo_config` preserves private `hosts:`, `dns.use-hosts`,
+            // and corporate split-DNS `dns.nameserver-policy` (`P1-01`, `R2 P1-07`)!
+            let global_ov_path =
+                profile_overrides::global_override_yaml_path(&self.vpn_data_dir, &tenant_slug);
+            let parsed_global_override = profile_overrides::load_text_file_opt(&global_ov_path)
+                .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
+                .transpose()?;
+            let parsed_override = if game_only_mode {
+                None
             } else {
-                let global_ov_path =
-                    profile_overrides::global_override_yaml_path(&self.vpn_data_dir, &tenant_slug);
-                let global_ov = profile_overrides::load_text_file_opt(&global_ov_path)
-                    .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
-                    .transpose()?;
-
                 let ov_path = profile_overrides::profile_override_yaml_path(
                     &self.vpn_data_dir,
                     &tenant_slug,
                     &active_id,
                 );
-                let prof_ov = profile_overrides::load_text_file_opt(&ov_path)
+                profile_overrides::load_text_file_opt(&ov_path)
                     .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
-                    .transpose()?;
-                (global_ov, prof_ov)
+                    .transpose()?
             };
 
             let game_boost_tuning = self
@@ -7226,6 +8365,16 @@ mod runtime {
                     st.applied_profile_id.clone(),
                 )
             };
+            #[cfg(test)]
+            if let Some(reason) = self
+                .test_kill_mihomo_before_status_once
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                && let Some(ref mihomo) = mihomo_opt
+            {
+                mihomo.test_mark_exited(&reason, false);
+            }
             let mihomo_opt = if mihomo_purpose == MihomoPurpose::GameOnly {
                 if let Some(ref mihomo) = mihomo_opt
                     && let Some(reason) = mihomo.try_check_exited()
@@ -7804,10 +8953,337 @@ mod runtime {
             Ok(self.local_status().await)
         }
 
+        /// Atomically read-modify-write and durably persist `dns_fake_ip_filter` while the caller
+        /// holds `reconcile_lock` (`P1-04`, `P1-05`), returning both the previous filter snapshot
+        /// and a caller-computed output value (e.g. exact newly owned Game Boost filters, `P1-08`).
+        /// Stage `dns_fake_ip_filter` IN MEMORY ONLY while holding `reconcile_lock` (zero
+        /// write to `vpn-runtime-settings.json` before `device-vpn-service.json` commits)
+        /// so a crash prior to service-state commit NEVER leaks orphaned filters or loses
+        /// filter ownership (`P1-05`).
+        /// Attempt to resolve a previously failed startup load of `vpn-runtime-settings.json`
+        /// using `load_checked` BEFORE reading or mutating `st.cfg.advanced` (`R6 P1-07`).
+        fn try_resolve_advanced_settings_in_state(&self, st: &mut ManagerState) {
+            if !st.advanced_settings_unresolved {
+                return;
+            }
+            match runtime_settings::AdvancedVpnSettings::load_checked(&self.vpn_data_dir) {
+                runtime_settings::LoadRuntimeSettingsOutcome::Loaded(adv) => {
+                    st.cfg.advanced = *adv;
+                    st.advanced_settings_unresolved = false;
+                }
+                runtime_settings::LoadRuntimeSettingsOutcome::Absent => {
+                    st.advanced_settings_unresolved = false;
+                }
+                runtime_settings::LoadRuntimeSettingsOutcome::Error(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "vpn: vpn-runtime-settings.json remains unreadable/corrupt; keeping unresolved guard active"
+                    );
+                }
+            }
+        }
+
+        pub(crate) async fn stage_dns_fake_ip_filter_in_memory_locked<F, T>(
+            &self,
+            _reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            transform: F,
+        ) -> Result<(Option<Vec<String>>, T)>
+        where
+            F: FnOnce(Option<&[String]>) -> (Option<Vec<String>>, T),
+        {
+            if let Some(pending_tx_id) = self
+                .state
+                .lock()
+                .await
+                .rollback_watchdog
+                .as_ref()
+                .map(RouterRollbackWatchdog::tx_id)
+            {
+                bail!(
+                    "pending router rollback transaction #{pending_tx_id} must be confirmed or rolled back before applying new changes"
+                );
+            }
+            let (prev, validated, output) = {
+                let mut st = self.state.lock().await;
+                self.try_resolve_advanced_settings_in_state(&mut st);
+                if st.advanced_settings_unresolved {
+                    bail!(
+                        "refusing to stage dns_fake_ip_filter while vpn-runtime-settings.json is unreadable or corrupt (R7 P1-07)"
+                    );
+                }
+                let prev = st.cfg.advanced.dns_fake_ip_filter.clone();
+                let (next_raw, output) = transform(prev.as_deref());
+                let validated = match next_raw.as_ref() {
+                    Some(raw) if is_dns_inherit_sentinel(raw) => None,
+                    Some(raw) => Some(runtime_settings::normalize_fake_ip_filters_strict(raw)?),
+                    None => None,
+                };
+                (prev, validated, output)
+            };
+            {
+                let mut st = self.state.lock().await;
+                st.cfg.advanced.dns_fake_ip_filter = validated;
+            }
+            self.bump_preview_config_rev();
+            Ok((prev, output))
+        }
+
+        /// Restore previously staged in-memory `dns_fake_ip_filter` while holding `reconcile_lock`
+        /// (used on pre-commit rollback when `vpn-runtime-settings.json` has not been written yet).
+        pub(crate) async fn restore_dns_fake_ip_filter_in_memory_locked(
+            &self,
+            _reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            prev: Option<Vec<String>>,
+        ) {
+            let mut st = self.state.lock().await;
+            st.cfg.advanced.dns_fake_ip_filter = prev;
+            drop(st);
+            self.bump_preview_config_rev();
+        }
+
+        /// Durably persist the already-staged `dns_fake_ip_filter` into `vpn-runtime-settings.json`
+        /// stamped with `(sync_epoch, sync_rev)` ONLY AFTER `device-vpn-service.json` has
+        /// atomically committed (`P1-05`, `R5 P2-02`, `R6 P1-07`, `R6 P1-09`):
+        /// - Performs a checked read-modify-write via `load_checked()` so a transient startup
+        ///   read error NEVER overwrites unrelated custom user settings with defaults (`R6 P1-07`).
+        /// - Updates in-memory `(sync_epoch, sync_rev)` ONLY AFTER `save_atomic_0600` succeeds
+        ///   so a failed projection never leaks an un-persisted sync stamp into memory (`R6 P1-09`).
+        pub(crate) async fn persist_dns_fake_ip_filter_with_sync_rev_locked(
+            &self,
+            _reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            sync_epoch: u64,
+            sync_rev: u64,
+        ) -> Result<()> {
+            let (staged_filters, fallback_adv) = {
+                let st = self.state.lock().await;
+                (
+                    st.cfg.advanced.dns_fake_ip_filter.clone(),
+                    st.cfg.advanced.clone(),
+                )
+            };
+            let mut adv_to_persist =
+                match runtime_settings::AdvancedVpnSettings::load_checked(&self.vpn_data_dir) {
+                    runtime_settings::LoadRuntimeSettingsOutcome::Loaded(disk) => *disk,
+                    runtime_settings::LoadRuntimeSettingsOutcome::Absent => fallback_adv,
+                    runtime_settings::LoadRuntimeSettingsOutcome::Error(err) => {
+                        self.state.lock().await.advanced_settings_unresolved = true;
+                        bail!(
+                            "refusing to overwrite unreadable/corrupt vpn-runtime-settings.json during game-boost filter projection: {err}"
+                        );
+                    }
+                };
+            adv_to_persist.dns_fake_ip_filter = staged_filters;
+            adv_to_persist.game_boost_filter_sync_epoch = Some(sync_epoch.max(1));
+            adv_to_persist.game_boost_filter_sync_rev = Some(sync_rev);
+            #[cfg(test)]
+            if self
+                .fail_next_game_boost_filter_persist_once
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                bail!("injected runtime settings persistence failure");
+            }
+            adv_to_persist
+                .save_atomic_0600(&self.vpn_data_dir)
+                .context("persist advanced runtime settings (dns_fake_ip_filter post-commit)")?;
+            {
+                let mut st = self.state.lock().await;
+                st.cfg.advanced = adv_to_persist;
+                st.advanced_settings_unresolved = false;
+            }
+            self.bump_preview_config_rev();
+            Ok(())
+        }
+
+        /// Synchronously update `VpnRuntimeManager`'s in-memory `AdvancedVpnSettings` while
+        /// the caller holds `reconcile_lock` (`R6 P1-08`: zero fire-and-forget spawn and fully
+        /// serialized against concurrent LocalAPI settings mutations).
+        pub(crate) async fn sync_dns_fake_ip_filter_from_startup_reconcile_locked(
+            &self,
+            _reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            reconciled_adv: runtime_settings::AdvancedVpnSettings,
+        ) {
+            let mut st = self.state.lock().await;
+            st.cfg.advanced = reconciled_adv;
+            st.advanced_settings_unresolved = false;
+            drop(st);
+            self.bump_preview_config_rev();
+        }
+
+        /// Boot-time synchronization helper called from `DeviceVpnService::new` before serving
+        /// requests. Applies monotonically (`(new_epoch, new_rev) >= (cur_epoch, cur_rev)`) and
+        /// serializes any deferred fallback under `reconcile_lock` (`R6 P1-08`).
+        pub(crate) fn sync_dns_fake_ip_filter_from_startup_reconcile(
+            &self,
+            filters: Option<Vec<String>>,
+            sync_epoch: Option<u64>,
+            sync_rev: Option<u64>,
+        ) {
+            let target_stamp = (sync_epoch.unwrap_or(0), sync_rev.unwrap_or(0));
+            if let Ok(mut st) = self.state.try_lock() {
+                let cur_stamp = (
+                    st.cfg.advanced.game_boost_filter_sync_epoch.unwrap_or(0),
+                    st.cfg.advanced.game_boost_filter_sync_rev.unwrap_or(0),
+                );
+                if target_stamp >= cur_stamp {
+                    st.cfg.advanced.dns_fake_ip_filter = filters;
+                    st.cfg.advanced.game_boost_filter_sync_epoch = sync_epoch;
+                    st.cfg.advanced.game_boost_filter_sync_rev = sync_rev;
+                    drop(st);
+                    self.bump_preview_config_rev();
+                }
+            } else if let Some(mgr) = self.self_weak.upgrade()
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                rt.spawn(async move {
+                    let _rg = mgr.reconcile_lock.lock().await;
+                    let mut st = mgr.state.lock().await;
+                    let cur_stamp = (
+                        st.cfg.advanced.game_boost_filter_sync_epoch.unwrap_or(0),
+                        st.cfg.advanced.game_boost_filter_sync_rev.unwrap_or(0),
+                    );
+                    if target_stamp >= cur_stamp {
+                        st.cfg.advanced.dns_fake_ip_filter = filters;
+                        st.cfg.advanced.game_boost_filter_sync_epoch = sync_epoch;
+                        st.cfg.advanced.game_boost_filter_sync_rev = sync_rev;
+                        drop(st);
+                        mgr.bump_preview_config_rev();
+                    }
+                });
+            }
+        }
+
+        pub(crate) async fn update_dns_fake_ip_filter_with_output_locked<F, T>(
+            &self,
+            _reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            transform: F,
+        ) -> Result<(Option<Vec<String>>, T)>
+        where
+            F: FnOnce(Option<&[String]>) -> (Option<Vec<String>>, T),
+        {
+            if let Some(pending_tx_id) = self
+                .state
+                .lock()
+                .await
+                .rollback_watchdog
+                .as_ref()
+                .map(RouterRollbackWatchdog::tx_id)
+            {
+                bail!(
+                    "pending router rollback transaction #{pending_tx_id} must be confirmed or rolled back before applying new changes"
+                );
+            }
+            // Resolve any outstanding un-projected Game Boost DNS filter revision BEFORE
+            // transforming `dns_fake_ip_filter` (`R7 P1-08`).
+            if let Some(resolved_adv) =
+                super::device_service::resolve_outstanding_game_boost_dns_projection(
+                    &self.vpn_data_dir,
+                    true,
+                )?
+            {
+                let mut st = self.state.lock().await;
+                st.cfg.advanced = resolved_adv;
+                st.advanced_settings_unresolved = false;
+            }
+            let (prev, validated, output, fallback_adv) = {
+                let mut st = self.state.lock().await;
+                self.try_resolve_advanced_settings_in_state(&mut st);
+                if st.advanced_settings_unresolved {
+                    bail!(
+                        "refusing to update dns_fake_ip_filter while vpn-runtime-settings.json is unreadable or corrupt (R7 P1-07)"
+                    );
+                }
+                let prev = st.cfg.advanced.dns_fake_ip_filter.clone();
+                let (next_raw, output) = transform(prev.as_deref());
+                let validated = match next_raw.as_ref() {
+                    Some(raw) if is_dns_inherit_sentinel(raw) => None,
+                    Some(raw) => Some(runtime_settings::normalize_fake_ip_filters_strict(raw)?),
+                    None => None,
+                };
+                (prev, validated, output, st.cfg.advanced.clone())
+            };
+            let fallback_stamp = (
+                fallback_adv.game_boost_filter_sync_epoch.unwrap_or(0),
+                fallback_adv.game_boost_filter_sync_rev.unwrap_or(0),
+            );
+            let mut adv_to_persist =
+                match runtime_settings::AdvancedVpnSettings::load_checked(&self.vpn_data_dir) {
+                    runtime_settings::LoadRuntimeSettingsOutcome::Loaded(disk) => *disk,
+                    runtime_settings::LoadRuntimeSettingsOutcome::Absent => fallback_adv,
+                    runtime_settings::LoadRuntimeSettingsOutcome::Error(err) => {
+                        self.state.lock().await.advanced_settings_unresolved = true;
+                        bail!(
+                            "refusing to overwrite unreadable/corrupt vpn-runtime-settings.json: {err}"
+                        );
+                    }
+                };
+            let disk_stamp = (
+                adv_to_persist.game_boost_filter_sync_epoch.unwrap_or(0),
+                adv_to_persist.game_boost_filter_sync_rev.unwrap_or(0),
+            );
+            if fallback_stamp > disk_stamp {
+                adv_to_persist.game_boost_filter_sync_epoch = Some(fallback_stamp.0);
+                adv_to_persist.game_boost_filter_sync_rev = Some(fallback_stamp.1);
+            }
+            adv_to_persist.dns_fake_ip_filter = validated;
+            adv_to_persist
+                .save_atomic_0600(&self.vpn_data_dir)
+                .context("persist advanced runtime settings (dns_fake_ip_filter)")?;
+            {
+                let mut st = self.state.lock().await;
+                st.cfg.advanced = adv_to_persist;
+                st.advanced_settings_unresolved = false;
+            }
+            self.bump_preview_config_rev();
+            Ok((prev, output))
+        }
+
+        /// Atomically read-modify-write and durably persist `dns_fake_ip_filter` while the caller
+        /// holds `reconcile_lock` (`P1-04`, `P1-05`). Rolls back in-memory state on persistence
+        /// error so live settings and disk never diverge.
+        pub(crate) async fn update_dns_fake_ip_filter_locked<F>(
+            &self,
+            reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            transform: F,
+        ) -> Result<Option<Vec<String>>>
+        where
+            F: FnOnce(Option<&[String]>) -> Option<Vec<String>>,
+        {
+            self.update_dns_fake_ip_filter_with_output_locked(reconcile_guard, |cur| {
+                (transform(cur), ())
+            })
+            .await
+            .map(|(prev, ())| prev)
+        }
+
+        /// Restore a previously captured `dns_fake_ip_filter` snapshot while holding
+        /// `reconcile_lock`, propagating persistence errors cleanly (`P1-05`).
+        pub(crate) async fn restore_dns_fake_ip_filter_locked(
+            &self,
+            reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            prev: Option<Vec<String>>,
+        ) -> Result<()> {
+            self.update_dns_fake_ip_filter_locked(reconcile_guard, |_| prev)
+                .await
+                .map(|_| ())
+        }
+
+        /// Update and durably persist `dns_fake_ip_filter` without running an immediate gateway
+        /// reconciliation (`P1-05`).
+        pub async fn set_dns_fake_ip_filter_staged(
+            &self,
+            filters: Option<Vec<String>>,
+        ) -> Result<Option<Vec<String>>> {
+            let guard = self.reconcile_lock.lock().await;
+            self.update_dns_fake_ip_filter_locked(&guard, |_| filters)
+                .await
+        }
+
         pub async fn local_apply(&self, mut req: LocalVpnApplyReq) -> Result<LocalVpnStatus> {
             if let Some(confirm_id) = req.confirm_apply_id {
-                let mut bare_confirm = LocalVpnApplyReq::default();
-                bare_confirm.confirm_apply_id = Some(confirm_id);
+                let bare_confirm = LocalVpnApplyReq {
+                    confirm_apply_id: Some(confirm_id),
+                    ..Default::default()
+                };
                 if req != bare_confirm {
                     bail!(
                         "confirm_apply_id #{confirm_id} cannot be combined with other configuration mutations"
@@ -7960,6 +9436,33 @@ mod runtime {
                 );
             }
 
+            // Resolve any outstanding un-projected Game Boost DNS filter revision from
+            // `device-vpn-service.json` BEFORE snapshotting `prev_cfg_snapshot` or accepting
+            // subsequent LocalAPI filter edits (`R7 P1-08`, `R8 P2-02`).
+            let mut projection_unresolved = false;
+            match super::device_service::resolve_outstanding_game_boost_dns_projection(
+                &self.vpn_data_dir,
+                validated_dns_fake_ip_filter.is_some(),
+            ) {
+                Ok(Some(resolved_adv)) => {
+                    let mut st = self.state.lock().await;
+                    st.cfg.advanced = resolved_adv;
+                    st.advanced_settings_unresolved = false;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if validated_dns_fake_ip_filter.is_some() {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        %e,
+                        "vpn: could not resolve outstanding game-boost DNS projection before non-filter local_apply; protecting vpn-runtime-settings.json from stale overwrite"
+                    );
+                    projection_unresolved = true;
+                    self.state.lock().await.advanced_settings_unresolved = true;
+                }
+            }
+
             // Snapshot complete pre-apply runtime state (config + topology + bridge mappings +
             // applied_rev + live running state) BEFORE mutating any template/topology/config field!
             let prev_bridge_state = self.bridge.snapshot_dynamic_state();
@@ -7974,7 +9477,14 @@ mod runtime {
                 had_pending_watchdog,
                 prev_was_running,
             ) = {
-                let st = self.state.lock().await;
+                let mut st = self.state.lock().await;
+                // Resolve any transient startup settings read failure BEFORE snapshotting
+                // or overlaying `req`'s fields so unrelated custom settings are preserved
+                // (`R6 P1-07`), EXCEPT when `resolve_outstanding_game_boost_dns_projection`
+                // just marked the projection unresolved (`R8 P2-02`).
+                if !projection_unresolved {
+                    self.try_resolve_advanced_settings_in_state(&mut st);
+                }
                 let was_running = st.running || st.mihomo.is_some() || {
                     #[cfg(target_os = "linux")]
                     {
@@ -8540,14 +10050,18 @@ mod runtime {
         }
 
         /// Fast-path routing mode switch (`rule` | `global` | `direct`): calls Mihomo
-        /// `PATCH /configs` directly with ZERO full config regeneration or reload!
+        /// `PATCH /configs` directly with ZERO full config regeneration or reload when
+        /// Daily VPN runs standalone, preserves `GameOnly` TUN untouched when Daily VPN is OFF,
+        /// and recompiles `mode: rule` with updated terminal `MATCH` when Daily VPN coexists
+        /// with Game Boost (`P1-2`).
         pub async fn local_set_mode(&self, raw_mode: &str) -> Result<LocalVpnModeResult> {
             let norm = normalize_route_mode_strict(raw_mode)?;
             let _reconcile_guard = self.reconcile_lock.lock().await;
-            let (mihomo_opt, is_running, pending_tx_id) = {
+            let (mihomo_opt, mihomo_purpose, is_running, pending_tx_id) = {
                 let st = self.state.lock().await;
                 (
                     st.mihomo.clone(),
+                    st.mihomo_purpose,
                     st.running,
                     st.rollback_watchdog.as_ref().map(RouterRollbackWatchdog::tx_id),
                 )
@@ -8558,7 +10072,13 @@ mod runtime {
                 );
             }
 
-            let applied = if let Some(mihomo) = mihomo_opt {
+            let game_boost_enabled = self.effective_game_boost_config().enabled;
+
+            let applied = if mihomo_purpose == MihomoPurpose::GameOnly {
+                // Daily VPN is OFF; only persist `route_mode` for future Daily VPN start —
+                // NEVER send `PATCH /configs {"mode": ...}` to `GameOnly` Mihomo (`P1-2`).
+                false
+            } else if let Some(mihomo) = mihomo_opt {
                 if let Some(reason) = mihomo.try_check_exited() {
                     self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
                         .await;
@@ -8569,19 +10089,93 @@ mod runtime {
                         error: Some(reason),
                     });
                 }
-                if let Err(err) = mihomo.set_mode(&norm).await {
-                    if let Some(reason) = mihomo.try_check_exited() {
-                        self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
-                            .await;
+                if game_boost_enabled {
+                    // Daily VPN + Game Boost coexistence compiles `direct`/`global` via
+                    // terminal `MATCH` while keeping Mihomo in `mode: rule` so game rules
+                    // still match first (`P1-2`). Recompile cleanly via `reconcile_gateway_locked`,
+                    // and if activation fails, re-reconcile & verify the previous working gateway
+                    // just like `local_apply` so a failed mode switch never leaves VPN stopped (`P1-06`).
+                    let (prev_mode, prev_was_running) = {
+                        let mut st = self.state.lock().await;
+                        let running = st.running || self.engine.status_snapshot().connected;
+                        (std::mem::replace(&mut st.cfg.route_mode, norm.clone()), running)
+                    };
+                    let epoch = self
+                        .lifecycle_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        .wrapping_add(1);
+                    if let Err(err) = self.reconcile_gateway_locked(epoch).await {
+                        {
+                            let mut st = self.state.lock().await;
+                            st.cfg.route_mode = prev_mode;
+                        }
+                        self.bump_preview_config_rev();
+                        let mut err_msg = err.to_string();
+                        if prev_was_running {
+                            let rb_epoch = self
+                                .lifecycle_epoch
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                .wrapping_add(1);
+                            let recovery_err = match self.reconcile_gateway_locked(rb_epoch).await {
+                                Ok(()) => {
+                                    let restored_live = {
+                                        let st = self.state.lock().await;
+                                        st.running || self.engine.status_snapshot().connected
+                                    };
+                                    if restored_live {
+                                        None
+                                    } else {
+                                        Some(
+                                            "previous working gateway remained offline after recovery reconcile"
+                                                .to_string(),
+                                        )
+                                    }
+                                }
+                                Err(rb_err) => Some(rb_err.to_string()),
+                            };
+                            if let Some(rb_msg) = recovery_err {
+                                tracing::error!(
+                                    mode_error = %err,
+                                    recovery_error = %rb_msg,
+                                    "vpn: failed to restore previous working gateway after coexistence mode switch failure"
+                                );
+                                err_msg = format!(
+                                    "{err} (recovery to previous working gateway also failed: {rb_msg})"
+                                );
+                                let mut st = self.state.lock().await;
+                                st.apply_state = "failed".to_string();
+                                st.apply_error = Some(err_msg.clone());
+                                st.last_error = Some(err_msg.clone());
+                            } else {
+                                let mut st = self.state.lock().await;
+                                st.apply_state = "applied".to_string();
+                                st.apply_error = None;
+                                st.last_error = st.sys_proxy_error.clone();
+                            }
+                        }
+                        return Ok(LocalVpnModeResult {
+                            ok: false,
+                            mode: norm,
+                            applied: false,
+                            error: Some(err_msg),
+                        });
                     }
-                    return Ok(LocalVpnModeResult {
-                        ok: false,
-                        mode: norm,
-                        applied: false,
-                        error: Some(err.to_string()),
-                    });
+                    true
+                } else {
+                    if let Err(err) = mihomo.set_mode(&norm).await {
+                        if let Some(reason) = mihomo.try_check_exited() {
+                            self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
+                                .await;
+                        }
+                        return Ok(LocalVpnModeResult {
+                            ok: false,
+                            mode: norm,
+                            applied: false,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                    true
                 }
-                true
             } else if is_running {
                 let core_mode = match norm.as_str() {
                     "global" => RouteMode::Global,
@@ -8620,8 +10214,13 @@ mod runtime {
             let _reconcile_guard = self.reconcile_lock.lock().await;
             let (mihomo_opt, live_groups, is_running, pending_tx_id) = {
                 let st = self.state.lock().await;
+                // GameOnly Mihomo emits `proxy-groups: []`; treat as offline for Daily VPN
+                // selector mutations so edits persist cleanly via OfflinePreview (`P1-3`).
+                let daily_mihomo = (st.mihomo_purpose != MihomoPurpose::GameOnly)
+                    .then(|| st.mihomo.clone())
+                    .flatten();
                 (
-                    st.mihomo.clone(),
+                    daily_mihomo,
                     st.mihomo_group_order.clone(),
                     st.running,
                     st.rollback_watchdog.as_ref().map(RouterRollbackWatchdog::tx_id),
@@ -8942,7 +10541,8 @@ mod runtime {
                     cached_tpl.as_ref(),
                     false,
                 )
-                .await?;
+                .await?
+                .is_some();
             if !started {
                 bail!("Mihomo runtime unavailable for subscription latency testing");
             }
@@ -10360,6 +11960,228 @@ mod runtime {
             })
         }
 
+        /// Validate and stage `__global__.override.yaml` atomically while the caller already
+        /// holds `reconcile_lock`, WITHOUT triggering a nested `reconcile_lock` acquisition
+        /// (`P1-01`: prevents legacy Game Boost migration & rollback from deadlocking when
+        /// Daily VPN is enabled!).
+        pub(crate) async fn stage_global_override_yaml_locked(
+            &self,
+            _reconcile_guard: &tokio::sync::MutexGuard<'_, ()>,
+            override_yaml: String,
+        ) -> Result<LocalVpnProfileDocSaveResult> {
+            let parsed = profile_overrides::parse_profile_override_yaml(&override_yaml)?;
+            let warnings = parsed.warnings.clone();
+            let (res, _path, _prev) = self
+                .validate_and_write_global_override_locked(
+                    Some((override_yaml, parsed)),
+                    warnings,
+                    false,
+                )
+                .await?;
+            Ok(res)
+        }
+
+        async fn validate_and_write_global_override_locked(
+            &self,
+            parsed_override: Option<(String, profile_overrides::ParsedProfileOverride)>,
+            warnings: Vec<String>,
+            validate_only: bool,
+        ) -> Result<(LocalVpnProfileDocSaveResult, PathBuf, Option<String>)> {
+            let (tenant_slug, active_id, active_sub) = {
+                let sub = self.subscriptions.lock().await;
+                let prof = match sub.active_resolution(subscriptions::now_unix_ms()) {
+                    subscriptions::ActiveSubscriptionResolution::Profile(p) => Some(p),
+                    _ => None,
+                };
+                (
+                    sub.tenant_slug().to_string(),
+                    sub.active_subscription_id().to_string(),
+                    prof,
+                )
+            };
+            let global_ov_path = profile_overrides::global_override_yaml_path(
+                &self.vpn_data_dir,
+                &tenant_slug,
+            );
+            let prev_global_file = profile_overrides::load_text_file_opt(&global_ov_path);
+            let effective_global = match parsed_override.as_ref() {
+                Some((_, parsed)) => Some(parsed.clone()),
+                None => prev_global_file
+                    .as_deref()
+                    .map(profile_overrides::parse_profile_override_yaml)
+                    .transpose()?,
+            };
+            let active_ov_path = profile_overrides::profile_override_yaml_path(
+                &self.vpn_data_dir,
+                &tenant_slug,
+                &active_id,
+            );
+            let active_profile_ov = profile_overrides::load_text_file_opt(&active_ov_path)
+                .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
+                .transpose()?;
+
+            let (cfg_snap, topo_opt, cached_tpl) = {
+                let st = self.state.lock().await;
+                let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
+                (st.cfg.clone(), st.topology.clone(), tpl)
+            };
+            let extra_exclude_ips = self.extra_tun_exclude_ips_snapshot();
+            let rendered = match mihomo_config::compile_candidate_with_options(
+                &mihomo_config::MihomoConfigInput {
+                    gateway_mode: &cfg_snap.gateway_mode,
+                    route_mode: &cfg_snap.route_mode,
+                    listen_port: cfg_snap.listen_port,
+                    redir_port: openwrt_mix::REDIRECT_TCP_PORT,
+                    tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
+                    dns_port: cfg_snap.dns_port,
+                    routing_mark: None,
+                    allow_lan: cfg_snap.allow_lan,
+                    ipv6_policy: &cfg_snap.ipv6_policy,
+                    cn_bypass: cfg_snap.cn_bypass,
+                    adblock_enabled: cfg_snap.adblock_enabled,
+                    template_preset: &cfg_snap.template_preset,
+                    custom_rules: &cfg_snap.custom_rules,
+                    topology: topo_opt.as_ref(),
+                    subscription_profile: active_sub.as_ref(),
+                    template: cached_tpl.as_ref(),
+                    bridge_port: 1,
+                    bridge_secret: "validate-bridge",
+                    ctrl_port: 1,
+                    ctrl_secret: "validate-ctrl",
+                    extra_exclude_ips: &extra_exclude_ips,
+                },
+                Some(&cfg_snap.advanced),
+                effective_global.as_ref(),
+                active_profile_ov.as_ref(),
+            ) {
+                Ok(r) => r,
+                Err(err_msg) => {
+                    return Ok((
+                        LocalVpnProfileDocSaveResult {
+                            ok: false,
+                            profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                            validated: false,
+                            activated: false,
+                            rolled_back: true,
+                            node_count: active_sub.as_ref().map(|p| p.nodes.len()).unwrap_or(0),
+                            warnings,
+                            error: Some(format!("candidate validation failed: {err_msg}")),
+                            doc: None,
+                        },
+                        global_ov_path,
+                        prev_global_file,
+                    ));
+                }
+            };
+
+            if let Some(installed) = mihomo_core::inspect_cached_core(&self.vpn_data_dir) {
+                static GLOBAL_VAL_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let _ = std::fs::create_dir_all(&installed.home_dir);
+                let seq = GLOBAL_VAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let staged = installed.home_dir.join(format!(
+                    "config.global-override-validate-{}-{seq}.yaml",
+                    std::process::id()
+                ));
+                if let Err(e) =
+                    subscriptions::write_atomic_0600(&staged, rendered.yaml.as_bytes())
+                {
+                    return Ok((
+                        LocalVpnProfileDocSaveResult {
+                            ok: false,
+                            profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                            validated: false,
+                            activated: false,
+                            rolled_back: true,
+                            node_count: rendered.proxy_names.len(),
+                            warnings,
+                            error: Some(format!("failed to stage validation YAML: {e}")),
+                            doc: None,
+                        },
+                        global_ov_path,
+                        prev_global_file,
+                    ));
+                }
+                let val_res = mihomo_api::validate_mihomo_config(
+                    &installed.binary_path,
+                    &installed.home_dir,
+                    &staged,
+                )
+                .await;
+                let _ = std::fs::remove_file(&staged);
+                if let Err(e) = val_res {
+                    return Ok((
+                        LocalVpnProfileDocSaveResult {
+                            ok: false,
+                            profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                            validated: false,
+                            activated: false,
+                            rolled_back: true,
+                            node_count: rendered.proxy_names.len(),
+                            warnings,
+                            error: Some(format!("mihomo -t rejected global override: {e}")),
+                            doc: None,
+                        },
+                        global_ov_path,
+                        prev_global_file,
+                    ));
+                }
+            }
+
+            if validate_only {
+                let preview_doc = LocalVpnProfileDoc {
+                    profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                    name: "Global Override".to_string(),
+                    kind: "global".to_string(),
+                    read_only_source: true,
+                    raw_yaml: String::new(),
+                    override_yaml: parsed_override
+                        .map(|(raw, _)| raw)
+                        .or_else(|| prev_global_file.clone())
+                        .unwrap_or_default(),
+                    effective_yaml_preview: Some(rendered.yaml),
+                    node_count: rendered.proxy_names.len(),
+                    updated_at_ms: Some(subscriptions::now_unix_ms()),
+                    last_error: None,
+                };
+                return Ok((
+                    LocalVpnProfileDocSaveResult {
+                        ok: true,
+                        profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                        validated: true,
+                        activated: false,
+                        rolled_back: false,
+                        node_count: preview_doc.node_count,
+                        warnings,
+                        error: None,
+                        doc: Some(preview_doc),
+                    },
+                    global_ov_path,
+                    prev_global_file,
+                ));
+            }
+
+            if let Some((ref raw_ov, _)) = parsed_override {
+                profile_overrides::save_text_file_atomic(&global_ov_path, raw_ov)?;
+            }
+            self.bump_preview_config_rev();
+            Ok((
+                LocalVpnProfileDocSaveResult {
+                    ok: true,
+                    profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                    validated: true,
+                    activated: false,
+                    rolled_back: false,
+                    node_count: rendered.proxy_names.len(),
+                    warnings,
+                    error: None,
+                    doc: None,
+                },
+                global_ov_path,
+                prev_global_file,
+            ))
+        }
+
         /// Import/edit local YAML profiles, per-profile `override_yaml`, and reserved
         /// global (`__global__`) override YAML with full `mihomo -t` validation (when core
         /// binary is installed), strict `🐟 漏网之鱼` `tls-fallback` invariant enforcement,
@@ -10394,165 +12216,17 @@ mod runtime {
                         profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
                     );
                 }
-                let (tenant_slug, active_id, active_sub) = {
-                    let sub = self.subscriptions.lock().await;
-                    let prof = match sub.active_resolution(subscriptions::now_unix_ms()) {
-                        subscriptions::ActiveSubscriptionResolution::Profile(p) => Some(p),
-                        _ => None,
-                    };
-                    (
-                        sub.tenant_slug().to_string(),
-                        sub.active_subscription_id().to_string(),
-                        prof,
-                    )
-                };
-                let global_ov_path = profile_overrides::global_override_yaml_path(
-                    &self.vpn_data_dir,
-                    &tenant_slug,
-                );
-                let prev_global_file = profile_overrides::load_text_file_opt(&global_ov_path);
-                let effective_global = match parsed_override.as_ref() {
-                    Some((_, parsed)) => Some(parsed.clone()),
-                    None => prev_global_file
-                        .as_deref()
-                        .map(profile_overrides::parse_profile_override_yaml)
-                        .transpose()?,
-                };
-                let active_ov_path = profile_overrides::profile_override_yaml_path(
-                    &self.vpn_data_dir,
-                    &tenant_slug,
-                    &active_id,
-                );
-                let active_profile_ov = profile_overrides::load_text_file_opt(&active_ov_path)
-                    .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
-                    .transpose()?;
-
-                let (cfg_snap, topo_opt, cached_tpl) = {
-                    let st = self.state.lock().await;
-                    let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
-                    (st.cfg.clone(), st.topology.clone(), tpl)
-                };
-                let extra_exclude_ips = self.extra_tun_exclude_ips_snapshot();
-                let rendered = match mihomo_config::compile_candidate_with_options(
-                    &mihomo_config::MihomoConfigInput {
-                        gateway_mode: &cfg_snap.gateway_mode,
-                        route_mode: &cfg_snap.route_mode,
-                        listen_port: cfg_snap.listen_port,
-                        redir_port: openwrt_mix::REDIRECT_TCP_PORT,
-                        tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
-                        dns_port: cfg_snap.dns_port,
-                        routing_mark: None,
-                        allow_lan: cfg_snap.allow_lan,
-                        ipv6_policy: &cfg_snap.ipv6_policy,
-                        cn_bypass: cfg_snap.cn_bypass,
-                        adblock_enabled: cfg_snap.adblock_enabled,
-                        template_preset: &cfg_snap.template_preset,
-                        custom_rules: &cfg_snap.custom_rules,
-                        topology: topo_opt.as_ref(),
-                        subscription_profile: active_sub.as_ref(),
-                        template: cached_tpl.as_ref(),
-                        bridge_port: 1,
-                        bridge_secret: "validate-bridge",
-                        ctrl_port: 1,
-                        ctrl_secret: "validate-ctrl",
-                        extra_exclude_ips: &extra_exclude_ips,
-                    },
-                    Some(&cfg_snap.advanced),
-                    effective_global.as_ref(),
-                    active_profile_ov.as_ref(),
-                ) {
-                    Ok(r) => r,
-                    Err(err_msg) => {
-                        return Ok(LocalVpnProfileDocSaveResult {
-                            ok: false,
-                            profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
-                            validated: false,
-                            activated: false,
-                            rolled_back: true,
-                            node_count: active_sub.as_ref().map(|p| p.nodes.len()).unwrap_or(0),
-                            warnings,
-                            error: Some(format!("candidate validation failed: {err_msg}")),
-                            doc: None,
-                        });
-                    }
-                };
-
-                if let Some(installed) = mihomo_core::inspect_cached_core(&self.vpn_data_dir) {
-                    static GLOBAL_VAL_SEQ: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(1);
-                    let _ = std::fs::create_dir_all(&installed.home_dir);
-                    let seq = GLOBAL_VAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let staged = installed.home_dir.join(format!(
-                        "config.global-override-validate-{}-{seq}.yaml",
-                        std::process::id()
-                    ));
-                    if let Err(e) =
-                        subscriptions::write_atomic_0600(&staged, rendered.yaml.as_bytes())
-                    {
-                        return Ok(LocalVpnProfileDocSaveResult {
-                            ok: false,
-                            profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
-                            validated: false,
-                            activated: false,
-                            rolled_back: true,
-                            node_count: rendered.proxy_names.len(),
-                            warnings,
-                            error: Some(format!("failed to stage validation YAML: {e}")),
-                            doc: None,
-                        });
-                    }
-                    let val_res = mihomo_api::validate_mihomo_config(
-                        &installed.binary_path,
-                        &installed.home_dir,
-                        &staged,
-                    )
-                    .await;
-                    let _ = std::fs::remove_file(&staged);
-                    if let Err(e) = val_res {
-                        return Ok(LocalVpnProfileDocSaveResult {
-                            ok: false,
-                            profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
-                            validated: false,
-                            activated: false,
-                            rolled_back: true,
-                            node_count: rendered.proxy_names.len(),
-                            warnings,
-                            error: Some(format!("mihomo -t rejected global override: {e}")),
-                            doc: None,
-                        });
-                    }
-                }
-
-                if req.validate_only {
-                    let preview_doc = LocalVpnProfileDoc {
-                        profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
-                        name: "Global Override".to_string(),
-                        kind: "global".to_string(),
-                        read_only_source: true,
-                        raw_yaml: String::new(),
-                        override_yaml: req.override_yaml.or(prev_global_file).unwrap_or_default(),
-                        effective_yaml_preview: Some(rendered.yaml),
-                        node_count: rendered.proxy_names.len(),
-                        updated_at_ms: Some(subscriptions::now_unix_ms()),
-                        last_error: None,
-                    };
-                    return Ok(LocalVpnProfileDocSaveResult {
-                        ok: true,
-                        profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
-                        validated: true,
-                        activated: false,
-                        rolled_back: false,
-                        node_count: preview_doc.node_count,
+                let _reconcile_guard = self.reconcile_lock.lock().await;
+                let (mut staged_res, global_ov_path, prev_global_file) = self
+                    .validate_and_write_global_override_locked(
+                        parsed_override,
                         warnings,
-                        error: None,
-                        doc: Some(preview_doc),
-                    });
+                        req.validate_only,
+                    )
+                    .await?;
+                if !staged_res.ok || req.validate_only {
+                    return Ok(staged_res);
                 }
-
-                if let Some((ref raw_ov, _)) = parsed_override {
-                    profile_overrides::save_text_file_atomic(&global_ov_path, raw_ov)?;
-                }
-                self.bump_preview_config_rev();
 
                 let mut activated = false;
                 let is_enabled = {
@@ -10560,7 +12234,11 @@ mod runtime {
                     st.cfg.enabled && st.cfg.gateway_mode != "off"
                 };
                 if is_enabled {
-                    match self.reconcile_if_running_after_subscription_change().await {
+                    let epoch = self
+                        .lifecycle_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        .wrapping_add(1);
+                    match self.reconcile_gateway_locked(epoch).await {
                         Ok(()) => {
                             activated = true;
                         }
@@ -10581,7 +12259,11 @@ mod runtime {
                                 }
                             }
                             self.bump_preview_config_rev();
-                            let _ = self.reconcile_if_running_after_subscription_change().await;
+                            let rb_epoch = self
+                                .lifecycle_epoch
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                .wrapping_add(1);
+                            let _ = self.reconcile_gateway_locked(rb_epoch).await;
                             return Ok(LocalVpnProfileDocSaveResult {
                                 ok: false,
                                 profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
@@ -10589,8 +12271,8 @@ mod runtime {
                                 validated: false,
                                 activated: false,
                                 rolled_back: true,
-                                node_count: rendered.proxy_names.len(),
-                                warnings,
+                                node_count: staged_res.node_count,
+                                warnings: staged_res.warnings,
                                 error: Some(format!(
                                     "global override activation failed and rolled back cleanly: {e}"
                                 )),
@@ -10599,22 +12281,15 @@ mod runtime {
                         }
                     }
                 }
+                drop(_reconcile_guard);
 
                 let saved_doc = self
                     .local_profile_doc_get(profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID)
                     .await
                     .ok();
-                return Ok(LocalVpnProfileDocSaveResult {
-                    ok: true,
-                    profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
-                    validated: true,
-                    activated,
-                    rolled_back: false,
-                    node_count: rendered.proxy_names.len(),
-                    warnings,
-                    error: None,
-                    doc: saved_doc,
-                });
+                staged_res.activated = activated;
+                staged_res.doc = saved_doc;
+                return Ok(staged_res);
             }
 
             // Snapshot prior resolver + file state before mutating anything for transactional rollback.
@@ -11091,6 +12766,37 @@ mod runtime {
         // ─────────────────────── Internal Reconciliation ───────────────────────
 
         async fn reconcile_gateway_locked(&self, epoch: u64) -> Result<()> {
+            #[cfg(test)]
+            {
+                self.reconcile_gateway_locked_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let scripted_opt = {
+                    self.force_reconcile_errors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front()
+                };
+                if let Some(scripted) = scripted_opt {
+                    match scripted {
+                        Ok(()) => {
+                            let crash_opt = {
+                                self.post_reconcile_crash_once
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take()
+                            };
+                            if let Some(crash_reason) = crash_opt {
+                                self.record_pending_mihomo_recovery(Some(&crash_reason));
+                                let mut st = self.state.lock().await;
+                                st.last_error = Some(crash_reason);
+                                st.running = false;
+                            }
+                            return Ok(());
+                        }
+                        Err(err_msg) => bail!("{err_msg}"),
+                    }
+                }
+            }
             // Pre-reconcile Pure-Rust GameAccelRuntime using target daily VPN state so the
             // loopback SOCKS5-UDP adapter is already running (with fresh port/creds) BEFORE
             // Mihomo compiles `__mh_game_accel__`!
@@ -11098,14 +12804,26 @@ mod runtime {
                 let st = self.state.lock().await;
                 st.cfg.enabled && st.cfg.gateway_mode != "off"
             };
+            let pre_reconcile_proxy_gen = self.sys_proxy_ctrl.enable_generation();
+            let _daily_fence = target_daily_enabled.then(|| self.enter_daily_reconcile_fence());
             self.reconcile_game_accel_from_disk_with_vpn_state(Some(target_daily_enabled))
                 .await;
-            let res = self.reconcile_gateway_inner_locked(epoch).await;
+            let res = self.reconcile_gateway_inner_locked(epoch).await.map(|_| ());
+            drop(_daily_fence);
             self.reconcile_game_accel_from_disk().await;
+            self.flush_deferred_exit_proxy_cleanup_if_dead_locked(
+                pre_reconcile_proxy_gen,
+                res.is_err(),
+            )
+            .await;
             res
         }
 
-        async fn reconcile_gateway_inner_locked(&self, epoch: u64) -> Result<()> {
+        async fn reconcile_gateway_inner_locked(
+            &self,
+            epoch: u64,
+        ) -> Result<MihomoActivationOutcome> {
+            let pre_reconcile_crash_seq = self.current_mihomo_crash_seq();
             let (cfg_snap, topo_opt, mut cached_tpl, expected_sha) = {
                 let st = self.state.lock().await;
                 let tpl = st
@@ -11147,6 +12865,7 @@ mod runtime {
                 // On pre-activation refresh failure, preserve a working GameOnly TUN instance
                 // and propagate the error so bounded retry recovers cleanly (`Codex R4 F5`).
                 let mut game_only_err: Option<anyhow::Error> = None;
+                let mut game_only_activated: Option<ActivatedMihomoIdentity> = None;
                 let game_only_started = if self.wants_standalone_game_only_mihomo().await {
                     match self
                         .try_reconcile_mihomo_locked(
@@ -11158,8 +12877,58 @@ mod runtime {
                         )
                         .await
                     {
-                        Ok(true) => true,
-                        Ok(false) => false,
+                        Ok(Some(activated_id)) => {
+                            #[cfg(test)]
+                            {
+                                let crash_opt = {
+                                    self.post_reconcile_crash_once
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .take()
+                                };
+                                if let Some(crash_reason) = crash_opt {
+                                    let active_opt = self.state.lock().await.mihomo.clone();
+                                    if let Some(dead) = active_opt {
+                                        self.handle_unexpected_mihomo_exit(
+                                            &dead,
+                                            crash_reason,
+                                            true,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            // Revalidate that the activated GameOnly child did NOT exit before
+                            // outer reconcile finishes (`R4 P1-03`, `R5 P1-02`).
+                            let dead_after_activate = {
+                                let st = self.state.lock().await;
+                                match st.mihomo.as_ref() {
+                                    Some(cur)
+                                        if Arc::ptr_eq(cur, &activated_id.handle)
+                                            && st.mihomo_core_gen == activated_id.core_gen
+                                            && st.mihomo_purpose == MihomoPurpose::GameOnly =>
+                                    {
+                                        cur.check_liveness_for_activation().err()
+                                    }
+                                    _ => Some(
+                                        st.last_error.clone().unwrap_or_else(|| {
+                                            "GameOnly Mihomo core exited before reconcile completed"
+                                                .to_string()
+                                        }),
+                                    ),
+                                }
+                            };
+                            if let Some(reason) = dead_after_activate {
+                                game_only_err = Some(anyhow::anyhow!(
+                                    "GameOnly Mihomo core exited before reconcile completed: {reason}"
+                                ));
+                                false
+                            } else {
+                                game_only_activated = Some(activated_id);
+                                true
+                            }
+                        }
+                        Ok(None) => false,
                         Err(e) => {
                             let still_running_game_only = {
                                 let st = self.state.lock().await;
@@ -11193,12 +12962,23 @@ mod runtime {
                 {
                     let mut st = self.state.lock().await;
                     st.running = false;
+                    self.daily_listener_published
+                        .store(false, std::sync::atomic::Ordering::Release);
                     st.listen_addr = None;
                     if !game_only_started {
                         st.mihomo_purpose = MihomoPurpose::Off;
                     }
                     if game_only_err.is_none() {
-                        self.clear_pending_mihomo_recovery();
+                        if game_only_started {
+                            // Preserve `consecutive_crashes` streak AND fence against any newer
+                            // crash recorded while GameOnly activation was completing (`P1-02`).
+                            self.clear_pending_mihomo_recovery_if_seq_keep_streak(
+                                pre_reconcile_crash_seq,
+                            );
+                        } else {
+                            // Intentional transition to `Off` resets recovery state cleanly.
+                            self.clear_pending_mihomo_recovery();
+                        }
                     }
                     // Retain disk-only template cache when OFF (freeing in-memory template payloads).
                     if self.template_cache_dir.is_some() {
@@ -11209,8 +12989,13 @@ mod runtime {
                 if let Some(err) = game_only_err {
                     return Err(err);
                 }
-                return Ok(());
+                return Ok(match game_only_activated {
+                    Some(id) => MihomoActivationOutcome::Active(id),
+                    None => MihomoActivationOutcome::IntentionallyAbsent,
+                });
             }
+
+            let _daily_fence = self.enter_daily_reconcile_fence();
 
             // Real non-OFF gateway reconcile supersedes any prior probe standby marker.
             {
@@ -11293,8 +13078,8 @@ mod runtime {
                 )
                 .await
             {
-                Ok(true) => return Ok(()),
-                Ok(false) => {
+                Ok(Some(activated_id)) => return Ok(MihomoActivationOutcome::Active(activated_id)),
+                Ok(None) => {
                     // Clean fallback to rust-builtin engine.
                     self.stop_mihomo_and_bridge().await;
                     let mut st = self.state.lock().await;
@@ -11337,6 +13122,8 @@ mod runtime {
                     }
                     let mut st = self.state.lock().await;
                     st.running = true;
+                    self.daily_listener_published
+                        .store(true, std::sync::atomic::Ordering::Release);
                     st.listen_addr = Some(bound_proxy.to_string());
                     self.clear_pending_mihomo_recovery();
                 }
@@ -11357,6 +13144,8 @@ mod runtime {
                     let _ = self.disable_system_proxy_async().await;
                     let mut st = self.state.lock().await;
                     st.running = true;
+                    self.daily_listener_published
+                        .store(true, std::sync::atomic::Ordering::Release);
                     st.listen_addr = Some(bound_proxy.to_string());
                     self.clear_pending_mihomo_recovery();
                 }
@@ -11434,6 +13223,8 @@ mod runtime {
                                     let mut st = self.state.lock().await;
                                     st.firewall_installed = true;
                                     st.running = true;
+                                    self.daily_listener_published
+                                        .store(true, std::sync::atomic::Ordering::Release);
                                     st.listen_addr = Some(bound_proxy.to_string());
                                     self.clear_pending_mihomo_recovery();
                                 }
@@ -11457,6 +13248,8 @@ mod runtime {
                                             let mut st = self.state.lock().await;
                                             st.firewall_installed = false;
                                             st.running = false;
+                                            self.daily_listener_published
+                                                .store(false, std::sync::atomic::Ordering::Release);
                                             st.openwrt_mix.take()
                                         };
                                         if let Some(ctrl) = prev {
@@ -11503,6 +13296,8 @@ mod runtime {
                                             let mut st = self.state.lock().await;
                                             st.firewall_installed = false;
                                             st.running = false;
+                                            self.daily_listener_published
+                                                .store(false, std::sync::atomic::Ordering::Release);
                                             self.mark_binder.set_require_mark(false);
                                         }
                                     } else {
@@ -11587,6 +13382,8 @@ mod runtime {
                                     st.openwrt_mix = Some(listeners);
                                     st.firewall_installed = true;
                                     st.running = true;
+                                    self.daily_listener_published
+                                        .store(true, std::sync::atomic::Ordering::Release);
                                     st.listen_addr = Some(bound_proxy.to_string());
                                     self.clear_pending_mihomo_recovery();
                                 }
@@ -11625,14 +13422,14 @@ mod runtime {
                 }
             }
 
-            Ok(())
+            Ok(MihomoActivationOutcome::IntentionallyAbsent)
         }
 
         /// Reconcile the managed custom Mihomo core + authenticated Loopback Smart-Bridge.
         ///
         /// Returns:
-        /// - `Ok(true)` when custom Mihomo is active and serving traffic.
-        /// - `Ok(false)` when the custom Mihomo core is unavailable on this host/network
+        /// - `Ok(Some(ActivatedMihomoIdentity))` when custom Mihomo is active and serving traffic (`R5 P1-02`).
+        /// - `Ok(None)` when the custom Mihomo core is unavailable on this host/network
         ///   (caller should cleanly fall back to `rust-builtin`).
         /// - `Err(e)` for hard mode/configuration/privilege errors (e.g., missing `SO_MARK`
         ///   in `router_mix` or unsupported gateway mode).
@@ -11643,7 +13440,8 @@ mod runtime {
             topo_opt: Option<&VpnTopologySnapshot>,
             cached_tpl: Option<&VpnTemplatePayload>,
             game_only_mode: bool,
-        ) -> Result<bool> {
+        ) -> Result<Option<ActivatedMihomoIdentity>> {
+            let pre_start_crash_seq = self.current_mihomo_crash_seq();
             let effective_gateway_mode = if game_only_mode {
                 "tun"
             } else {
@@ -11675,7 +13473,7 @@ mod runtime {
             let installed = if game_only_mode {
                 match mihomo_core::inspect_cached_core(&self.vpn_data_dir) {
                     Some(c) => c,
-                    None => return Ok(false),
+                    None => return Ok(None),
                 }
             } else {
                 match mihomo_core::ensure_mihomo_core(
@@ -11709,7 +13507,7 @@ mod runtime {
                                     %e,
                                     "vpn: managed Mihomo core unavailable; falling back to rust-builtin engine"
                                 );
-                                return Ok(false);
+                                return Ok(None);
                             }
                         }
                     }
@@ -11747,6 +13545,17 @@ mod runtime {
             } else {
                 None
             };
+            // Unconditionally restore intended Daily VPN GameAccel state BEFORE compiling
+            // the replacement Daily Mihomo config so even an asynchronous watchdog eviction
+            // that cleared `existing_mihomo` and set `st.running = false` beforehand can NEVER
+            // drop `__mh_game_accel__` (`R4 P1-05`, `R5 P1-03`)!
+            if !game_only_mode
+                && cfg_snap.enabled
+                && !effective_gateway_mode.eq_ignore_ascii_case("off")
+            {
+                self.reconcile_game_accel_from_disk_with_vpn_state(Some(true))
+                    .await;
+            }
             let can_reuse_child = if let Some(ref m) = existing_mihomo {
                 m.is_alive().await && prev_mode.as_deref() == Some(effective_gateway_mode)
             } else {
@@ -11815,6 +13624,97 @@ mod runtime {
                 )
                 .await?;
 
+            #[cfg(test)]
+            let test_launch_hook = {
+                self.test_mihomo_launch_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            #[cfg(test)]
+            if let Some(hook) = test_launch_hook {
+                let plan = hook(game_only_mode, &rendered)?;
+                let active_mihomo = plan.handle;
+                let dns_policy_key = compute_tun_dns_policy_fingerprint(&rendered);
+                let _ = active_mihomo
+                    .update_tun_dns_policy(rendered.tun_enabled, dns_policy_key)
+                    .await;
+                let _ = std::fs::create_dir_all(&installed.home_dir);
+                let backup_path = installed.home_dir.join("config.prev.yaml");
+                let config_path = installed.home_dir.join("config.yaml");
+                let had_prev_config = config_path.is_file();
+                if had_prev_config {
+                    let _ = std::fs::copy(&config_path, &backup_path);
+                }
+                let _ = subscriptions::write_atomic_0600(&config_path, rendered.yaml.as_bytes());
+                if effective_gateway_mode == "proxy" && cfg_snap.system_proxy {
+                    let _ = self
+                        .apply_system_proxy_async(
+                            "127.0.0.1",
+                            cfg_snap.listen_port,
+                            cfg_snap.advanced.system_proxy_bypass.clone(),
+                        )
+                        .await;
+                }
+                if let Some(pre_reason) = plan.pre_publish_exit_reason {
+                    active_mihomo.test_mark_exited(&pre_reason, false);
+                }
+                let listen_addr_str = format!(
+                    "{}:{}",
+                    if cfg_snap.allow_lan {
+                        "0.0.0.0"
+                    } else {
+                        "127.0.0.1"
+                    },
+                    cfg_snap.listen_port
+                );
+                let core_ver = installed.meta.display_version();
+                let _ = plan.post_publish_record_crash;
+                let (_persisted_group_selections, activated_id) = match self
+                    .finalize_and_publish_mihomo_activation_locked(
+                        &active_mihomo,
+                        plan.reused_existing_child,
+                        game_only_mode,
+                        compiled_profile_id,
+                        effective_gateway_mode,
+                        ctrl_port,
+                        ctrl_secret,
+                        rendered.group_names,
+                        rendered.effective_rules,
+                        rendered.tls_fallback_enabled,
+                        rendered.tun_enabled,
+                        rendered.tun_extra_exclude_ips,
+                        rendered.rendered_game_accel_adapter,
+                        #[cfg(target_os = "linux")]
+                        None,
+                        installed.meta.binary_sha256,
+                        installed.meta.engine,
+                        core_ver,
+                        listen_addr_str,
+                        pre_start_crash_seq,
+                        plan.post_publish_exit_reason,
+                    )
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(e) => {
+                        let reason = e.to_string();
+                        self.unwind_failed_mihomo_activation_locked(
+                            active_mihomo,
+                            effective_gateway_mode,
+                            had_prev_config,
+                            &backup_path,
+                            &config_path,
+                            &reason,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                };
+                let _ = std::fs::remove_file(&backup_path);
+                return Ok(Some(activated_id));
+            }
+
             std::fs::create_dir_all(&installed.home_dir).with_context(|| {
                 format!(
                     "create Mihomo home directory {}",
@@ -11876,28 +13776,29 @@ mod runtime {
             // external/custom profile on a reused Mihomo handle!
             self.stop_protocol_watchdog_and_wait().await;
 
-            let active_mihomo = if can_reuse_child {
+            let (active_mihomo, reused_existing_child) = if can_reuse_child {
                 let existing = existing_mihomo.unwrap();
                 match existing.reload_config(&config_path).await {
                     Ok(()) => {
                         let _ = existing.set_mode(effective_live_route_mode).await;
-                        existing
+                        (existing, true)
                     }
                     Err(reload_err) => {
                         tracing::warn!(%reload_err, "vpn: Mihomo hot-reload failed; restarting child");
                         self.log_collector.detach();
                         self.clear_mihomo_handle_if_current(&existing).await;
                         existing.stop_and_wait().await;
-                        match mihomo_api::MihomoRuntimeHandle::start(
+                        match mihomo_api::MihomoRuntimeHandle::start_with_tun_hint(
                             installed.binary_path.clone(),
                             installed.home_dir.clone(),
                             config_path.clone(),
                             ctrl_port,
                             ctrl_secret.clone(),
+                            rendered.tun_enabled,
                         )
                         .await
                         {
-                            Ok(h) => Arc::new(h),
+                            Ok(h) => (Arc::new(h), false),
                             Err(start_err) => {
                                 restore_prev_config();
                                 if has_subscription || rendered.tun_enabled || game_only_mode {
@@ -11907,7 +13808,7 @@ mod runtime {
                                     %start_err,
                                     "vpn: Mihomo restart failed; falling back to rust-builtin engine"
                                 );
-                                return Ok(false);
+                                return Ok(None);
                             }
                         }
                     }
@@ -11918,16 +13819,17 @@ mod runtime {
                     self.clear_mihomo_handle_if_current(&old).await;
                     old.stop_and_wait().await;
                 }
-                match mihomo_api::MihomoRuntimeHandle::start(
+                match mihomo_api::MihomoRuntimeHandle::start_with_tun_hint(
                     installed.binary_path.clone(),
                     installed.home_dir.clone(),
                     config_path.clone(),
                     ctrl_port,
                     ctrl_secret.clone(),
+                    rendered.tun_enabled,
                 )
                 .await
                 {
-                    Ok(h) => Arc::new(h),
+                    Ok(h) => (Arc::new(h), false),
                     Err(start_err) => {
                         restore_prev_config();
                         if has_subscription || rendered.tun_enabled || game_only_mode {
@@ -11937,10 +13839,19 @@ mod runtime {
                             %start_err,
                             "vpn: Mihomo startup failed; falling back to rust-builtin engine"
                         );
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
             };
+
+            // Track OS TUN ownership AND effective DNS ownership/policy fingerprint immediately
+            // on the active handle so any teardown OR incompatible DNS policy transition
+            // (`Daily Fake-IP <-> GameOnly redir-host`, preset domain changes, or `TUN -> non-TUN`)
+            // flushes stale Windows DNS resolver cache entries (`P1-4`, `P1-08`).
+            let dns_policy_key = compute_tun_dns_policy_fingerprint(&rendered);
+            let _ = active_mihomo
+                .update_tun_dns_policy(rendered.tun_enabled, dns_policy_key)
+                .await;
 
             // Health check immediately after activation; keep `backup_path` intact until
             // selector restoration AND mode-specific activation (including firewall) succeed!
@@ -12216,24 +14127,39 @@ mod runtime {
                 _ => {}
             }
 
-            // P2-3: Verify child did not exit unexpectedly right before publishing `running = true`.
-            if let Some(reason) = active_mihomo.try_check_exited() {
-                tracing::warn!(
-                    reason = %reason,
-                    "vpn: Mihomo exited unexpectedly before activation completed; rolling back candidate"
-                );
-                #[cfg(target_os = "linux")]
-                if cfg_snap.gateway_mode == "router_mix" {
-                    let _ = self.teardown_openwrt_if_active(false).await;
+            // P2-3 + R4 P1-02: Verify child did not exit or get evicted/stopped right before
+            // publishing `running = true` (catches stopped reused handles whose existing watchdog
+            // evicted them mid-hot-reload!).
+            let pre_publish_dead = match active_mihomo.check_liveness_for_activation() {
+                Err(reason) => Some(reason),
+                Ok(()) if reused_existing_child => {
+                    let st = self.state.lock().await;
+                    if st
+                        .mihomo
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &active_mihomo))
+                    {
+                        None
+                    } else {
+                        Some(
+                            st.last_error.clone().unwrap_or_else(|| {
+                                "reused Mihomo handle was evicted during hot reload".to_string()
+                            }),
+                        )
+                    }
                 }
-                self.abort_mihomo_activation(
+                Ok(()) => None,
+            };
+            if let Some(reason) = pre_publish_dead {
+                self.unwind_failed_mihomo_activation_locked(
                     active_mihomo,
+                    effective_gateway_mode,
                     had_prev_config,
                     &backup_path,
                     &config_path,
+                    &reason,
                 )
                 .await;
-                self.state.lock().await.last_error = Some(reason.clone());
                 if has_subscription
                     || cfg_snap.gateway_mode == "router_mix"
                     || rendered.tun_enabled
@@ -12241,17 +14167,9 @@ mod runtime {
                 {
                     bail!("Mihomo exited unexpectedly before activation completed: {reason}");
                 }
-                return Ok(false);
+                return Ok(None);
             }
 
-            // ONLY remove the config backup, mark subscription reconciled, and stop any legacy
-            // bridge AFTER health checks, strict selector restoration, listener readiness, and
-            // firewall activation all succeeded!
-            let _ = std::fs::remove_file(&backup_path);
-            self.subscriptions
-                .lock()
-                .await
-                .mark_reconciled(active_sub_fp);
             let auto_watchdog_candidates = if !game_only_mode
                 && compiled_profile_id.as_deref() == Some(subscriptions::AUTO_PROFILE_ID)
             {
@@ -12259,20 +14177,11 @@ mod runtime {
             } else {
                 Vec::new()
             };
-            if !rendered.uses_legacy_bridge {
-                let old_bridge = self.state.lock().await.smart_bridge.take();
-                if let Some((_, b)) = old_bridge {
-                    b.stop_and_wait().await;
-                }
-            }
-
             let core_ver = active_mihomo
                 .version_display()
                 .map(str::to_string)
                 .unwrap_or_else(|| installed.meta.display_version());
             self.ensure_netwatch_roam_listener();
-            self.attach_mihomo_watchdog(&active_mihomo);
-            self.log_collector.attach(ctrl_port, ctrl_secret.clone());
             self.stop_protocol_watchdog_and_wait().await;
             let watchdog_mihomo = Arc::clone(&active_mihomo);
             let watchdog_profile_id = if game_only_mode {
@@ -12280,47 +14189,63 @@ mod runtime {
             } else {
                 compiled_profile_id.clone()
             };
-            let persisted_group_selections = {
-                let mut st = self.state.lock().await;
-                st.mihomo = Some(active_mihomo);
-                st.mihomo_purpose = if game_only_mode {
-                    MihomoPurpose::GameOnly
-                } else {
-                    MihomoPurpose::Daily
-                };
-                st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1).max(1);
-                st.applied_profile_id = if game_only_mode {
-                    None
-                } else {
-                    compiled_profile_id
-                };
-                st.cached_live_groups = None;
-                st.groups_revision = st.groups_revision.wrapping_add(1).max(1);
-                st.mihomo_gateway_mode = Some(effective_gateway_mode.to_string());
-                st.mihomo_ctrl_port = Some(ctrl_port);
-                st.mihomo_ctrl_secret = Some(ctrl_secret);
-                st.mihomo_group_order = rendered.group_names;
-                st.mihomo_effective_rules = rendered.effective_rules;
-                #[cfg(target_os = "linux")]
-                {
-                    st.mihomo_listener_health = measured_listener_health;
+            let (persisted_group_selections, activated_id) = match self
+                .finalize_and_publish_mihomo_activation_locked(
+                    &active_mihomo,
+                    reused_existing_child,
+                    game_only_mode,
+                    compiled_profile_id,
+                    effective_gateway_mode,
+                    ctrl_port,
+                    ctrl_secret.clone(),
+                    rendered.group_names,
+                    rendered.effective_rules,
+                    rendered.tls_fallback_enabled,
+                    rendered.tun_enabled,
+                    rendered.tun_extra_exclude_ips,
+                    rendered.rendered_game_accel_adapter,
+                    #[cfg(target_os = "linux")]
+                    measured_listener_health,
+                    installed.meta.binary_sha256,
+                    installed.meta.engine,
+                    core_ver,
+                    listen_addr_str,
+                    pre_start_crash_seq,
+                    #[cfg(test)]
+                    None,
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    let reason = e.to_string();
+                    self.unwind_failed_mihomo_activation_locked(
+                        active_mihomo,
+                        effective_gateway_mode,
+                        had_prev_config,
+                        &backup_path,
+                        &config_path,
+                        &reason,
+                    )
+                    .await;
+                    return Err(e);
                 }
-                st.active_core_binary_sha256 = Some(installed.meta.binary_sha256);
-                st.core_engine = installed.meta.engine;
-                st.core_version = Some(core_ver);
-                st.core_installed = true;
-                st.tls_fallback_enabled = rendered.tls_fallback_enabled;
-                st.mihomo_owns_tun = rendered.tun_enabled;
-                *self
-                    .last_applied_tun_excludes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    rendered.tun_enabled.then_some(rendered.tun_extra_exclude_ips);
-                st.running = !game_only_mode;
-                st.listen_addr = (!game_only_mode).then_some(listen_addr_str);
-                self.clear_pending_mihomo_recovery_keep_streak();
-                st.cfg.group_selections.clone()
             };
+
+            // ONLY remove the config backup, mark subscription reconciled, attach logs, and
+            // stop any legacy bridge strictly AFTER final publication succeeds (`R5 P1-04`)!
+            let _ = std::fs::remove_file(&backup_path);
+            self.subscriptions
+                .lock()
+                .await
+                .mark_reconciled(active_sub_fp);
+            self.log_collector.attach(ctrl_port, ctrl_secret);
+            if !rendered.uses_legacy_bridge {
+                let old_bridge = self.state.lock().await.smart_bridge.take();
+                if let Some((_, b)) = old_bridge {
+                    b.stop_and_wait().await;
+                }
+            }
             if let Some(ref pid) = watchdog_profile_id
                 && pid == subscriptions::AUTO_PROFILE_ID
                 && !auto_watchdog_candidates.is_empty()
@@ -12353,7 +14278,176 @@ mod runtime {
                     .unwrap_or_else(|e| e.into_inner()) = spawned;
             }
 
-            Ok(true)
+            Ok(Some(activated_id))
+        }
+
+        /// Shared activation finalization & publication helper used by BOTH the real
+        /// production launch/hot-reload path AND `#[cfg(test)] test_mihomo_launch_hook` so
+        /// tests directly exercise the production liveness, reused-child ownership,
+        /// GameAccel adapter freshness, watchdog, and post-publication exit checks
+        /// (`R4 P1-02`, `R5 P1-02`, `R5 P1-03`, `R5 P1-04`).
+        #[allow(clippy::too_many_arguments)]
+        async fn finalize_and_publish_mihomo_activation_locked(
+            &self,
+            active_mihomo: &Arc<mihomo_api::MihomoRuntimeHandle>,
+            reused_existing_child: bool,
+            game_only_mode: bool,
+            compiled_profile_id: Option<String>,
+            effective_gateway_mode: &str,
+            ctrl_port: u16,
+            ctrl_secret: String,
+            rendered_group_names: Vec<String>,
+            rendered_effective_rules: Vec<String>,
+            rendered_tls_fallback_enabled: bool,
+            rendered_tun_enabled: bool,
+            rendered_tun_extra_exclude_ips: Vec<String>,
+            expected_game_accel_adapter: Option<(u16, u64)>,
+            #[cfg(target_os = "linux")] measured_listener_health: Option<(bool, bool, bool)>,
+            active_core_binary_sha256: String,
+            core_engine: String,
+            core_ver: String,
+            listen_addr_str: String,
+            pre_start_crash_seq: u64,
+            #[cfg(test)] post_publish_exit_reason: Option<String>,
+        ) -> Result<(BTreeMap<String, String>, ActivatedMihomoIdentity)> {
+            // 0. If this candidate compiled a live hidden `__mh_game_accel__` loopback
+            //    adapter endpoint, verify the live GameAccelRuntime still serves that exact
+            //    `(port, adapter_instance_generation)` BEFORE publication (`R5 P1-03`, `R6 P1-02`).
+            if let Some((exp_port, exp_gen)) = expected_game_accel_adapter {
+                let live_port = self
+                    .game_accel
+                    .adapter_info()
+                    .await
+                    .map(|a| a.socks5_tcp_addr.port());
+                let live_gen = self.game_accel.adapter_instance_generation();
+                if live_port != Some(exp_port) || live_gen != exp_gen {
+                    bail!(
+                        "GameAccel loopback adapter changed or stopped before Mihomo publication (expected port={exp_port} gen={exp_gen}, live={live_port:?} gen={live_gen})"
+                    );
+                }
+            }
+
+            // 1. Validate actual child liveness, reused-handle ownership, and lock-free
+            //    GameAccel adapter instance generation IMMEDIATELY BEFORE publishing while
+            //    holding `self.state` (`R4 P1-02`, `R5 P1-02`, `R5 P1-03`, `R6 P1-02`).
+            let (persisted_group_selections, activated_identity) = {
+                let mut st = self.state.lock().await;
+                if let Err(reason) = active_mihomo.check_liveness_for_activation() {
+                    drop(st);
+                    self.handle_unexpected_mihomo_exit(active_mihomo, reason.clone(), true)
+                        .await;
+                    bail!("managed Mihomo core exited or stopped before activation publication: {reason}");
+                }
+                if reused_existing_child
+                    && !st
+                        .mihomo
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, active_mihomo))
+                {
+                    let detail = st.last_error.clone().unwrap_or_else(|| {
+                        "reused Mihomo handle was evicted during hot reload".to_string()
+                    });
+                    bail!(
+                        "managed Mihomo core was evicted during hot reload before publication: {detail}"
+                    );
+                }
+                if let Some((exp_port, exp_gen)) = expected_game_accel_adapter {
+                    let live_gen = self.game_accel.adapter_instance_generation();
+                    if live_gen != exp_gen {
+                        bail!(
+                            "GameAccel loopback adapter generation changed before Mihomo publication (expected port={exp_port} gen={exp_gen}, live gen={live_gen})"
+                        );
+                    }
+                }
+                st.mihomo = Some(Arc::clone(active_mihomo));
+                self.mihomo_published
+                    .store(true, std::sync::atomic::Ordering::Release);
+                st.mihomo_purpose = if game_only_mode {
+                    MihomoPurpose::GameOnly
+                } else {
+                    MihomoPurpose::Daily
+                };
+                st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1).max(1);
+                let activated_identity = ActivatedMihomoIdentity {
+                    handle: Arc::clone(active_mihomo),
+                    core_gen: st.mihomo_core_gen,
+                    purpose: st.mihomo_purpose,
+                };
+                st.applied_profile_id = if game_only_mode {
+                    None
+                } else {
+                    compiled_profile_id
+                };
+                st.cached_live_groups = None;
+                st.groups_revision = st.groups_revision.wrapping_add(1).max(1);
+                st.mihomo_gateway_mode = Some(effective_gateway_mode.to_string());
+                st.mihomo_ctrl_port = Some(ctrl_port);
+                st.mihomo_ctrl_secret = Some(ctrl_secret);
+                st.mihomo_group_order = rendered_group_names;
+                st.mihomo_effective_rules = rendered_effective_rules;
+                #[cfg(target_os = "linux")]
+                {
+                    st.mihomo_listener_health = measured_listener_health;
+                }
+                st.active_core_binary_sha256 = Some(active_core_binary_sha256);
+                st.core_engine = core_engine;
+                st.core_version = Some(core_ver);
+                st.core_installed = true;
+                st.tls_fallback_enabled = rendered_tls_fallback_enabled;
+                st.mihomo_owns_tun = rendered_tun_enabled;
+                *self
+                    .last_applied_tun_excludes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    rendered_tun_enabled.then_some(rendered_tun_extra_exclude_ips);
+                st.running = !game_only_mode;
+                self.daily_listener_published
+                    .store(!game_only_mode, std::sync::atomic::Ordering::Release);
+                st.listen_addr = (!game_only_mode).then_some(listen_addr_str);
+                if active_mihomo.check_liveness_for_activation().is_ok() {
+                    self.clear_pending_mihomo_recovery_if_seq_keep_streak(pre_start_crash_seq);
+                }
+                (st.cfg.group_selections.clone(), activated_identity)
+            };
+
+            #[cfg(test)]
+            if let Some(reason) = post_publish_exit_reason {
+                active_mihomo.test_mark_exited(&reason, false);
+            }
+
+            // 2. Attach proactive exit watchdog AFTER publishing `st.mihomo` so `Arc::ptr_eq`
+            //    matches immediately, and propagate any micro-window exit or stopped handle
+            //    as an activation error so callers NEVER commit config or `ok: true`
+            //    idempotency after a dead start (`P1-03`, `R4 P1-02`, `R5 P1-02`).
+            self.attach_mihomo_watchdog(active_mihomo);
+            if let Err(reason) = active_mihomo.check_liveness_for_activation() {
+                self.handle_unexpected_mihomo_exit(active_mihomo, reason.clone(), true)
+                    .await;
+                bail!("managed Mihomo core exited immediately after activation: {reason}");
+            }
+            {
+                let st = self.state.lock().await;
+                if !st
+                    .mihomo
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, active_mihomo))
+                    || st.mihomo_core_gen != activated_identity.core_gen
+                    || st.mihomo_purpose != activated_identity.purpose
+                {
+                    let detail = st
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "exited immediately after activation".to_string());
+                    bail!("managed Mihomo core exited immediately after activation: {detail}");
+                }
+                if let Err(reason) = active_mihomo.check_liveness_for_activation() {
+                    drop(st);
+                    self.handle_unexpected_mihomo_exit(active_mihomo, reason.clone(), true)
+                        .await;
+                    bail!("managed Mihomo core exited immediately after activation: {reason}");
+                }
+            }
+            Ok((persisted_group_selections, activated_identity))
         }
 
         async fn build_server_gateway_status(&self) -> ClientMsg {
@@ -12453,7 +14547,13 @@ mod runtime {
         }
 
         async fn persist_gateway_config(&self, gw: &GatewayRuntimeConfig) {
-            if let Err(e) = gw.advanced.save_atomic_0600(&self.vpn_data_dir) {
+            let unresolved = self.state.lock().await.advanced_settings_unresolved;
+            if unresolved {
+                tracing::warn!(
+                    dir = %self.vpn_data_dir.display(),
+                    "vpn: skipping vpn-runtime-settings.json overwrite while startup advanced settings remain unresolved (R6 P1-07)"
+                );
+            } else if let Err(e) = gw.advanced.save_atomic_0600(&self.vpn_data_dir) {
                 tracing::warn!(%e, "vpn: failed to persist advanced runtime settings");
             }
             let Some((path, lock)) = &self.config_persist else {
@@ -12498,6 +14598,53 @@ mod runtime {
     fn is_global_override_id(raw: &str) -> bool {
         raw.trim()
             .eq_ignore_ascii_case(profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID)
+    }
+
+    /// Compute a stable fingerprint of the active TUN DNS ownership and policy (`None` when TUN
+    /// is disabled) so hot-reloading between incompatible DNS policies (`Daily Fake-IP` <->
+    /// `GameOnly redir-host`, active Game Boost preset domain changes, or fake-ip-filter changes)
+    /// flushes stale Windows OS DNS cache entries (`P1-08`).
+    pub(crate) fn compute_tun_dns_policy_fingerprint(
+        rendered: &mihomo_config::MihomoRenderedConfig,
+    ) -> Option<String> {
+        if !rendered.tun_enabled {
+            return None;
+        }
+        let mut dns_section = String::new();
+        let mut in_dns_or_hosts = false;
+        for line in rendered.yaml.lines() {
+            if !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && !line.trim().is_empty()
+                && !line.trim_start().starts_with('#')
+            {
+                let trimmed = line.trim_start();
+                in_dns_or_hosts = trimmed.starts_with("dns:") || trimmed.starts_with("hosts:");
+            }
+            if in_dns_or_hosts {
+                dns_section.push_str(line);
+                dns_section.push('\n');
+            }
+        }
+        use sha2::Digest as _;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(if rendered.game_only_mode {
+            b"game_only\0" as &[u8]
+        } else {
+            b"daily\0" as &[u8]
+        });
+        hasher.update(dns_section.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Some(format!(
+            "{}:{}",
+            if rendered.game_only_mode { "game_only" } else { "daily" },
+            hex
+        ))
     }
 
     /// Returns `true` ONLY when `next` differs from `prev` solely in host/system-proxy
@@ -14265,6 +16412,11 @@ mod runtime {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_sample_topology() -> VpnTopologyPayload {
+        tests::sample_topology()
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
         use meshharbor_remote_control::models::{
@@ -14274,7 +16426,7 @@ mod runtime {
         #[cfg(feature = "vpn-ingress")]
         use meshharbor_remote_control::models::{VpnNodeAuthEntry, VpnNodeSecretConfig};
 
-        fn sample_topology() -> VpnTopologyPayload {
+        pub(super) fn sample_topology() -> VpnTopologyPayload {
             VpnTopologyPayload {
                 tenant_id: "tid1".into(),
                 user_id: "uid1".into(),
@@ -22108,6 +24260,7 @@ prepend-rules:
                 uses_legacy_bridge: false,
                 game_only_mode: false,
                 hidden_game_accel_emitted: false,
+                rendered_game_accel_adapter: None,
                 unresolved_pinned_game_target: None,
                 tun_enabled: false,
                 tun_extra_exclude_ips: vec![],
@@ -22644,8 +24797,2021 @@ prepend-rules:
 
             mgr.shutdown().await;
         }
+
+        #[tokio::test]
+        async fn boot_and_topology_restore_triggers_standalone_game_only_sync_when_daily_vpn_off()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let vpn_dir = dir.path().join("vpn");
+            std::fs::create_dir_all(&vpn_dir).unwrap();
+
+            // Persist enabled standalone Dota 2 Game Boost BEFORE daemon startup (simulating reboot).
+            let gb = meshharbor_node_core::vpn_policy::GameBoostConfig {
+                enabled: true,
+                standalone_without_vpn: true,
+                active_preset_id: "dota2".into(),
+                fec_policy: "rs_parity".into(),
+                rs_k: 4,
+                rs_r: 2,
+                ..Default::default()
+            }
+            .normalize();
+            game_boost::save_game_boost_atomic(&vpn_dir, &gb).unwrap();
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.machine_id = "pc-boot-gb-01".into();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".to_string();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path, write_lock)));
+
+            // 1. Boot auto-restore MUST invoke `sync_mihomo_for_game_boost_change()` when Daily VPN is OFF.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while mgr.test_game_boost_mihomo_sync_calls() == 0
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(
+                mgr.test_game_boost_mihomo_sync_calls() >= 1,
+                "boot auto-restore must invoke sync_mihomo_for_game_boost_change() when Daily VPN is OFF"
+            );
+
+            // 2. Subsequent `handle_topology` when Daily VPN is OFF MUST reconcile GameAccelRuntime
+            //    AND invoke `sync_mihomo_for_game_boost_change()` so GameOnly TUN starts once nodes arrive!
+            let before_topo = mgr.test_game_boost_mihomo_sync_calls();
+            let mut topo = sample_topology();
+            topo.user_vpn_token = hex::encode([0x5Au8; 32]);
+            topo.credential_rev = 3;
+            mgr.handle_topology(topo.clone()).await.unwrap();
+            assert_eq!(
+                mgr.test_game_boost_mihomo_sync_calls(),
+                before_topo + 1,
+                "handle_topology must invoke sync_mihomo_for_game_boost_change() when Daily VPN is OFF"
+            );
+            assert!(
+                mgr.game_accel().adapter_info().await.is_some(),
+                "GameAccelRuntime loopback adapter must be active after topology update"
+            );
+
+            // 3. When Daily VPN IS ON, `handle_topology` already reconciles via `handle_topology_inner_locked`
+            //    and MUST NOT double-invoke `sync_mihomo_for_game_boost_change()`.
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "tun".into();
+            }
+            let before_daily_topo = mgr.test_game_boost_mihomo_sync_calls();
+            topo.scope_rev = topo.scope_rev.saturating_add(1);
+            mgr.handle_topology(topo).await.unwrap();
+            assert_eq!(
+                mgr.test_game_boost_mihomo_sync_calls(),
+                before_daily_topo,
+                "handle_topology must not double-trigger sync_mihomo_for_game_boost_change() when Daily VPN is ON"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn game_only_and_coexistence_mode_selector_and_tun_ownership_cleanup_invariants() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            // Spin up a loopback mock Mihomo controller that records every HTTP request path/method.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ctrl_port = listener.local_addr().unwrap().port();
+            let recorded_reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let rec_clone = Arc::clone(&recorded_reqs);
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rec = Arc::clone(&rec_clone);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        if let Ok(n) = sock.read(&mut buf).await
+                            && n > 0
+                        {
+                            let req_line = String::from_utf8_lossy(&buf[..n])
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .to_string();
+                            rec.lock().unwrap().push(req_line);
+                        }
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let vpn_dir = dir.path().join("vpn");
+            std::fs::create_dir_all(&vpn_dir).unwrap();
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            cfg.vpn_listen_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+            mgr.handle_topology(sample_topology()).await.unwrap();
+
+            // 1. Matrix (Daily OFF + GameBoost ON -> MihomoPurpose::GameOnly):
+            //    - `local_set_mode("direct")` MUST persist `route_mode` WITHOUT sending PATCH /configs!
+            //    - `select_group_member_core` MUST NOT send PUT /proxies/{group} to GameOnly (404)!
+            let gb_on = meshharbor_node_core::vpn_policy::GameBoostConfig {
+                enabled: true,
+                standalone_without_vpn: true,
+                active_preset_id: "dota2".into(),
+                ..Default::default()
+            }
+            .normalize();
+            game_boost::save_game_boost_atomic(&vpn_dir, &gb_on).unwrap();
+            let fake_go_handle = Arc::new(mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                ctrl_port, None,
+            ));
+            fake_go_handle.set_owns_tun(true);
+            {
+                let mut st = mgr.state.lock().await;
+                st.mihomo = Some(Arc::clone(&fake_go_handle));
+                st.mihomo_purpose = MihomoPurpose::GameOnly;
+                st.mihomo_owns_tun = true;
+                st.running = false;
+            }
+            *mgr.last_applied_tun_excludes.lock().unwrap() = Some(vec!["203.0.113.1/32".into()]);
+
+            let mode_res = mgr.local_set_mode("direct").await.unwrap();
+            assert!(mode_res.ok);
+            assert!(!mode_res.applied, "GameOnly must not apply Daily route_mode live");
+            assert_eq!(mgr.local_status().await.route_mode, "direct");
+            assert!(
+                recorded_reqs.lock().unwrap().is_empty(),
+                "local_set_mode MUST NOT PATCH /configs on GameOnly Mihomo: {:?}",
+                *recorded_reqs.lock().unwrap()
+            );
+
+            let (sel_member, sel_applied) = mgr
+                .select_group_member_core(GROUP_NODE_SELECT, "HK-BGP-01")
+                .await
+                .unwrap();
+            assert_eq!(sel_member, "📍 HK-BGP-01");
+            assert!(!sel_applied);
+            assert!(
+                recorded_reqs.lock().unwrap().is_empty(),
+                "select_group_member_core MUST NOT PUT /proxies on GameOnly Mihomo: {:?}",
+                *recorded_reqs.lock().unwrap()
+            );
+
+            // 2. Unexpected exit / clear_mihomo_handle_if_current MUST reset `mihomo_owns_tun`
+            //    and `last_applied_tun_excludes` cleanly (`P1-3`)!
+            mgr.clear_mihomo_handle_if_current(&fake_go_handle).await;
+            {
+                let st = mgr.state.lock().await;
+                assert!(!st.mihomo_owns_tun, "clear_mihomo_handle_if_current must reset mihomo_owns_tun");
+                assert_eq!(st.mihomo_purpose, MihomoPurpose::Off);
+            }
+            assert!(
+                mgr.last_applied_tun_excludes.lock().unwrap().is_none(),
+                "clear_mihomo_handle_if_current must clear last_applied_tun_excludes"
+            );
+
+            // Also verify `handle_unexpected_mihomo_exit` resets both fields cleanly!
+            let fake_crash = Arc::new(mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                ctrl_port, None,
+            ));
+            {
+                let mut st = mgr.state.lock().await;
+                st.mihomo = Some(Arc::clone(&fake_crash));
+                st.mihomo_purpose = MihomoPurpose::GameOnly;
+                st.mihomo_owns_tun = true;
+            }
+            *mgr.last_applied_tun_excludes.lock().unwrap() = Some(vec!["203.0.113.2/32".into()]);
+            mgr.handle_unexpected_mihomo_exit(&fake_crash, "simulated exit".into(), false)
+                .await;
+            {
+                let st = mgr.state.lock().await;
+                assert!(!st.mihomo_owns_tun, "handle_unexpected_mihomo_exit must reset mihomo_owns_tun");
+            }
+            assert!(
+                mgr.last_applied_tun_excludes.lock().unwrap().is_none(),
+                "handle_unexpected_mihomo_exit must clear last_applied_tun_excludes"
+            );
+
+            // 3. Matrix (Daily ON + GameBoost ON -> coexistence):
+            //    `local_set_mode("global")` MUST recompile via `reconcile_gateway_locked` instead
+            //    of sending raw `PATCH /configs {"mode":"global"}` (which would bypass game rules!).
+            let fake_daily = Arc::new(mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                ctrl_port, None,
+            ));
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.route_mode = "rule".into();
+                st.mihomo = Some(Arc::clone(&fake_daily));
+                st.mihomo_purpose = MihomoPurpose::Daily;
+                st.running = true;
+            }
+            mgr.test_reset_reconcile_counters();
+            recorded_reqs.lock().unwrap().clear();
+            let coex_res = mgr.local_set_mode("global").await.unwrap();
+            assert!(
+                coex_res.ok && coex_res.applied,
+                "Daily + GameBoost coexistence mode switch should succeed cleanly: {:?}",
+                coex_res
+            );
+            assert_eq!(mgr.local_status().await.route_mode, "global");
+            assert_eq!(
+                mgr.test_reconcile_gateway_locked_calls(),
+                1,
+                "Daily + GameBoost coexistence must recompile via reconcile_gateway_locked"
+            );
+            assert!(
+                !recorded_reqs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.starts_with("PATCH /configs")),
+                "Daily + GameBoost coexistence must NOT raw-PATCH /configs mode: {:?}",
+                *recorded_reqs.lock().unwrap()
+            );
+
+            // 3b. Coexistence failure recovery (`P1-06`): when the new mode activation fails,
+            //     `local_set_mode` MUST restore `route_mode` AND re-reconcile the previous working
+            //     gateway so VPN is never left disconnected!
+            let fake_daily_rb = Arc::new(
+                mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(ctrl_port, None),
+            );
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.route_mode = "rule".into();
+                st.mihomo = Some(Arc::clone(&fake_daily_rb));
+                st.mihomo_purpose = MihomoPurpose::Daily;
+                st.running = true;
+            }
+            mgr.test_reset_reconcile_counters();
+            mgr.test_push_force_reconcile_error("simulated coexistence mode failure".into());
+            let rb_res = mgr.local_set_mode("direct").await.unwrap();
+            assert!(!rb_res.ok && !rb_res.applied);
+            assert!(
+                rb_res
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("simulated coexistence mode failure"))
+            );
+            assert_eq!(
+                mgr.test_reconcile_gateway_locked_calls(),
+                2,
+                "coexistence failure must invoke reconcile_gateway_locked a second time to restore previous working gateway"
+            );
+            assert_eq!(mgr.local_status().await.route_mode, "rule");
+            assert!(
+                mgr.local_status().await.running,
+                "previous working gateway must be restored live after failed coexistence mode switch"
+            );
+
+            // 4. Matrix (Daily ON + GameBoost OFF): fast-path PATCH /configs stays intact!
+            let mut gb_off = gb_on.clone();
+            gb_off.enabled = false;
+            game_boost::save_game_boost_atomic(&vpn_dir, &gb_off).unwrap();
+            let fake_daily_only = Arc::new(
+                mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(ctrl_port, None),
+            );
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.mihomo = Some(Arc::clone(&fake_daily_only));
+                st.mihomo_purpose = MihomoPurpose::Daily;
+                st.running = true;
+            }
+            mgr.test_reset_reconcile_counters();
+            recorded_reqs.lock().unwrap().clear();
+            let fast_res = mgr.local_set_mode("direct").await.unwrap();
+            assert!(fast_res.ok && fast_res.applied);
+            assert_eq!(mgr.test_reconcile_gateway_locked_calls(), 0);
+            assert!(
+                recorded_reqs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.starts_with("PATCH /configs")),
+                "Daily-only mode must preserve zero-reload PATCH /configs fast path"
+            );
+
+            // 5. Staged DNS filter persistence failure (`P1-05`) rolls back in-memory state cleanly!
+            let prev_filters = vec!["+.keep-me.internal".to_string()];
+            let _ = mgr
+                .set_dns_fake_ip_filter_staged(Some(prev_filters.clone()))
+                .await
+                .unwrap();
+            // Plant a directory over `AdvancedVpnSettings::config_path` so atomic persist fails cross-platform.
+            let adv_path = runtime_settings::AdvancedVpnSettings::config_path(&vpn_dir);
+            let _ = std::fs::remove_file(&adv_path);
+            std::fs::create_dir_all(&adv_path).unwrap();
+            let persist_err = mgr
+                .set_dns_fake_ip_filter_staged(Some(vec!["+.should-not-stick.com".into()]))
+                .await;
+            assert!(
+                persist_err.is_err(),
+                "staged DNS filter update must propagate persistence error"
+            );
+            assert_eq!(
+                mgr.local_status().await.dns_fake_ip_filter,
+                Some(prev_filters),
+                "failed staged DNS persistence must restore previous in-memory dns_fake_ip_filter"
+            );
+            std::fs::remove_dir_all(&adv_path).unwrap();
+
+            // 6. GameOnly pending-refresh recovery (`P1-07`) retries EVEN WHEN existing GameOnly
+            //    child is retained, and schedules a bounded follow-up retry after a failed attempt!
+            game_boost::save_game_boost_atomic(&vpn_dir, &gb_on).unwrap();
+            mgr.reconcile_game_accel_from_disk().await;
+            // Install a valid cached-core metadata + stub binary so `inspect_cached_core`
+            // returns `Some(...)` and `wants_standalone_game_only_mihomo()` is genuinely `true`.
+            let fake_cores_dir = vpn_dir.join("cores");
+            std::fs::create_dir_all(&fake_cores_dir).unwrap();
+            let fake_bin_name = if cfg!(windows) {
+                "mihomo-itachi-test.exe"
+            } else {
+                "mihomo-itachi-test"
+            };
+            let fake_bin = fake_cores_dir.join(fake_bin_name);
+            let stub_bytes = b"stub-core-bytes";
+            std::fs::write(&fake_bin, stub_bytes).unwrap();
+            let stub_sha = {
+                use sha2::Digest as _;
+                let mut h = sha2::Sha256::new();
+                h.update(stub_bytes);
+                hex::encode(h.finalize())
+            };
+            let fake_meta = mihomo_core::InstalledCoreMeta {
+                engine: "mihomo-itachi".into(),
+                edition: "itachi-tls-fallback".into(),
+                version: "v1.19.32-test".into(),
+                platform: mihomo_core::platform_token().unwrap().into(),
+                binary_filename: fake_bin_name.into(),
+                binary_sha256: stub_sha,
+                installed_at_ms: 0,
+            };
+            std::fs::write(
+                mihomo_core::core_meta_path(&vpn_dir),
+                serde_json::to_vec_pretty(&fake_meta).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                mgr.test_wants_standalone_game_only_mihomo().await,
+                "cached core + enabled GameBoost + live adapter must make wants_standalone_game_only_mihomo() true"
+            );
+            let fake_retained_go = Arc::new(
+                mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(ctrl_port, None),
+            );
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = false;
+                st.cfg.gateway_mode = "off".into();
+                st.running = false;
+                st.mihomo = Some(Arc::clone(&fake_retained_go));
+                st.mihomo_purpose = MihomoPurpose::GameOnly;
+                st.mihomo_owns_tun = true;
+            }
+            {
+                let mut rec = mgr.mihomo_recovery.lock().unwrap();
+                rec.cooldown = Duration::from_millis(20);
+                rec.max_cooldown = Duration::from_millis(60);
+                rec.last_attempt_at = None;
+                rec.consecutive_crashes = 0;
+                rec.refresh_pending = false;
+                rec.pending_recovery_at = None;
+            }
+            mgr.test_reset_reconcile_counters();
+            // First retry fails -> schedules second retry -> second retry genuinely succeeds (`Ok(())`),
+            // clearing `refresh_pending` and marking `apply_state == "applied"` WITHOUT exhausting
+            // `MIHOMO_MAX_AUTO_RECOVERY_ATTEMPTS` AND WITHOUT prematurely zeroing `consecutive_crashes` (`P1-06`, `P1-07`)!
+            mgr.test_push_force_reconcile_error("transient game-only refresh error".into());
+            mgr.test_push_force_reconcile_ok();
+            mgr.record_pending_mihomo_refresh_recovery(Some("pre-activation refresh failed"));
+            mgr.maybe_trigger_pending_mihomo_recovery();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if mgr.test_reconcile_gateway_locked_calls() >= 2 {
+                    let rec = mgr.mihomo_recovery.lock().unwrap();
+                    if !rec.in_flight && !rec.refresh_pending {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert_eq!(
+                mgr.test_reconcile_gateway_locked_calls(),
+                2,
+                "retained GameOnly child with refresh_pending MUST retry once after transient failure and stop upon success"
+            );
+            {
+                let rec = mgr.mihomo_recovery.lock().unwrap();
+                assert!(
+                    !rec.refresh_pending,
+                    "refresh_pending must clear after recovery succeeds"
+                );
+                assert!(
+                    rec.consecutive_crashes > 0
+                        && rec.consecutive_crashes < MIHOMO_MAX_AUTO_RECOVERY_ATTEMPTS,
+                    "recovery completion must keep consecutive_crashes until healthy window elapses (got {})",
+                    rec.consecutive_crashes
+                );
+            }
+            {
+                let st = mgr.state.lock().await;
+                assert_eq!(st.apply_state, "applied");
+                assert!(st.apply_error.is_none());
+            }
+
+            // 6b. P1-06 crash-fencing: a newer crash recorded during post-publish recovery
+            //     completion MUST NOT be erased by the outer `Ok(())` branch and MUST NOT
+            //     overwrite `apply_state` to `"applied"`!
+            {
+                let mut rec = mgr.mihomo_recovery.lock().unwrap();
+                rec.last_attempt_at = None;
+                rec.consecutive_crashes = 0;
+                rec.refresh_pending = false;
+                rec.pending_recovery_at = None;
+            }
+            {
+                let mut st = mgr.state.lock().await;
+                st.apply_state = "failed".to_string();
+                st.last_error = Some("prior crash".to_string());
+                st.mihomo = None;
+            }
+            mgr.test_reset_reconcile_counters();
+            // Attempt 1 succeeds at inner activation but crashes during post-publish cleanup;
+            // fenced completion MUST preserve that newer crash so attempt 2 runs automatically!
+            mgr.test_set_post_reconcile_crash_once(Some("post-publish child crash".into()));
+            mgr.test_push_force_reconcile_ok();
+            mgr.test_push_force_reconcile_ok();
+            mgr.record_pending_mihomo_recovery(Some("initial crash"));
+            mgr.maybe_trigger_pending_mihomo_recovery();
+
+            let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline2 {
+                if mgr.test_reconcile_gateway_locked_calls() >= 2 {
+                    let rec = mgr.mihomo_recovery.lock().unwrap();
+                    if !rec.in_flight && rec.pending_recovery_at.is_none() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert_eq!(
+                mgr.test_reconcile_gateway_locked_calls(),
+                2,
+                "newer crash during recovery completion MUST trigger follow-up recovery instead of being erased (P1-06)"
+            );
+            assert!(
+                mgr.mihomo_recovery.lock().unwrap().consecutive_crashes >= 2,
+                "crash streak must preserve both initial and post-publish crash"
+            );
+
+            // 7. TUN DNS policy fingerprint (`P1-08`): Daily Fake-IP vs GameOnly(dota2) vs
+            //    GameOnly(cs2) vs non-TUN Proxy produce distinct fingerprints!
+            let topo_snap = mgr.state.lock().await.topology.clone().unwrap();
+            let mk_input = |gw_mode: &'static str| mihomo_config::MihomoConfigInput {
+                gateway_mode: gw_mode,
+                route_mode: "rule",
+                listen_port: 7890,
+                redir_port: 7892,
+                tproxy_port: 7893,
+                dns_port: 1053,
+                routing_mark: None,
+                allow_lan: false,
+                ipv6_policy: "disable",
+                cn_bypass: true,
+                adblock_enabled: false,
+                template_preset: "balanced",
+                custom_rules: &[],
+                topology: Some(&topo_snap),
+                subscription_profile: None,
+                template: None,
+                bridge_port: 19080,
+                bridge_secret: "bridge-secret",
+                ctrl_port: 19081,
+                ctrl_secret: "ctrl-secret",
+                extra_exclude_ips: &[],
+            };
+            let tun_input = mk_input("tun");
+            let proxy_input = mk_input("proxy");
+            let daily_tun_rendered = mihomo_config::render_mihomo_config(&tun_input);
+            let daily_proxy_rendered = mihomo_config::render_mihomo_config(&proxy_input);
+
+            let mut tuning_dota = mihomo_config::GameBoostMihomoTuning {
+                enabled: true,
+                game_only_mode: true,
+                game_domains: vec!["dota2.com".into(), "steampowered.com".into()],
+                processes: vec!["dota2.exe".into()],
+                ..Default::default()
+            };
+            let go_dota_rendered = mihomo_config::render_mihomo_config_with_game_boost(
+                &tun_input,
+                None,
+                None,
+                None,
+                Some(&tuning_dota),
+            );
+            tuning_dota.game_domains = vec!["counter-strike.net".into(), "steampowered.com".into()];
+            tuning_dota.processes = vec!["cs2.exe".into()];
+            let go_cs2_rendered = mihomo_config::render_mihomo_config_with_game_boost(
+                &tun_input,
+                None,
+                None,
+                None,
+                Some(&tuning_dota),
+            );
+
+            let fp_daily = compute_tun_dns_policy_fingerprint(&daily_tun_rendered);
+            let fp_proxy = compute_tun_dns_policy_fingerprint(&daily_proxy_rendered);
+            let fp_dota = compute_tun_dns_policy_fingerprint(&go_dota_rendered);
+            let fp_cs2 = compute_tun_dns_policy_fingerprint(&go_cs2_rendered);
+            assert!(fp_proxy.is_none());
+            assert!(fp_daily.is_some());
+            assert!(fp_dota.is_some());
+            assert!(fp_cs2.is_some());
+            assert_ne!(fp_daily, fp_dota, "Daily TUN and GameOnly DNS policies must differ");
+            assert_ne!(fp_dota, fp_cs2, "GameOnly preset changes must yield distinct DNS fingerprints");
+
+            srv.abort();
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn production_game_only_compile_preserves_global_split_dns_and_real_recovery_fences_crashes_and_post_publish_exits()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let vpn_dir = dir.path().join("vpn");
+            std::fs::create_dir_all(&vpn_dir).unwrap();
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.machine_id = "pc-r3-game-only-real".into();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+
+            // Seed topology with genuine `mhgame1` endpoints so GameAccelRuntime binds
+            // a live loopback SOCKS5-UDP adapter.
+            let mut topo_payload = sample_topology();
+            topo_payload.user_vpn_token = hex::encode([0x5Au8; 32]);
+            topo_payload.credential_rev = 3;
+            mgr.handle_topology(topo_payload).await.unwrap();
+            let topo = mgr.state.lock().await.topology.clone().unwrap();
+
+            let gb_on = meshharbor_node_core::vpn_policy::GameBoostConfig {
+                enabled: true,
+                standalone_without_vpn: true,
+                active_preset_id: "dota2".into(),
+                ..Default::default()
+            };
+            game_boost::save_game_boost_atomic(&vpn_dir, &gb_on).unwrap();
+            mgr.reconcile_game_accel_from_disk().await;
+
+            // 1. P1-01: Persist corporate split-DNS & private `hosts:` in `__global__.override.yaml`
+            //    (before installing the non-executable stub core file) and verify PRODUCTION
+            //    `compile_mihomo_candidate_for_state_ex(..., game_only_mode=true)` loads and
+            //    preserves them in the rendered GameOnly YAML!
+            let corp_ov = "\
+hosts:
+  db.corp.internal: 10.20.30.40
+dns:
+  use-hosts: true
+  nameserver-policy:
+    '+.corp.internal': '10.0.0.53'
+";
+            let rg = mgr.lock_reconcile().await;
+            let ov_res = mgr
+                .stage_global_override_yaml_locked(&rg, corp_ov.into())
+                .await
+                .unwrap();
+            assert!(ov_res.ok, "seed global split-DNS override failed: {:?}", ov_res.error);
+            drop(rg);
+
+            // Install valid cached core metadata + stub binary so `try_reconcile_mihomo_locked`
+            // runs through its real production path up to the launch hook.
+            let fake_cores_dir = vpn_dir.join("cores");
+            std::fs::create_dir_all(&fake_cores_dir).unwrap();
+            let fake_bin_name = if cfg!(windows) {
+                "mihomo-itachi-test.exe"
+            } else {
+                "mihomo-itachi-test"
+            };
+            let fake_bin = fake_cores_dir.join(fake_bin_name);
+            let stub_bytes = b"stub-core-bytes-r3";
+            std::fs::write(&fake_bin, stub_bytes).unwrap();
+            let stub_sha = {
+                use sha2::Digest as _;
+                let mut h = sha2::Sha256::new();
+                h.update(stub_bytes);
+                hex::encode(h.finalize())
+            };
+            let fake_meta = mihomo_core::InstalledCoreMeta {
+                engine: "mihomo-itachi".into(),
+                edition: "itachi-tls-fallback".into(),
+                version: "v1.19.32-test".into(),
+                platform: mihomo_core::platform_token().unwrap().into(),
+                binary_filename: fake_bin_name.into(),
+                binary_sha256: stub_sha,
+                installed_at_ms: 0,
+            };
+            std::fs::write(
+                mihomo_core::core_meta_path(&vpn_dir),
+                serde_json::to_vec_pretty(&fake_meta).unwrap(),
+            )
+            .unwrap();
+
+            let cfg_snap = mgr.state.lock().await.cfg.clone();
+            let (compiled, _, _) = mgr
+                .compile_mihomo_candidate_for_state_ex(
+                    &cfg_snap,
+                    Some(&topo),
+                    None,
+                    0,
+                    "",
+                    19081,
+                    "secret",
+                    true,
+                    false,
+                )
+                .await
+                .expect("production GameOnly compile must succeed");
+            assert!(compiled.game_only_mode);
+            assert!(
+                compiled.yaml.contains("db.corp.internal")
+                    && compiled.yaml.contains("10.20.30.40"),
+                "production GameOnly compile must preserve global `hosts:` (P1-01):\n{}",
+                compiled.yaml
+            );
+            assert!(
+                compiled.yaml.contains("+.corp.internal")
+                    && compiled.yaml.contains("10.0.0.53"),
+                "production GameOnly compile must preserve global split-DNS `nameserver-policy` (P1-01):\n{}",
+                compiled.yaml
+            );
+            assert!(
+                compiled.yaml.contains("https://223.5.5.5/dns-query"),
+                "production GameOnly compile must still pin active game domains to IP-DoH"
+            );
+
+            // 2. P1-02 (real inner reconcile path, closing stub-core test gap):
+            //    Run REAL `reconcile_gateway_locked` -> `reconcile_gateway_inner_locked` ->
+            //    `try_reconcile_mihomo_locked` via `test_mihomo_launch_hook`.
+            //    Attempt 1 publishes a GameOnly handle AND records a concurrent newer crash
+            //    before `reconcile_gateway_inner_locked` finishes; the GameOnly branch MUST
+            //    preserve BOTH `consecutive_crashes` AND the newer crash so Attempt 2 runs!
+            let launch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let launch_calls_hook = Arc::clone(&launch_calls);
+            mgr.test_set_mihomo_launch_hook(Some(Arc::new(move |game_only, _rendered| {
+                assert!(game_only, "expected GameOnly mode in real recovery test");
+                let n = launch_calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let handle = Arc::new(
+                    mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(
+                        19900 + n as u16,
+                    ),
+                );
+                Ok(TestMihomoLaunchPlan {
+                    handle,
+                    reused_existing_child: false,
+                    pre_publish_exit_reason: None,
+                    post_publish_exit_reason: None,
+                    post_publish_record_crash: None,
+                })
+            })));
+            // Inject a real `handle_unexpected_mihomo_exit` immediately after `try_reconcile_mihomo_locked`
+            // returns `Ok(true)` and BEFORE `reconcile_gateway_inner_locked` runs its completion block (`P1-02`)!
+            mgr.test_set_post_reconcile_crash_once(Some(
+                "concurrent newer crash during GameOnly reconcile".into(),
+            ));
+            {
+                let mut rec = mgr.mihomo_recovery.lock().unwrap();
+                rec.cooldown = Duration::from_millis(20);
+                rec.max_cooldown = Duration::from_millis(60);
+                rec.last_attempt_at = None;
+                rec.consecutive_crashes = 0;
+                rec.refresh_pending = false;
+                rec.pending_recovery_at = None;
+            }
+            mgr.record_pending_mihomo_recovery(Some("initial GameOnly crash"));
+            mgr.maybe_trigger_pending_mihomo_recovery();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < deadline {
+                if launch_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                    let rec = mgr.mihomo_recovery.lock().unwrap();
+                    if !rec.in_flight && rec.pending_recovery_at.is_none() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert_eq!(
+                launch_calls.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "real GameOnly reconcile_gateway_inner_locked MUST NOT erase a newer concurrent crash (P1-02)"
+            );
+            {
+                let rec = mgr.mihomo_recovery.lock().unwrap();
+                assert!(
+                    rec.consecutive_crashes >= 2,
+                    "real GameOnly recovery must preserve consecutive_crashes streak (got {})",
+                    rec.consecutive_crashes
+                );
+            }
+            assert_eq!(mgr.state.lock().await.mihomo_purpose, MihomoPurpose::GameOnly);
+
+            // 2b. R4 P1-01: Concurrent eviction while a recovery worker already observed a live
+            //     replacement handle must NOT wipe the newer crash deadline when early-returning.
+            {
+                let stale_seq = mgr.mihomo_recovery.lock().unwrap().crash_seq;
+                let cur_live = mgr.state.lock().await.mihomo.clone().unwrap();
+                mgr.handle_unexpected_mihomo_exit(
+                    &cur_live,
+                    "concurrent eviction after recovery snapshot".into(),
+                    true,
+                )
+                .await;
+                let newer_seq = mgr.mihomo_recovery.lock().unwrap().crash_seq;
+                assert!(newer_seq > stale_seq);
+                // Simulating the fenced early-return clear with stale_seq must preserve the newer crash!
+                mgr.clear_pending_mihomo_recovery_if_seq_keep_streak(stale_seq);
+                assert!(
+                    mgr.mihomo_recovery
+                        .lock()
+                        .unwrap()
+                        .pending_recovery_at
+                        .is_some()
+                        || mgr.mihomo_recovery.lock().unwrap().in_flight
+                        || mgr.state.lock().await.mihomo.is_some(),
+                    "fenced early-return clear must NEVER erase a newer crash deadline (R4 P1-01)"
+                );
+                let d_r4 = tokio::time::Instant::now() + Duration::from_secs(4);
+                while tokio::time::Instant::now() < d_r4 {
+                    if launch_calls.load(std::sync::atomic::Ordering::SeqCst) >= 3
+                        && mgr.state.lock().await.mihomo.is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                assert!(
+                    launch_calls.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+                    "newer concurrent crash after recovery snapshot must still trigger recovery (R4 P1-01)"
+                );
+            }
+
+            // 3. P1-03: Detected post-publication child exit inside shared
+            //    `finalize_and_publish_mihomo_activation_locked` MUST return `Err(...)` and clear `st.mihomo`!
+            mgr.test_set_mihomo_launch_hook(Some(Arc::new(move |_game_only, _rendered| {
+                let handle = Arc::new(
+                    mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(19950),
+                );
+                Ok(TestMihomoLaunchPlan {
+                    handle,
+                    reused_existing_child: false,
+                    pre_publish_exit_reason: None,
+                    post_publish_exit_reason: Some("exit status 1 (post-publish crash)".into()),
+                    post_publish_record_crash: None,
+                })
+            })));
+            let rg_exit = mgr.lock_reconcile().await;
+            let exit_res = mgr.sync_mihomo_for_game_boost_change_locked(&rg_exit).await;
+            drop(rg_exit);
+            let exit_err = exit_res.expect_err(
+                "detected post-publication child exit must propagate as activation Err (P1-03)",
+            );
+            assert!(
+                exit_err
+                    .to_string()
+                    .contains("exited immediately after activation"),
+                "unexpected error message: {exit_err:#}"
+            );
+            assert!(
+                mgr.state.lock().await.mihomo.is_none(),
+                "dead handle must be cleared on post-publication exit"
+            );
+
+            // 3b. R4 P1-02: Reused-child hot reload where the existing handle was evicted and
+            //     `stop_and_wait()`-ed mid-activation (setting `stopped = true` so `try_check_exited()`
+            //     returns `None`) MUST refuse to republish the stopped handle and return `Err`!
+            let reused_handle = Arc::new(
+                mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(19951),
+            );
+            {
+                let mut st = mgr.state.lock().await;
+                st.mihomo = Some(Arc::clone(&reused_handle));
+                st.mihomo_purpose = MihomoPurpose::GameOnly;
+            }
+            // Simulate existing watchdog evicting & stopping `reused_handle` mid-hot-reload!
+            mgr.handle_unexpected_mihomo_exit(
+                &reused_handle,
+                "watchdog evicted reused handle mid-reload".into(),
+                false,
+            )
+            .await;
+            assert!(
+                reused_handle.try_check_exited().is_none(),
+                "after stop_and_wait(), try_check_exited() returns None (the exact R4 P1-02 trap)"
+            );
+            assert!(reused_handle.check_liveness_for_activation().is_err());
+            let reused_for_hook = Arc::clone(&reused_handle);
+            mgr.test_set_mihomo_launch_hook(Some(Arc::new(move |_game_only, _rendered| {
+                Ok(TestMihomoLaunchPlan {
+                    handle: Arc::clone(&reused_for_hook),
+                    reused_existing_child: true,
+                    pre_publish_exit_reason: None,
+                    post_publish_exit_reason: None,
+                    post_publish_record_crash: None,
+                })
+            })));
+            let rg_reused = mgr.lock_reconcile().await;
+            let reused_err = mgr
+                .sync_mihomo_for_game_boost_change_locked(&rg_reused)
+                .await
+                .expect_err("republishing an already-stopped reused child must return Err (R4 P1-02)");
+            drop(rg_reused);
+            assert!(
+                reused_err.to_string().contains("exited or stopped before activation publication"),
+                "unexpected reused-child error: {reused_err:#}"
+            );
+            assert!(
+                mgr.state.lock().await.mihomo.is_none(),
+                "stopped reused handle must NEVER be republished into st.mihomo (R4 P1-02)"
+            );
+
+            // 3c. R4 P2-02: `compute_tun_dns_policy_fingerprint` must include top-level `hosts:`
+            //     so hosts-only IP changes trigger a Windows DNS cache flush on reused TUNs!
+            let mut rendered_hosts_initial = compiled.clone();
+            rendered_hosts_initial.tun_enabled = true;
+            rendered_hosts_initial.yaml =
+                "hosts:\n  gitlab.corp.internal: 10.0.0.10\ndns:\n  enable: true\n  use-hosts: true\n"
+                    .into();
+            let mut rendered_hosts_updated = rendered_hosts_initial.clone();
+            rendered_hosts_updated.yaml =
+                "hosts:\n  gitlab.corp.internal: 10.0.0.20\ndns:\n  enable: true\n  use-hosts: true\n"
+                    .into();
+            assert_ne!(
+                compute_tun_dns_policy_fingerprint(&rendered_hosts_initial),
+                compute_tun_dns_policy_fingerprint(&rendered_hosts_updated),
+                "hosts-only IP change must alter TUN DNS policy fingerprint (R4 P2-02)"
+            );
+
+            // 3d. R4 P1-05: Daily VPN enabled + `standalone_without_vpn = false` + already-exited
+            //     existing handle -> old-child cleanup resets `st.running`, yet replacement Daily
+            //     compilation MUST restore intended Daily VPN accelerator state BEFORE compiling
+            //     so `__mh_game_accel__` and the live UDP loopback adapter are preserved!
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "tun".into();
+                st.running = true;
+                let dead_existing = Arc::new(
+                    mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(19952),
+                );
+                dead_existing.test_mark_exited("old child died before preset switch", false);
+                st.mihomo = Some(dead_existing);
+                st.mihomo_purpose = MihomoPurpose::Daily;
+            }
+            let gb_daily_only = meshharbor_node_core::vpn_policy::GameBoostConfig {
+                enabled: true,
+                standalone_without_vpn: false,
+                bypass_fake_ip: true,
+                active_preset_id: "dota2".into(),
+                ..Default::default()
+            };
+            let saw_hidden_outbound = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_hidden_hook = Arc::clone(&saw_hidden_outbound);
+            mgr.test_set_mihomo_launch_hook(Some(Arc::new(move |game_only, rendered| {
+                assert!(!game_only, "expected Daily VPN mode for R4 P1-05");
+                if rendered.hidden_game_accel_emitted {
+                    saw_hidden_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(TestMihomoLaunchPlan {
+                    handle: Arc::new(
+                        mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(19953),
+                    ),
+                    reused_existing_child: false,
+                    pre_publish_exit_reason: None,
+                    post_publish_exit_reason: None,
+                    post_publish_record_crash: None,
+                })
+            })));
+            let rg_p105 = mgr.lock_reconcile().await;
+            let _staged_p105 = mgr.stage_game_boost_for_reconcile_locked(&rg_p105, &gb_daily_only);
+            mgr.sync_mihomo_for_game_boost_change_locked(&rg_p105)
+                .await
+                .expect("Daily reconcile after dead old child must succeed");
+            drop(_staged_p105);
+            drop(rg_p105);
+            assert!(
+                saw_hidden_outbound.load(std::sync::atomic::Ordering::SeqCst),
+                "replacement Daily Mihomo config must include __mh_game_accel__ even after dead old-child cleanup (R4 P1-05)"
+            );
+            assert!(
+                mgr.game_accel.adapter_info().await.is_some(),
+                "GameAccel UDP loopback adapter must stay alive after dead old-child cleanup (R4 P1-05)"
+            );
+
+            mgr.test_set_mihomo_launch_hook(None);
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn system_proxy_supervisor_automatically_restores_unloaded_windows_hive_while_vpn_off()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let backup_path = dir.path().join("vpn-sys-proxy-backup.json");
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.machine_id = "pc-r3-sysproxy-unloaded".into();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            cfg.vpn_system_proxy = false;
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+            mgr.test_set_sys_proxy_supervisor_retry_ms(30);
+            let hive_ctrl = mgr
+                .sys_proxy_ctrl
+                .test_install_mock_windows_hive_backend(backup_path.clone());
+
+            // 1. Apply system proxy while user hive is loaded, then unload hive before disabling
+            //    so `disable_system_proxy_async()` fails with `recovery_pending = true` while VPN is OFF.
+            mgr.apply_system_proxy_async("127.0.0.1", 7890, vec![])
+                .await
+                .unwrap();
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_server
+                    .as_deref(),
+                Some("127.0.0.1:7890")
+            );
+            hive_ctrl.set_unloaded("sid:S-1-5-21-200-1", true);
+            assert!(mgr.disable_system_proxy_async().await.is_err());
+            assert!(mgr.sys_proxy_ctrl.is_restore_pending());
+            assert!(backup_path.exists());
+
+            // 2. User logs back in (hive loads) while VPN remains OFF — do NOT call disable()
+            //    manually! The supervisor MUST automatically restore the dead proxy and delete backup (`P1-09`)!
+            hive_ctrl.set_unloaded("sid:S-1-5-21-200-1", false);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if !backup_path.exists() && !mgr.sys_proxy_ctrl.is_restore_pending() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                !backup_path.exists() && !mgr.sys_proxy_ctrl.is_restore_pending(),
+                "supervisor failed to automatically restore unloaded Windows hive while VPN was OFF (P1-09)"
+            );
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_enable,
+                0
+            );
+
+            // 3. Startup recovery via REAL `VpnRuntimeManager` constructor (`R4 P2-05`) WITH
+            //    `system_proxy_guard = true` at a 60s guard interval (`R4 P2-04`) — NO manual
+            //    `sync_system_proxy_guard_supervisor` call! Constructor MUST auto-start the
+            //    supervisor and restore at the fast retry cadence (not waiting 60s) while VPN is OFF.
+            let dir_boot = tempfile::tempdir().unwrap();
+            let cfg_path_boot = dir_boot.path().join("config.toml");
+            let backup_path_boot = dir_boot.path().join("vpn-sys-proxy-backup.json");
+            let mut cfg_boot = crate::config::test_fixture();
+            cfg_boot.machine_id = "pc-r4-sysproxy-ctor".into();
+            cfg_boot.server_url = String::new();
+            cfg_boot.agent_token = String::new();
+            cfg_boot.vpn_enabled = false;
+            cfg_boot.vpn_gateway_mode = "off".into();
+            cfg_boot.vpn_system_proxy = false;
+            crate::config::save(&cfg_path_boot, &cfg_boot).unwrap();
+            let adv_boot = runtime_settings::AdvancedVpnSettings {
+                system_proxy_guard: true,
+                system_proxy_guard_interval_secs: 60,
+                ..Default::default()
+            };
+            adv_boot.save_atomic_0600(dir_boot.path()).unwrap();
+            let startup_backup = sys_proxy::SystemProxyBackup {
+                platform: "windows".into(),
+                applied_host: "127.0.0.1".into(),
+                applied_port: 7890,
+                applied_endpoints: vec!["127.0.0.1:7890".into()],
+                applied_overrides: Vec::new(),
+                windows: Some(sys_proxy::WindowsProxyState {
+                    proxy_enable: 0,
+                    proxy_server: None,
+                    proxy_override: None,
+                    user_sid: Some("S-1-5-21-200-1".into()),
+                    ..Default::default()
+                }),
+                windows_extra: Vec::new(),
+                macos: Vec::new(),
+                linux_gnome: None,
+            };
+            std::fs::write(
+                &backup_path_boot,
+                serde_json::to_vec_pretty(&startup_backup).unwrap(),
+            )
+            .unwrap();
+            let hive_ctrl2 = Arc::new(sys_proxy::TestWindowsHiveController::new());
+            hive_ctrl2.set_hive_state(
+                "sid:S-1-5-21-200-1",
+                sys_proxy::WindowsProxyState {
+                    proxy_enable: 1,
+                    proxy_server: Some("127.0.0.1:7890".into()),
+                    proxy_override: None,
+                    user_sid: Some("S-1-5-21-200-1".into()),
+                    ..Default::default()
+                },
+            );
+            hive_ctrl2.set_unloaded("sid:S-1-5-21-200-1", true);
+            let ctrl_boot = sys_proxy::AsyncSystemProxyController::with_test_windows_hive_backend(
+                backup_path_boot.clone(),
+                hive_ctrl2.clone(),
+            );
+            let (_ov_tx2, ov_rx2) = watch::channel(OverlayView::default());
+            let mgr_boot = VpnRuntimeManager::new_with_test_sys_proxy_ctrl(
+                &cfg_boot,
+                ov_rx2,
+                Some((cfg_path_boot, Arc::new(tokio::sync::Mutex::new(())))),
+                ctrl_boot,
+                30,
+            );
+            assert!(mgr_boot.sys_proxy_ctrl.is_restore_pending());
+            // Do NOT call `sync_system_proxy_guard_supervisor` manually — constructor already started it!
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(backup_path_boot.exists(), "still waiting while hive unloaded");
+            hive_ctrl2.set_unloaded("sid:S-1-5-21-200-1", false);
+            let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline2 {
+                if !backup_path_boot.exists() && !mgr_boot.sys_proxy_ctrl.is_restore_pending() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                !backup_path_boot.exists() && !mgr_boot.sys_proxy_ctrl.is_restore_pending(),
+                "VpnRuntimeManager constructor must auto-restore pending backup at fast cadence even when guard=true@60s (R4 P2-04, R4 P2-05)"
+            );
+            assert_eq!(
+                hive_ctrl2
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_enable,
+                0
+            );
+
+            mgr_boot.shutdown().await;
+            mgr.shutdown().await;
+        }
+
+        #[test]
+        fn r5_p1_01_finalize_recovery_error_atomic_at_retry_limit_for_both_interleavings() {
+            // Interleaving A: At the retry limit, a concurrent newer crash incremented
+            // `crash_seq` and scheduled `pending_recovery_at` BEFORE the erroring recovery
+            // attempt finishes -> atomic `finalize_recovery_error_locked` MUST preserve the
+            // newer crash's deadline & `refresh_pending` and MUST NOT double-count crashes!
+            let mut rec_a = MihomoRecoveryState::default();
+            rec_a.consecutive_crashes = MIHOMO_MAX_AUTO_RECOVERY_ATTEMPTS;
+            rec_a.crash_seq = 10;
+            let pre_attempt_seq_a = rec_a.crash_seq;
+            // Concurrent newer crash arrives during the erroring attempt:
+            VpnRuntimeManager::record_pending_mihomo_recovery_locked(
+                &mut rec_a,
+                Some("newer crash during erroring attempt"),
+                true,
+            );
+            let deadline_after_newer = rec_a.pending_recovery_at;
+            let streak_after_newer = rec_a.consecutive_crashes;
+            let total_after_newer = rec_a.total_crashes;
+            assert!(deadline_after_newer.is_some());
+            assert_eq!(rec_a.crash_seq, pre_attempt_seq_a + 1);
+            // Erroring attempt finalizes:
+            VpnRuntimeManager::finalize_recovery_error_locked(
+                &mut rec_a,
+                pre_attempt_seq_a,
+                "stale attempt error",
+                false,
+            );
+            assert_eq!(
+                rec_a.pending_recovery_at, deadline_after_newer,
+                "newer crash deadline must NEVER be erased at retry limit (R5 P1-01)"
+            );
+            assert!(
+                rec_a.refresh_pending,
+                "newer crash refresh_pending must NEVER be cleared at retry limit (R5 P1-01)"
+            );
+            assert_eq!(
+                rec_a.consecutive_crashes, streak_after_newer,
+                "newer crash must NOT be double-counted (R5 P1-01)"
+            );
+            assert_eq!(rec_a.total_crashes, total_after_newer);
+
+            // Interleaving B: At the retry limit with NO newer crash (`crash_seq` unchanged),
+            // `finalize_recovery_error_locked` cleanly stops retrying without double-counting.
+            let mut rec_b = MihomoRecoveryState::default();
+            rec_b.consecutive_crashes = MIHOMO_MAX_AUTO_RECOVERY_ATTEMPTS;
+            rec_b.crash_seq = 10;
+            rec_b.refresh_pending = true;
+            rec_b.pending_recovery_at = Some(std::time::Instant::now());
+            let pre_attempt_seq_b = rec_b.crash_seq;
+            VpnRuntimeManager::finalize_recovery_error_locked(
+                &mut rec_b,
+                pre_attempt_seq_b,
+                "exhausted error",
+                true,
+            );
+            assert!(
+                rec_b.pending_recovery_at.is_none() && !rec_b.refresh_pending,
+                "at retry limit with no newer crash, pending recovery must be cleared cleanly (R5 P1-01)"
+            );
+            assert_eq!(rec_b.consecutive_crashes, MIHOMO_MAX_AUTO_RECOVERY_ATTEMPTS);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn r5_p1_03_and_p1_04_fenced_async_cleanup_adapter_drift_and_unpublished_proxy_unwind()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let vpn_dir = dir.path().join("vpn");
+            let backup_path = dir.path().join("vpn-sys-proxy-backup.json");
+            let cores_dir = vpn_dir.join("cores");
+            std::fs::create_dir_all(&cores_dir).unwrap();
+            let fake_bin_name = if cfg!(windows) {
+                "mihomo-itachi-r6.exe"
+            } else {
+                "mihomo-itachi-r6"
+            };
+            let stub_bytes = b"stub-core-r6-p103-p104";
+            std::fs::write(cores_dir.join(fake_bin_name), stub_bytes).unwrap();
+            let stub_sha = {
+                use sha2::Digest as _;
+                let mut h = sha2::Sha256::new();
+                h.update(stub_bytes);
+                hex::encode(h.finalize())
+            };
+            let fake_meta = mihomo_core::InstalledCoreMeta {
+                engine: "mihomo-itachi".into(),
+                edition: "itachi-tls-fallback".into(),
+                version: "v1.19.32-r6".into(),
+                platform: mihomo_core::platform_token().unwrap().into(),
+                binary_filename: fake_bin_name.into(),
+                binary_sha256: stub_sha,
+                installed_at_ms: 0,
+            };
+            std::fs::write(
+                mihomo_core::core_meta_path(&vpn_dir),
+                serde_json::to_vec_pretty(&fake_meta).unwrap(),
+            )
+            .unwrap();
+            let home_dir = mihomo_core::inspect_cached_core(&vpn_dir)
+                .unwrap()
+                .home_dir;
+            std::fs::create_dir_all(&home_dir).unwrap();
+            let mihomo_cfg_path = home_dir.join("config.yaml");
+            let mihomo_prev_path = home_dir.join("config.prev.yaml");
+            std::fs::write(&mihomo_cfg_path, "prev-valid-mihomo-config: true\n").unwrap();
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.machine_id = "pc-r6-p103-p104".into();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = true;
+            cfg.vpn_gateway_mode = "proxy".into();
+            cfg.vpn_system_proxy = true;
+            cfg.vpn_listen_port = 17890;
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+            let hive_ctrl = mgr
+                .sys_proxy_ctrl
+                .test_install_mock_windows_hive_backend(backup_path.clone());
+
+            let mut topo = sample_topology();
+            topo.user_vpn_token = hex::encode([0x5Bu8; 32]);
+            topo.credential_rev = 4;
+            // Temporarily keep vpn_enabled=false while seeding topology so handle_topology
+            // does not try to exec the stub binary before our launch hook is installed.
+            mgr.state.lock().await.cfg.enabled = false;
+            mgr.handle_topology(topo).await.unwrap();
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.system_proxy = true;
+                st.cfg.listen_port = 17890;
+            }
+
+            // ── Part A (R5 P1-04): Late pre-publication exit on unpublished proxy-mode child ──
+            // Child is created, `config.prev.yaml` backed up, OS system proxy applied (`127.0.0.1:17890`),
+            // then unpublished child dies BEFORE `finalize_and_publish_mihomo_activation_locked`.
+            // Production unwind MUST disable OS proxy, restore `config.prev.yaml -> config.yaml`,
+            // stop the unpublished child, and leave `st.mihomo == None`!
+            let unpublished_handle = Arc::new(
+                mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(19960),
+            );
+            let unpub_clone = Arc::clone(&unpublished_handle);
+            mgr.test_set_mihomo_launch_hook(Some(Arc::new(move |_game_only, _rendered| {
+                Ok(TestMihomoLaunchPlan {
+                    handle: Arc::clone(&unpub_clone),
+                    reused_existing_child: false,
+                    pre_publish_exit_reason: Some(
+                        "unpublished proxy child died after OS proxy apply".into(),
+                    ),
+                    post_publish_exit_reason: None,
+                    post_publish_record_crash: None,
+                })
+            })));
+            let rg_p104 = mgr.lock_reconcile().await;
+            let p104_err = mgr
+                .sync_mihomo_for_game_boost_change_locked(&rg_p104)
+                .await
+                .expect_err("unpublished child dying before publication must return Err (R5 P1-04)");
+            drop(rg_p104);
+            assert!(
+                p104_err
+                    .to_string()
+                    .contains("exited or stopped before activation publication"),
+                "unexpected R5 P1-04 error: {p104_err:#}"
+            );
+            assert!(
+                mgr.state.lock().await.mihomo.is_none(),
+                "st.mihomo must remain None after unpublished failure"
+            );
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_enable,
+                0,
+                "OS system proxy MUST be unwound when unpublished proxy child dies pre-publication (R5 P1-04)"
+            );
+            assert!(
+                !backup_path.exists(),
+                "system proxy backup must be cleaned up on clean unwind (R5 P1-04)"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&mihomo_cfg_path).unwrap(),
+                "prev-valid-mihomo-config: true\n",
+                "config.prev.yaml MUST be restored to config.yaml on late pre-publication failure (R5 P1-04)"
+            );
+            assert!(
+                !mihomo_prev_path.exists(),
+                "config.prev.yaml must be moved back to config.yaml"
+            );
+            assert!(
+                unpublished_handle.check_liveness_for_activation().is_err(),
+                "unpublished child must be stopped on unwind"
+            );
+
+            // ── Part B (R5 P1-03): Fenced async old-child cleanup + pre-publication adapter check ──
+            let gb_daily_only = meshharbor_node_core::vpn_policy::GameBoostConfig {
+                enabled: true,
+                standalone_without_vpn: false,
+                bypass_fake_ip: true,
+                active_preset_id: "dota2".into(),
+                ..Default::default()
+            };
+            game_boost::save_game_boost_atomic(&vpn_dir, &gb_daily_only).unwrap();
+            // Bring up replacement adapter under Daily intended state (`standalone_without_vpn = false`):
+            let stale_exit_epoch = mgr
+                .lifecycle_epoch
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let stale_accel_gen = mgr.game_accel.reconcile_generation();
+            let stale_cfg_gen = game_boost::current_game_boost_config_gen(&vpn_dir);
+            // Replacement activation starts (bumps epoch & prepares live adapter with vpn_running=true):
+            mgr.lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            mgr.reconcile_game_accel_from_disk_with_vpn_state(Some(true))
+                .await;
+            assert!(
+                mgr.game_accel.adapter_info().await.is_some(),
+                "replacement Daily adapter must be active"
+            );
+            // Even while `st.running == false` and `st.mihomo == None`, stale fenced cleanup from
+            // the earlier `exit_epoch`/`exit_accel_gen` MUST NOT stop the replacement adapter!
+            mgr.reconcile_game_accel_from_disk_fenced(
+                stale_exit_epoch,
+                stale_accel_gen,
+                stale_cfg_gen,
+            )
+            .await;
+            assert!(
+                mgr.game_accel.adapter_info().await.is_some(),
+                "fenced stale old-child cleanup must NEVER stop replacement Daily adapter (R5 P1-03)"
+            );
+            // Also verify active Daily reconcile fence alone protects adapter even with matching epoch/gen:
+            let cur_epoch = mgr
+                .lifecycle_epoch
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let cur_accel_gen = mgr.game_accel.reconcile_generation();
+            let cur_cfg_gen = game_boost::current_game_boost_config_gen(&vpn_dir);
+            let fence_guard = mgr.enter_daily_reconcile_fence();
+            mgr.reconcile_game_accel_from_disk_fenced(cur_epoch, cur_accel_gen, cur_cfg_gen)
+                .await;
+            drop(fence_guard);
+            assert!(
+                mgr.game_accel.adapter_info().await.is_some(),
+                "active_daily_reconcile_depth fence must protect replacement adapter (R5 P1-03)"
+            );
+
+            // Part B2: If the GameAccel adapter stops/changes AFTER compilation and BEFORE
+            // publication, `finalize_and_publish_mihomo_activation_locked` MUST reject publication
+            // AND unwind OS proxy + config backup cleanly!
+            let mgr_weak = Arc::downgrade(&mgr);
+            mgr.test_set_mihomo_launch_hook(Some(Arc::new(move |_game_only, rendered| {
+                assert!(
+                    rendered.rendered_game_accel_adapter.is_some(),
+                    "compiled Daily+GameBoost config must record rendered_game_accel_adapter (R5 P1-03)"
+                );
+                // Simulate adapter dying right between compile and publication!
+                if let Some(m) = mgr_weak.upgrade() {
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(m.game_accel.shutdown());
+                    });
+                }
+                Ok(TestMihomoLaunchPlan {
+                    handle: Arc::new(
+                        mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(19961),
+                    ),
+                    reused_existing_child: false,
+                    pre_publish_exit_reason: None,
+                    post_publish_exit_reason: None,
+                    post_publish_record_crash: None,
+                })
+            })));
+            let rg_drift = mgr.lock_reconcile().await;
+            let drift_err = mgr
+                .sync_mihomo_for_game_boost_change_locked(&rg_drift)
+                .await
+                .expect_err("drifted/stopped GameAccel adapter before publication must fail closed (R5 P1-03)");
+            drop(rg_drift);
+            assert!(
+                drift_err
+                    .to_string()
+                    .contains("GameAccel loopback adapter changed or stopped before Mihomo publication"),
+                "unexpected adapter drift error: {drift_err:#}"
+            );
+            assert!(mgr.state.lock().await.mihomo.is_none());
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_enable,
+                0,
+                "OS system proxy must also be unwound when pre-publication adapter validation rejects candidate"
+            );
+
+            mgr.test_set_mihomo_launch_hook(None);
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn r5_p1_07_failed_disable_then_headless_reactivation_auto_activates_returning_session_without_manual_reconcile()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let backup_path = dir.path().join("vpn-sys-proxy-backup.json");
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.machine_id = "pc-r6-sysproxy-p107".into();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = true;
+            cfg.vpn_gateway_mode = "proxy".into();
+            cfg.vpn_system_proxy = true;
+            cfg.vpn_listen_port = 7890;
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+            mgr.test_set_sys_proxy_supervisor_retry_ms(25);
+            // Default `system_proxy_guard` is FALSE!
+            assert!(!mgr.state.lock().await.cfg.advanced.system_proxy_guard);
+            let hive_ctrl = mgr
+                .sys_proxy_ctrl
+                .test_install_mock_windows_hive_backend(backup_path.clone());
+
+            // 1. Activate proxy on User A at 127.0.0.1:7890.
+            {
+                let mut st = mgr.state.lock().await;
+                st.running = true;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.system_proxy = true;
+                st.cfg.listen_port = 7890;
+            }
+            mgr.apply_system_proxy_async("127.0.0.1", 7890, vec![])
+                .await
+                .unwrap();
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_server
+                    .as_deref(),
+                Some("127.0.0.1:7890")
+            );
+
+            // 2. User A logs off (hive unloaded & no active interactive desktop sessions) and
+            //    VPN disables -> `disable()` fails, leaving `enabled = true` and `recovery_pending = true`.
+            hive_ctrl.set_unloaded("sid:S-1-5-21-200-1", true);
+            hive_ctrl.set_active_targets(vec![]);
+            mgr.state.lock().await.running = false;
+            assert!(mgr.disable_system_proxy_async().await.is_err());
+            assert!(mgr.sys_proxy_ctrl.is_restore_pending());
+
+            // 3. VPN reactivates at a new port `127.0.0.1:7891` while STILL no interactive desktop
+            //    session exists -> `apply_system_proxy_async` fails discovery, yet MUST keep
+            //    `is_activation_pending() == true` and arm the supervisor even with default
+            //    `system_proxy_guard == false` (`R5 P1-07`)!
+            {
+                let mut st = mgr.state.lock().await;
+                st.running = true;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.system_proxy = true;
+                st.cfg.listen_port = 7891;
+            }
+            assert!(
+                mgr.apply_system_proxy_async("127.0.0.1", 7891, vec![])
+                    .await
+                    .is_err(),
+                "reactivation with no interactive desktop session must fail discovery"
+            );
+            assert!(
+                mgr.sys_proxy_ctrl.is_activation_pending(),
+                "unsatisfied reactivation must set is_activation_pending() independently of retained enabled/recovery_pending (R5 P1-07)"
+            );
+            assert!(!mgr.sys_proxy_ctrl.is_restore_pending());
+
+            // 4. Returning desktop session (User A logs back in, hive reloads) -> DO NOT call
+            //    `reconcile_if_enabled` or `sync_system_proxy_guard_supervisor` manually!
+            //    The background supervisor MUST automatically apply `127.0.0.1:7891` and clear
+            //    `is_activation_pending()`!
+            hive_ctrl.set_unloaded("sid:S-1-5-21-200-1", false);
+            hive_ctrl.set_active_targets(vec!["sid:S-1-5-21-200-1".into()]);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if !mgr.sys_proxy_ctrl.is_activation_pending()
+                    && hive_ctrl
+                        .hive_state("sid:S-1-5-21-200-1")
+                        .and_then(|s| s.proxy_server)
+                        .as_deref()
+                        == Some("127.0.0.1:7891")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                !mgr.sys_proxy_ctrl.is_activation_pending(),
+                "supervisor must automatically complete pending reactivation without manual reconcile (R5 P1-07)"
+            );
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_server
+                    .as_deref(),
+                Some("127.0.0.1:7891"),
+                "returning desktop session must automatically receive updated 127.0.0.1:7891 proxy (R5 P1-07)"
+            );
+
+            // 5. Repeat with a NEW interactive desktop session (User B logging in while User A
+            //    stays unloaded on stale 7891) after another failed disable + headless reactivation,
+            //    THEN bring User A back to prove User A is NOT stranded (`R5 P1-07`, `R6 P1-06`)!
+            hive_ctrl.set_unloaded("sid:S-1-5-21-200-1", true);
+            hive_ctrl.set_active_targets(vec![]);
+            mgr.state.lock().await.running = false;
+            assert!(mgr.disable_system_proxy_async().await.is_err());
+            {
+                let mut st = mgr.state.lock().await;
+                st.running = true;
+                st.cfg.listen_port = 7892;
+            }
+            assert!(
+                mgr.apply_system_proxy_async("127.0.0.1", 7892, vec![])
+                    .await
+                    .is_err()
+            );
+            assert!(mgr.sys_proxy_ctrl.is_activation_pending());
+            hive_ctrl.set_hive_state(
+                "sid:S-1-5-21-200-2",
+                sys_proxy::WindowsProxyState {
+                    proxy_enable: 0,
+                    proxy_server: None,
+                    proxy_override: None,
+                    user_sid: Some("S-1-5-21-200-2".into()),
+                    ..Default::default()
+                },
+            );
+            hive_ctrl.set_active_targets(vec!["sid:S-1-5-21-200-2".into()]);
+            let deadline_b = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline_b {
+                if hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-2")
+                    .and_then(|s| s.proxy_server)
+                    .as_deref()
+                    == Some("127.0.0.1:7892")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-2")
+                    .unwrap()
+                    .proxy_server
+                    .as_deref(),
+                Some("127.0.0.1:7892"),
+                "supervisor must automatically activate newly logged-in User B session without manual reconcile (R5 P1-07)"
+            );
+            // R6 P1-06: User A is STILL unloaded on stale 7891, so `is_activation_pending()`
+            // MUST remain true and keep automatic supervision running even with guard=false!
+            assert!(
+                mgr.sys_proxy_ctrl.is_activation_pending(),
+                "User B activating 7892 must NOT clear activation_pending while User A remains on stale 7891 (R6 P1-06)"
+            );
+            // Now User A logs back in (zero manual reconcile!) -> supervisor upgrades User A
+            // from 7891 -> 7892 and ONLY THEN clears `is_activation_pending()`!
+            hive_ctrl.set_unloaded("sid:S-1-5-21-200-1", false);
+            hive_ctrl.set_active_targets(vec!["sid:S-1-5-21-200-1".into()]);
+            let deadline_a2 = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline_a2 {
+                if !mgr.sys_proxy_ctrl.is_activation_pending()
+                    && hive_ctrl
+                        .hive_state("sid:S-1-5-21-200-1")
+                        .and_then(|s| s.proxy_server)
+                        .as_deref()
+                        == Some("127.0.0.1:7892")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_server
+                    .as_deref(),
+                Some("127.0.0.1:7892"),
+                "returning User A must be automatically upgraded from 7891 -> 7892 without manual reconcile (R6 P1-06)"
+            );
+            assert!(
+                !mgr.sys_proxy_ctrl.is_activation_pending(),
+                "once both User B and returning User A are on 7892, activation_pending clears cleanly (R6 P1-06)"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn r6_p1_01_p1_02_p1_07_fenced_proxy_cleanup_noop_topology_adapter_stability_and_unresolved_settings_guard()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let vpn_dir = dir.path().join("vpn");
+            let backup_path = dir.path().join("vpn-sys-proxy-backup.json");
+            let cores_dir = vpn_dir.join("cores");
+            std::fs::create_dir_all(&cores_dir).unwrap();
+            let fake_bin_name = if cfg!(windows) {
+                "mihomo-itachi-r7.exe"
+            } else {
+                "mihomo-itachi-r7"
+            };
+            let stub_bytes = b"stub-core-r7";
+            std::fs::write(cores_dir.join(fake_bin_name), stub_bytes).unwrap();
+            let stub_sha = {
+                use sha2::Digest as _;
+                let mut h = sha2::Sha256::new();
+                h.update(stub_bytes);
+                hex::encode(h.finalize())
+            };
+            let fake_meta = mihomo_core::InstalledCoreMeta {
+                engine: "mihomo-itachi".into(),
+                edition: "itachi-tls-fallback".into(),
+                version: "v1.19.32-r7".into(),
+                platform: mihomo_core::platform_token().unwrap().into(),
+                binary_filename: fake_bin_name.into(),
+                binary_sha256: stub_sha,
+                installed_at_ms: 0,
+            };
+            std::fs::write(
+                mihomo_core::core_meta_path(&vpn_dir),
+                serde_json::to_vec_pretty(&fake_meta).unwrap(),
+            )
+            .unwrap();
+
+            // ── Part 1 (R6 P1-07): Corrupt `vpn-runtime-settings.json` at `VpnRuntimeManager::new` ──
+            let corrupt_raw = b"{ \"system_proxy_guard\": true, CORRUPT_STARTUP";
+            std::fs::write(vpn_dir.join("vpn-runtime-settings.json"), corrupt_raw).unwrap();
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.machine_id = "pc-r7-guard".into();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+            assert!(
+                mgr.state.lock().await.advanced_settings_unresolved,
+                "corrupt startup vpn-runtime-settings.json must set advanced_settings_unresolved (R6 P1-07)"
+            );
+            // Attempting to stage OR persist Game Boost DNS filters while file is STILL corrupt
+            // MUST fail closed and leave the corrupt file untouched (NEVER computing filters
+            // against defaults or overwriting with defaults, `R6 P1-07`, `R7 P1-07`)!
+            {
+                let rg = mgr.lock_reconcile().await;
+                assert!(
+                    mgr.stage_dns_fake_ip_filter_in_memory_locked(&rg, |_| {
+                        (Some(vec!["+.dota2.com".into()]), ())
+                    })
+                    .await
+                    .is_err(),
+                    "staging dns_fake_ip_filter must fail closed while vpn-runtime-settings.json remains unresolved (R7 P1-07)"
+                );
+                assert!(
+                    mgr.persist_dns_fake_ip_filter_with_sync_rev_locked(&rg, 1, 1)
+                        .await
+                        .is_err(),
+                    "Game Boost filter persistence must refuse to overwrite unreadable/corrupt settings (R6 P1-07)"
+                );
+                assert_eq!(
+                    std::fs::read(vpn_dir.join("vpn-runtime-settings.json")).unwrap(),
+                    corrupt_raw
+                );
+                // Also verify `persist_dns_fake_ip_filter_with_sync_rev_locked` did NOT leak
+                // un-persisted `sync_rev` into memory (`R6 P1-09`)!
+                assert_eq!(
+                    mgr.state.lock().await.cfg.advanced.game_boost_filter_sync_rev,
+                    None
+                );
+            }
+            // Now the transient read error clears: real user settings file becomes readable with
+            // custom DNS servers, `system_proxy_guard: true`, `tun_mtu: 1420`, and `+.corp.internal`!
+            let real_user_adv = runtime_settings::AdvancedVpnSettings {
+                system_proxy_guard: true,
+                system_proxy_guard_interval_secs: 45,
+                tun_mtu: 1420,
+                dns_nameservers: Some(vec!["https://1.1.1.1/dns-query".into()]),
+                dns_fake_ip_filter: Some(vec!["+.corp.internal".into()]),
+                ..Default::default()
+            };
+            real_user_adv.save_atomic_0600(&vpn_dir).unwrap();
+            {
+                let rg = mgr.lock_reconcile().await;
+                let (_prev, ()) = mgr
+                    .stage_dns_fake_ip_filter_in_memory_locked(&rg, |cur| {
+                        let mut merged = cur.unwrap_or(&[]).to_vec();
+                        merged.push("+.dota2.com".into());
+                        (Some(merged), ())
+                    })
+                    .await
+                    .unwrap();
+                mgr.persist_dns_fake_ip_filter_with_sync_rev_locked(&rg, 1, 2)
+                    .await
+                    .unwrap();
+            }
+            let after_merge = runtime_settings::AdvancedVpnSettings::load_or_default(&vpn_dir);
+            assert!(
+                after_merge.system_proxy_guard && after_merge.tun_mtu == 1420,
+                "Game Boost filter write after transient startup error must preserve unrelated user settings (R6 P1-07): {:?}",
+                after_merge
+            );
+            assert_eq!(
+                after_merge.dns_nameservers,
+                Some(vec!["https://1.1.1.1/dns-query".into()])
+            );
+            assert_eq!(
+                after_merge.dns_fake_ip_filter,
+                Some(vec!["+.corp.internal".into(), "+.dota2.com".into()])
+            );
+            assert!(!mgr.state.lock().await.advanced_settings_unresolved);
+
+            // ── Part 2 (R6 P1-01): Paused old-child exit proxy cleanup MUST NOT disable the
+            //    replacement activation's OS system proxy even under the EXACT same epoch! ──
+            let hive_ctrl = mgr
+                .sys_proxy_ctrl
+                .test_install_mock_windows_hive_backend(backup_path.clone());
+            // Replacement activation has already incremented `lifecycle_epoch` (same epoch observed
+            // by exiting old child!) and old child captured `(exit_epoch, exit_proxy_gen)` BEFORE
+            // replacement enabled the OS proxy:
+            let shared_epoch = mgr
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            let old_exit_proxy_gen = mgr.sys_proxy_ctrl.enable_generation();
+            // Replacement enables OS system proxy at 127.0.0.1:17891 while old-child cleanup is paused!
+            mgr.apply_system_proxy_async("127.0.0.1", 17891, vec![])
+                .await
+                .unwrap();
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_server
+                    .as_deref(),
+                Some("127.0.0.1:17891")
+            );
+            // Paused old-child cleanup now resumes with the SAME `shared_epoch` and `st.mihomo == None`!
+            let disabled = mgr
+                .disable_system_proxy_if_unreplaced(shared_epoch, old_exit_proxy_gen)
+                .await
+                .unwrap();
+            assert!(
+                !disabled,
+                "paused old-child cleanup must NOT disable replacement's OS system proxy under op_lock (R6 P1-01)"
+            );
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_enable,
+                1
+            );
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_server
+                    .as_deref(),
+                Some("127.0.0.1:17891")
+            );
+            mgr.disable_system_proxy_async().await.unwrap();
+
+            // ── Part 3 (R6 P1-02): No-op topology/GameAccel refresh preserving the identical live
+            //    adapter between Daily compile and publication MUST NOT abort healthy publication! ──
+            let mut topo = sample_topology();
+            topo.user_vpn_token = hex::encode([0x5Du8; 32]);
+            topo.credential_rev = 6;
+            mgr.handle_topology(topo).await.unwrap();
+            let gb_daily = meshharbor_node_core::vpn_policy::GameBoostConfig {
+                enabled: true,
+                standalone_without_vpn: false,
+                bypass_fake_ip: true,
+                active_preset_id: "dota2".into(),
+                ..Default::default()
+            }
+            .normalize();
+            game_boost::save_game_boost_atomic(&vpn_dir, &gb_daily).unwrap();
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "tun".into();
+            }
+            let mgr_weak = Arc::downgrade(&mgr);
+            let rec_gen_before_hook = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let rec_gen_after_hook = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let rec_b = Arc::clone(&rec_gen_before_hook);
+            let rec_a = Arc::clone(&rec_gen_after_hook);
+            mgr.test_set_mihomo_launch_hook(Some(Arc::new(move |_go, rendered| {
+                assert!(rendered.rendered_game_accel_adapter.is_some());
+                // R7 P1-03: Simulate an intervening Game Boost GET / probe calling
+                // `reconcile_game_accel_from_disk()` (WITHOUT `Some(true)` — going through
+                // the REAL `game_accel_topology_nodes()` path!) while `st.running == false`
+                // and `standalone_without_vpn == false` between compile and publication!
+                if let Some(m) = mgr_weak.upgrade() {
+                    rec_b.store(
+                        m.game_accel.reconcile_generation(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current()
+                            .block_on(m.reconcile_game_accel_from_disk());
+                    });
+                    rec_a.store(
+                        m.game_accel.reconcile_generation(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }
+                Ok(TestMihomoLaunchPlan {
+                    handle: Arc::new(
+                        mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(19975),
+                    ),
+                    reused_existing_child: false,
+                    pre_publish_exit_reason: None,
+                    post_publish_exit_reason: None,
+                    post_publish_record_crash: None,
+                })
+            })));
+            let rg_p102 = mgr.lock_reconcile().await;
+            let outcome = mgr
+                .sync_mihomo_for_game_boost_change_locked(&rg_p102)
+                .await
+                .expect("intervening Game Boost GET/probe calling reconcile_game_accel_from_disk() while st.running==false MUST NOT stop adapter or abort healthy Daily activation (R6 P1-02, R7 P1-03)");
+            drop(rg_p102);
+            assert!(matches!(outcome, MihomoActivationOutcome::Active(_)));
+            assert!(
+                rec_gen_after_hook.load(std::sync::atomic::Ordering::SeqCst)
+                    > rec_gen_before_hook.load(std::sync::atomic::Ordering::SeqCst),
+                "test must have actually bumped reconcile_gen between compile and publication"
+            );
+
+            // R7 P1-03b: When Daily activation FAILS with `standalone_without_vpn == false`,
+            // dropping `_daily_fence` MUST let post-reconcile `reconcile_game_accel_from_disk()`
+            // see `vpn_running == false` and cleanly stop the loopback adapter!
+            mgr.stop_mihomo_and_bridge().await;
+            {
+                let mut st = mgr.state.lock().await;
+                st.running = false;
+                mgr.daily_listener_published
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            mgr.test_set_mihomo_launch_hook(Some(Arc::new(|_go, _rendered| {
+                anyhow::bail!("simulated Daily replacement validation failure")
+            })));
+            let rg_fail_gb = mgr.lock_reconcile().await;
+            assert!(
+                mgr.sync_mihomo_for_game_boost_change_locked(&rg_fail_gb)
+                    .await
+                    .is_err()
+            );
+            drop(rg_fail_gb);
+            assert!(
+                mgr.game_accel.adapter_info().await.is_none(),
+                "after failed Daily activation with standalone_without_vpn=false, dropping _daily_fence must stop the adapter cleanly (R7 P1-03)"
+            );
+
+            // ── R7 P1-01: Daily reconcile starts with OS proxy enabled -> old child exits
+            //    during reconcile (suppressed by active_daily_reconcile_depth > 0) ->
+            //    replacement fails -> outermost `_daily_fence` drops -> deferred cleanup MUST
+            //    disable the orphaned OS system proxy! ──
+            let old_daily_p101 = Arc::new(
+                mihomo_api::MihomoRuntimeHandle::test_live_handle_for_controller(19976),
+            );
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.system_proxy = true;
+                st.cfg.listen_port = 7894;
+                st.mihomo = Some(Arc::clone(&old_daily_p101));
+                st.mihomo_purpose = MihomoPurpose::Daily;
+                st.running = true;
+                mgr.mihomo_published
+                    .store(true, std::sync::atomic::Ordering::Release);
+                mgr.daily_listener_published
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            mgr.apply_system_proxy_async("127.0.0.1", 7894, vec![])
+                .await
+                .unwrap();
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_enable,
+                1
+            );
+            // Mark old child exited so `try_reconcile_mihomo_locked` triggers
+            // `handle_unexpected_mihomo_exit` WHILE `_daily_fence` is held, then fail replacement!
+            old_daily_p101.test_mark_exited("old child died mid-reconcile", false);
+            mgr.test_set_mihomo_launch_hook(Some(Arc::new(|_go, _rendered| {
+                anyhow::bail!("simulated replacement config validation failure")
+            })));
+            let rg_p101 = mgr.lock_reconcile().await;
+            let ep_p101 = mgr
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            assert!(mgr.reconcile_gateway_locked(ep_p101).await.is_err());
+            drop(rg_p101);
+            assert_eq!(
+                hive_ctrl
+                    .hive_state("sid:S-1-5-21-200-1")
+                    .unwrap()
+                    .proxy_enable,
+                0,
+                "failed Daily replacement after suppressed exit cleanup MUST disable orphaned OS system proxy (R7 P1-01)"
+            );
+            assert!(
+                !mgr.sys_proxy_ctrl.snapshot_sync().enabled
+                    && !mgr.sys_proxy_ctrl.is_activation_pending(),
+                "OS proxy must be cleanly disabled with desired_enabled=false when no listener survived (R7 P1-01)"
+            );
+
+            // ── R7 P2-02: Telemetry-only `trigger_recovery=false` crash_seq increment without an
+            //    outstanding deadline MUST NOT suppress scheduling the next bounded retry! ──
+            let mut rec_p202 = MihomoRecoveryState::default();
+            VpnRuntimeManager::record_pending_mihomo_recovery_locked(
+                &mut rec_p202,
+                Some("initial refresh fail"),
+                true,
+            );
+            let pre_seq = rec_p202.crash_seq;
+            // Recovery task consumes its pending deadline:
+            rec_p202.pending_recovery_at = None;
+            // Intervening `handle_unexpected_mihomo_exit(..., trigger_recovery = false)` bumps
+            // `crash_seq` WITHOUT scheduling a new deadline:
+            rec_p202.crash_seq = rec_p202.crash_seq.wrapping_add(1);
+            rec_p202.total_crashes += 1;
+            // Replacement launch fails -> finalize_recovery_error_locked MUST still reschedule!
+            VpnRuntimeManager::finalize_recovery_error_locked(
+                &mut rec_p202,
+                pre_seq,
+                "replacement failed after telemetry-only exit",
+                true,
+            );
+            assert!(
+                rec_p202.pending_recovery_at.is_some(),
+                "telemetry-only crash_seq bump without a pending deadline must NOT stop automatic recovery (R7 P2-02)"
+            );
+            // Contrasting R5 P1-01 invariant: if a newer crash DID schedule its own deadline,
+            // finalize_recovery_error_locked MUST preserve that deadline untouched!
+            let newer_deadline = std::time::Instant::now() + std::time::Duration::from_secs(42);
+            rec_p202.crash_seq = rec_p202.crash_seq.wrapping_add(1);
+            rec_p202.consecutive_crashes = MIHOMO_MAX_AUTO_RECOVERY_ATTEMPTS;
+            rec_p202.pending_recovery_at = Some(newer_deadline);
+            VpnRuntimeManager::finalize_recovery_error_locked(
+                &mut rec_p202,
+                pre_seq,
+                "stale attempt error",
+                false,
+            );
+            assert_eq!(
+                rec_p202.pending_recovery_at,
+                Some(newer_deadline),
+                "newer crash with an active scheduled deadline must still be preserved untouched (R5 P1-01)"
+            );
+
+            mgr.test_set_mihomo_launch_hook(None);
+            mgr.shutdown().await;
+        }
     }
 }
+
+#[cfg(feature = "vpn-client")]
+pub(crate) use runtime::{MihomoActivationOutcome, MihomoRuntimeSnapshot, StagedGameBoostGuard};
+#[cfg(all(feature = "vpn-client", test))]
+pub(crate) use runtime::{MihomoPurpose, TestMihomoLaunchPlan, test_sample_topology};
 
 #[cfg(feature = "vpn-client")]
 pub use runtime::{

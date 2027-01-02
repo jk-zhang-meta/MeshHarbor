@@ -103,6 +103,9 @@ pub struct GameBoostMihomoTuning {
     pub cidrs: Vec<String>,
     /// Validated game process selectors (preset + custom). Empty with empty `cidrs` emits NO game rules.
     pub processes: Vec<String>,
+    /// Validated active preset game domains that MUST resolve to real public IPs via encrypted
+    /// DoH in `GameOnly` mode (bypassing upstream LAN/router Fake-IP `198.18.0.0/15`).
+    pub game_domains: Vec<String>,
     /// Bulk CDN bypass domains -> `DIRECT` emitted BEFORE game UDP/TCP rules.
     pub bulk_cdn_domains: Vec<String>,
     /// Resolved pinned Exit proxy or group name for game TCP auth/lobby/matchmaking (and UDP fallback
@@ -120,6 +123,7 @@ pub struct GameBoostMihomoTuning {
 impl GameBoostMihomoTuning {
     pub fn from_config(cfg: &meshharbor_node_core::vpn_policy::GameBoostConfig) -> Self {
         let (processes, cidrs) = super::game_boost::collect_game_boost_selectors(cfg);
+        let game_domains = super::game_boost::collect_game_boost_domains(cfg);
         let bulk_cdn_domains = if cfg.enabled {
             super::game_boost::COEXIST_BULK_CDN_BYPASS_DOMAINS
                 .iter()
@@ -132,6 +136,7 @@ impl GameBoostMihomoTuning {
             enabled: cfg.enabled,
             cidrs,
             processes,
+            game_domains,
             bulk_cdn_domains,
             pinned_tcp_target: cfg.enabled.then(|| cfg.effective_target()),
             strict_pinned_target: false,
@@ -150,6 +155,7 @@ impl GameBoostMihomoTuning {
         game_only_mode: bool,
     ) -> Self {
         let (processes, cidrs) = super::game_boost::collect_game_boost_selectors(cfg);
+        let game_domains = super::game_boost::collect_game_boost_domains(cfg);
         let bulk_cdn_domains = if cfg.enabled {
             super::game_boost::COEXIST_BULK_CDN_BYPASS_DOMAINS
                 .iter()
@@ -162,6 +168,7 @@ impl GameBoostMihomoTuning {
             enabled: cfg.enabled,
             cidrs,
             processes,
+            game_domains,
             bulk_cdn_domains,
             pinned_tcp_target,
             strict_pinned_target,
@@ -663,6 +670,10 @@ pub struct MihomoRenderedConfig {
     pub game_only_mode: bool,
     /// `true` when hidden loopback SOCKS5 outbound `__mh_game_accel__` was emitted in YAML `proxies:`.
     pub hidden_game_accel_emitted: bool,
+    /// Exact `(socks5_port, adapter_gen)` of the live `GameAccelRuntime` loopback adapter
+    /// baked into `__mh_game_accel__` so publication can verify it has not changed or stopped
+    /// mid-activation (`R5 P1-03`).
+    pub rendered_game_accel_adapter: Option<(u16, u64)>,
     /// Non-None when `strict_pinned_target` requested an Exit that does not exist in compiled targets.
     pub unresolved_pinned_game_target: Option<String>,
     /// `true` when the rendered Mihomo YAML enables a TUN interface across ANY
@@ -894,6 +905,186 @@ fn ipv6_enabled(policy: &str) -> bool {
         policy.trim().to_ascii_lowercase().as_str(),
         "dual_stack" | "dual-stack" | "proxy"
     )
+}
+
+/// Separate DNS AAAA resolution policy from TUN IPv6 routing policy for standalone `GameOnly`
+/// (`R7 P1-10`): under default `prefer_ipv4` / `allow_direct`, non-game IPv6 traffic bypasses
+/// TUN (via `tun.inet6-address: []`) while intercepted DNS still resolves `AAAA` records so
+/// unrelated IPv6-only hosts remain reachable. Only explicit `disable` / `block_on_v4_only`
+/// suppresses `AAAA` DNS answers.
+fn game_only_dns_ipv6_enabled(policy: &str) -> bool {
+    !matches!(
+        policy.trim().to_ascii_lowercase().as_str(),
+        "disable" | "block_on_v4_only" | "block-on-v4-only"
+    )
+}
+
+/// Percent-decode a URL `#fragment` matching Go `net/url.Parse` decoding of Mihomo DNS upstream
+/// fragments (`config/config.go:parseNameServer`, `R7 P1-11`).
+fn percent_decode_dns_fragment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn local_os_interface_names() -> HashSet<String> {
+    if_addrs::get_if_addrs()
+        .map(|list| list.into_iter().map(|iface| iface.name).collect())
+        .unwrap_or_default()
+}
+
+/// Validate whether a DNS upstream string inherited from Daily settings or `global_override`
+/// can work inside standalone `GameOnly` (where `proxy-groups: []` and only built-in outbounds
+/// + any rendered GameOnly TCP proxy exist, `R7 P1-11`).
+///
+/// Mirrors `mihomo`'s `config/config.go:parseNameServer` and `tunnel/dns_dialer.go`:
+/// - Drops `ts://`, `tailscale://`, `et://`, `easytier://` unless the referenced proxy exists
+///   in `available_targets`.
+/// - Drops `dhcp://<iface>` (other than `dhcp://system`) unless `<iface>` is a real local OS
+///   network interface.
+/// - Parses `#fragment` `&`-separated tokens: bare tokens without `=` select `ProxyName`
+///   (looked up in Mihomo `Proxies()` first, then as a local OS interface name). Keeps built-in
+///   targets (`DIRECT`, `REJECT`, `REJECT-DROP`, `PASS`, `COMPATIBLE`, `RULES`) and rendered
+///   GameOnly proxies; drops known absent Daily proxies/groups and unknown proxy names that do
+///   not match a real local OS interface; preserves genuine local OS interface bindings!
+fn game_only_dns_upstream_supported(
+    raw: &str,
+    available_targets: &HashSet<&str>,
+    known_absent_targets: &HashSet<String>,
+    iface_exists: &dyn Fn(&str) -> bool,
+) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (base, frag_opt) = match trimmed.split_once('#') {
+        Some((b, f)) => (b.trim(), Some(f)),
+        None => (trimmed, None),
+    };
+    if base.is_empty() {
+        return false;
+    }
+
+    let base_lower = base.to_ascii_lowercase();
+    for scheme in ["ts://", "tailscale://", "et://", "easytier://"] {
+        if let Some(rest) = base_lower
+            .strip_prefix(scheme)
+            .and_then(|_| base.get(scheme.len()..))
+        {
+            let host = rest
+                .split(['/', '?', ':'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if host.is_empty() || !available_targets.contains(host) {
+                return false;
+            }
+        }
+    }
+    if base_lower.starts_with("dhcp://")
+        && let Some(rest) = base.get("dhcp://".len()..)
+    {
+        let iface = rest.trim();
+        if iface.is_empty() {
+            return false;
+        }
+        if !iface.eq_ignore_ascii_case("system") && !iface_exists(iface) {
+            return false;
+        }
+    }
+
+    if let Some(frag) = frag_opt {
+        let decoded = percent_decode_dns_fragment(frag);
+        let mut proxy_name = String::new();
+        for token in decoded.split('&') {
+            if !token.contains('=') {
+                proxy_name = token.to_string();
+            }
+        }
+        if !proxy_name.is_empty() {
+            if available_targets.contains(proxy_name.as_str()) {
+                return true;
+            }
+            if known_absent_targets.contains(proxy_name.as_str()) {
+                return false;
+            }
+            return iface_exists(&proxy_name);
+        }
+    }
+
+    true
+}
+
+/// Sanitize a `global_override.dns.nameserver-policy` key for standalone `GameOnly`
+/// (which emits zero `rule-providers`, `R8 P1-02`):
+/// Mirrors Mihomo `config/config.go:parseNameServerPolicy`:
+/// - Drops keys prefixed with `rule-set:` (single or comma-separated).
+/// - Keeps `geosite:...` keys verbatim (Mihomo splits `geosite:a,b` as geosite entries).
+/// - For comma-separated domain keys (e.g. `"+.corp.internal,rule-set:corp-private"`),
+///   strips any subkey starting with `rule-set:` and rejoins remaining subkeys so valid
+///   corporate domains survive while omitted rule-sets never fail `mihomo -t`!
+fn sanitize_game_only_ns_policy_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("rule-set:") {
+        return None;
+    }
+    if lower.starts_with("geosite:") {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.contains(',') {
+        let kept: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|sub| {
+                !sub.is_empty() && !sub.to_ascii_lowercase().starts_with("rule-set:")
+            })
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        return Some(kept.join(","));
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_game_only_dns_upstreams(
+    servers: &[String],
+    available_targets: &HashSet<&str>,
+    known_absent_targets: &HashSet<String>,
+    iface_exists: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    servers
+        .iter()
+        .filter(|s| {
+            game_only_dns_upstream_supported(
+                s,
+                available_targets,
+                known_absent_targets,
+                iface_exists,
+            )
+        })
+        .cloned()
+        .collect()
 }
 
 fn is_reserved_builtin(name: &str) -> bool {
@@ -2421,17 +2612,35 @@ fn emit_typed_game_boost_rules(
 
 /// Render minimal standalone `GameOnly` Mihomo TUN configuration (Daily VPN OFF + Game Boost ON):
 /// safeguards, optional single pinned Exit TCP outbound, hidden `__mh_game_accel__` UDP outbound,
-/// Bulk CDN DIRECT + Game UDP/TCP rules, ZERO system DNS hijacking (`dns.enable: false`, no
-/// `dns-hijack`), RFC 5737 `192.0.2.1/30` TUN address + `198.18.0.0/15` Fake-IP exclusion so
-/// LAN/router transparent proxies (e.g. ShellCrash) and all non-game apps keep working untouched,
-/// `MATCH,DIRECT`, and ZERO daily proxy-groups, subscriptions rules, App Rules, adblock,
-/// rule-providers, or `tls-fallback`.
+/// Bulk CDN DIRECT + Game UDP/TCP rules, split `redir-host` DNS (`nameserver: ["system"]` by
+/// default — or user-configured `tuning.dns_nameservers` — plus any `global_override` `hosts:`
+/// and `dns.nameserver-policy`, so corporate split-DNS, private LAN zones, and home-router
+/// transparent proxies such as ShellCrash keep resolving seamlessly + encrypted IP-DoH
+/// `nameserver-policy` / `proxy-server-nameserver` so active game domains and game proxy/relay
+/// hosts ALWAYS resolve to real public IPs and enter `GameOnly` Wintun), RFC 5737 `192.0.2.1/30`
+/// TUN address + `198.18.0.0/15` Fake-IP exclusion, `MATCH,DIRECT`, and ZERO daily proxy-groups,
+/// subscription rules, App Rules, adblock, rule-providers, or `tls-fallback`.
 fn render_game_only_mihomo_config(
     input: &MihomoConfigInput<'_>,
     tuning: Option<&AdvancedVpnSettings>,
+    global_override: Option<&ParsedProfileOverride>,
     gb: &GameBoostMihomoTuning,
 ) -> MihomoRenderedConfig {
-    let ipv6 = ipv6_enabled(input.ipv6_policy);
+    let local_ifaces = local_os_interface_names();
+    render_game_only_mihomo_config_with_iface_check(input, tuning, global_override, gb, &|name| {
+        local_ifaces.contains(name)
+    })
+}
+
+fn render_game_only_mihomo_config_with_iface_check(
+    input: &MihomoConfigInput<'_>,
+    tuning: Option<&AdvancedVpnSettings>,
+    global_override: Option<&ParsedProfileOverride>,
+    gb: &GameBoostMihomoTuning,
+    iface_exists: &dyn Fn(&str) -> bool,
+) -> MihomoRenderedConfig {
+    let tun_ipv6 = ipv6_enabled(input.ipv6_policy);
+    let dns_ipv6 = game_only_dns_ipv6_enabled(input.ipv6_policy);
     let (base_proxies, uses_legacy_bridge) =
         build_proxies(input.subscription_profile, input.topology);
 
@@ -2610,7 +2819,12 @@ fn render_game_only_mihomo_config(
     yaml.push_str("allow-lan: false\n");
     yaml.push_str("bind-address: \"127.0.0.1\"\n");
     yaml.push_str("mode: rule\n");
-    yaml.push_str(&format!("ipv6: {ipv6}\n"));
+    // Separate DNS AAAA resolution from TUN IPv6 routing (`R7 P1-10`): Mihomo computes
+    // effective DNS IPv6 as `dns.ipv6 && general.ipv6` (`hub/executor/executor.go:249`).
+    // Under `prefer_ipv4`/`allow_direct`, keep `ipv6: true` + `dns.ipv6: true` so intercepted
+    // AAAA-only lookups keep working while clearing `tun.inet6-address: []` so non-game IPv6
+    // traffic bypasses TUN directly over the native OS stack!
+    yaml.push_str(&format!("ipv6: {dns_ipv6}\n"));
     yaml.push_str(&format!("keep-alive-idle: {DEFAULT_KEEP_ALIVE_IDLE_SECS}\n"));
     yaml.push_str(&format!(
         "keep-alive-interval: {DEFAULT_KEEP_ALIVE_INTERVAL_SECS}\n"
@@ -2624,30 +2838,275 @@ fn render_game_only_mihomo_config(
     ));
     yaml.push_str(&format!("secret: {}\n", yaml_str(input.ctrl_secret)));
     yaml.push_str("profile:\n  store-selected: false\n  store-fake-ip: false\n");
+    // In-process NTP clock-offset sync (`write-to-system: false`) keeps SS2022 timestamps valid
+    // even when the host OS clock drifts, without modifying the OS clock (`P1-1`).
+    yaml.push_str("ntp:\n");
+    yaml.push_str("  enable: true\n");
+    yaml.push_str("  write-to-system: false\n");
+    yaml.push_str("  server: \"ntp.aliyun.com\"\n");
+    yaml.push_str("  port: 123\n");
+    yaml.push_str("  interval: 30\n");
 
     yaml.push_str("tun:\n");
     yaml.push_str("  enable: true\n");
     yaml.push_str(&format!("  stack: {tun_stack_effective}\n"));
-    // GameOnly MUST NOT enforce strict-route or hijack OS DNS; all non-game apps must keep
-    // their native OS DNS and upstream LAN/router routing (including Fake-IP proxies) intact.
+    // GameOnly MUST NOT enforce strict-route; all non-game apps keep their upstream
+    // LAN/router routing (including ShellCrash Fake-IP `198.18.0.0/15`) intact.
     yaml.push_str("  strict-route: false\n");
     yaml.push_str(&format!("  mtu: {GAME_BOOST_TUN_MTU}\n"));
     yaml.push_str(&format!("  udp-timeout: {DEFAULT_TUN_UDP_TIMEOUT_SECS}\n"));
     yaml.push_str("  auto-route: true\n");
     yaml.push_str("  auto-detect-interface: true\n");
+    if dns_ipv6 && !tun_ipv6 {
+        // Explicit empty `inet6-address` overrides Mihomo's default `fdfe:dcba:9876::1/126`
+        // so `prefer_ipv4`/`allow_direct` installs ZERO IPv6 TUN routes while keeping DNS AAAA
+        // lookups enabled (`R7 P1-10`).
+        yaml.push_str("  inet6-address: []\n");
+    }
+    yaml.push_str("  dns-hijack:\n");
+    yaml.push_str("    - \"any:53\"\n");
+    yaml.push_str("    - \"tcp://any:53\"\n");
     yaml.push_str("  route-exclude-address:\n");
     for cidr in excludes {
         yaml.push_str(&format!("    - {}\n", yaml_str(&cidr)));
     }
 
-    // Explicitly disable Mihomo DNS interception in GameOnly so OS/router DNS stays untouched.
-    // Mihomo v1.19.32's `parseTun` derives the TUN IPv4 /30 from `dns.fake-ip-range` even when
-    // `dns.enable: false` (top-level `tun.inet4-address` is ignored by `RawTun`), so pinning
-    // `fake-ip-range: 192.0.2.1/30` keeps the Meta adapter strictly off `198.18.0.0/15`!
+    // Build exact available vs known-absent outbound sets so inherited Daily DNS upstreams
+    // referencing absent proxy groups (e.g. `#WorkProxy` or `#🚀 节点选择`) are dropped while
+    // genuine local OS interface bindings (e.g. `#Ethernet`) and built-ins (`#DIRECT`) are
+    // preserved (`R7 P1-11`).
+    let mut available_dns_targets: HashSet<&str> = [
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "PASS",
+        "COMPATIBLE",
+        "RULES",
+    ]
+    .into_iter()
+    .collect();
+    for p in &proxies {
+        available_dns_targets.insert(p.name.as_str());
+    }
+    let mut known_absent_daily_targets: HashSet<String> = HashSet::new();
+    for built_in_group in [
+        GROUP_NODE_SELECT,
+        GROUP_AUTO_SELECT,
+        GROUP_FAILOVER,
+        GROUP_LOAD_BALANCE,
+        GROUP_DOMESTIC,
+        GROUP_ADBLOCK,
+        GROUP_FINAL,
+        GROUP_SHARED_AUTH,
+        GROUP_GLOBAL_DIRECT,
+    ] {
+        known_absent_daily_targets.insert(built_in_group.to_string());
+    }
+    for &(bg, _) in CANONICAL_BUSINESS_GROUPS {
+        known_absent_daily_targets.insert(bg.to_string());
+    }
+    for &rg in CANONICAL_REGION_ORDER {
+        known_absent_daily_targets.insert(rg.to_string());
+    }
+    for p in &base_proxies {
+        if !available_dns_targets.contains(p.name.as_str()) {
+            known_absent_daily_targets.insert(p.name.clone());
+        }
+    }
+    if let Some(sub) = input.subscription_profile {
+        for g in &sub.confirmed_ip_groups {
+            if !g.group_name.trim().is_empty() {
+                known_absent_daily_targets.insert(g.group_name.trim().to_string());
+            }
+        }
+    }
+    if let Some(ov) = global_override {
+        for p in ov.prepend_proxies.iter().chain(ov.append_proxies.iter()) {
+            if !available_dns_targets.contains(p.name.as_str()) {
+                known_absent_daily_targets.insert(p.name.clone());
+            }
+        }
+        for g in ov
+            .prepend_proxy_groups
+            .iter()
+            .chain(ov.append_proxy_groups.iter())
+        {
+            known_absent_daily_targets.insert(g.name.clone());
+        }
+    }
+
+    // Preserve user `hosts:` and `dns.nameserver-policy` / `dns.use-hosts` from `global_override`
+    // so corporate split-DNS zones and private LAN hostnames remain reachable in `GameOnly`
+    // (`P1-07`), filtering out upstreams bound to absent Daily proxy groups and `rule-set:` keys
+    // that depend on omitted Daily `rule-providers` (`R7 P1-11`).
+    let mut game_only_ns_policy: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut game_only_use_hosts: Option<bool> = None;
+    if let Some(ov) = global_override {
+        if !ov.hosts.is_empty() {
+            yaml.push_str("hosts:\n");
+            for (domain, ips) in &ov.hosts {
+                if ips.len() == 1 {
+                    yaml.push_str(&format!(
+                        "  {}: {}\n",
+                        yaml_str(domain),
+                        yaml_str(&ips[0])
+                    ));
+                } else {
+                    yaml.push_str(&format!("  {}:\n", yaml_str(domain)));
+                    for ip in ips {
+                        yaml.push_str(&format!("    - {}\n", yaml_str(ip)));
+                    }
+                }
+            }
+        }
+        game_only_use_hosts = ov
+            .dns
+            .use_hosts
+            .or_else(|| (!ov.hosts.is_empty()).then_some(true));
+        for (pat, servers) in &ov.dns.nameserver_policy {
+            let Some(clean_pat) = sanitize_game_only_ns_policy_key(pat) else {
+                continue;
+            };
+            let filtered = sanitize_game_only_dns_upstreams(
+                servers,
+                &available_dns_targets,
+                &known_absent_daily_targets,
+                iface_exists,
+            );
+            if !filtered.is_empty() {
+                game_only_ns_policy.insert(clean_pat, filtered);
+            }
+        }
+    }
+
+    // Collect active game domains + game CDN domains + non-IP game proxy/relay/control-plane
+    // hostnames that MUST resolve to real public IPs via encrypted IP-DoH so an upstream
+    // transparent UDP/53 Fake-IP proxy (e.g. home-router ShellCrash) can never hijack game
+    // traffic or relay endpoints into `198.18.0.0/15`, while all non-game domains preserve the
+    // host's configured OS / private / split-DNS resolvers (`nameserver: ["system"]` or custom
+    // `tuning.dns_nameservers`, `P1-07`)!
+    let doh_servers = vec![
+        "https://223.5.5.5/dns-query".to_string(),
+        "https://1.12.12.12/dns-query".to_string(),
+    ];
+    let mut push_doh_domain = |raw: &str, suffix_wildcard: bool| {
+        let norm = raw
+            .trim()
+            .trim_start_matches("+.")
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if norm.is_empty()
+            || norm.parse::<IpAddr>().is_ok()
+            || norm
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, ',' | '/' | '\\'))
+        {
+            return;
+        }
+        let pat = if suffix_wildcard {
+            format!("+.{norm}")
+        } else {
+            norm
+        };
+        game_only_ns_policy.insert(pat, doh_servers.clone());
+    };
+    for dom in &gb.game_domains {
+        push_doh_domain(dom, true);
+    }
+    if gb.has_selectors() {
+        let cdn_domains: Vec<&str> = if gb.bulk_cdn_domains.is_empty() {
+            super::game_boost::COEXIST_BULK_CDN_BYPASS_DOMAINS.to_vec()
+        } else {
+            gb.bulk_cdn_domains.iter().map(String::as_str).collect()
+        };
+        for dom in cdn_domains {
+            push_doh_domain(dom, true);
+        }
+    }
+    for p in &proxies {
+        if let RenderedProxyTransport::Native { server, .. } = &p.transport {
+            push_doh_domain(server, false);
+        }
+    }
+    push_doh_domain("ntp.aliyun.com", false);
+    if let Some(topo) = input.topology {
+        for host in &topo.control_plane_hosts {
+            push_doh_domain(host, false);
+        }
+        for entry in &topo.granted_entries {
+            for ep in &entry.endpoints {
+                push_doh_domain(&ep.host, false);
+            }
+        }
+        for exit in &topo.visible_exits {
+            for ep in &exit.direct_endpoints {
+                push_doh_domain(&ep.host, false);
+            }
+        }
+    }
+
+    // Enable `redir-host` DNS in GameOnly so:
+    // 1. Wintun's `192.0.2.2:53` DNS server ALWAYS answers cleanly (zero SERVFAIL even on older
+    //    Mihomo cores without `EXP_DisableDNSHijack`).
+    // 2. Non-game domains use `nameserver: ["system"]` (or user-configured `tuning.dns_nameservers`)
+    //    bound to the physical uplink via `auto-detect-interface: true` (skipping blacklisted Wintun
+    //    `192.0.2.2`), preserving private LAN zones, corporate split DNS, ISP DHCP DNS, AND
+    //    home-router ShellCrash transparent UDP/53 Fake-IP resolution (`198.18.x.x`) seamlessly (`P1-07`)!
+    // 3. Game domains + game TCP proxy / relay hostnames resolve over literal-IP HTTPS DoH
+    //    (`https://223.5.5.5/dns-query`, `https://1.12.12.12/dns-query`) — zero DNS bootstrap cycle,
+    //    immune to router UDP/53 Fake-IP hijacking, and bound to physical NIC (zero TUN loop).
+    // 4. `fake-ip-range: 192.0.2.1/30` keeps the Meta TUN adapter strictly off `198.18.0.0/15`.
     yaml.push_str("dns:\n");
-    yaml.push_str("  enable: false\n");
+    yaml.push_str("  enable: true\n");
+    yaml.push_str(&format!("  ipv6: {dns_ipv6}\n"));
     yaml.push_str("  enhanced-mode: redir-host\n");
     yaml.push_str("  fake-ip-range: 192.0.2.1/30\n");
+    if let Some(use_hosts) = game_only_use_hosts {
+        yaml.push_str(&format!("  use-hosts: {use_hosts}\n"));
+    }
+    yaml.push_str("  default-nameserver:\n");
+    yaml.push_str("    - 223.5.5.5\n");
+    yaml.push_str("    - 119.29.29.29\n");
+    yaml.push_str("  proxy-server-nameserver:\n");
+    yaml.push_str("    - \"https://223.5.5.5/dns-query\"\n");
+    yaml.push_str("    - \"https://1.12.12.12/dns-query\"\n");
+    yaml.push_str("  nameserver:\n");
+    let effective_nameservers = tuning
+        .and_then(|t| t.dns_nameservers.as_deref())
+        .map(|list| {
+            sanitize_game_only_dns_upstreams(
+                list,
+                &available_dns_targets,
+                &known_absent_daily_targets,
+                iface_exists,
+            )
+        })
+        .filter(|list| !list.is_empty());
+    if let Some(custom_ns) = effective_nameservers {
+        for ns in custom_ns {
+            yaml.push_str(&format!("    - {}\n", yaml_str(&ns)));
+        }
+    } else {
+        yaml.push_str("    - \"system\"\n");
+    }
+    if !game_only_ns_policy.is_empty() {
+        yaml.push_str("  nameserver-policy:\n");
+        for (key, servers) in &game_only_ns_policy {
+            if servers.len() == 1 {
+                yaml.push_str(&format!(
+                    "    {}: {}\n",
+                    yaml_str(key),
+                    yaml_str(&servers[0])
+                ));
+            } else {
+                yaml.push_str(&format!("    {}:\n", yaml_str(key)));
+                for srv in servers {
+                    yaml.push_str(&format!("      - {}\n", yaml_str(srv)));
+                }
+            }
+        }
+    }
 
     yaml.push_str("sniffer:\n");
     yaml.push_str("  enable: true\n");
@@ -2701,6 +3160,7 @@ fn render_game_only_mihomo_config(
         uses_legacy_bridge: uses_legacy_bridge && !proxies.is_empty(),
         game_only_mode: true,
         hidden_game_accel_emitted,
+        rendered_game_accel_adapter: hidden_adapter.map(|a| (a.socks5_port, a.adapter_gen)),
         unresolved_pinned_game_target,
         tun_enabled: true,
         tun_extra_exclude_ips: input.extra_exclude_ips.to_vec(),
@@ -2719,7 +3179,7 @@ pub fn render_mihomo_config_with_game_boost(
         && gb.enabled
         && gb.game_only_mode
     {
-        return render_game_only_mihomo_config(input, tuning, gb);
+        return render_game_only_mihomo_config(input, tuning, global_override, gb);
     }
 
     let preset_trim = input.template_preset.trim();
@@ -3928,6 +4388,14 @@ pub fn render_mihomo_config_with_game_boost(
     yaml.push_str(&format!(
         "profile:\n  store-selected: true\n  store-fake-ip: {is_fake_ip}\n"
     ));
+    // In-process NTP clock-offset sync (`write-to-system: false`) keeps SS2022 timestamps valid
+    // even when the host OS clock drifts, without modifying the OS clock (`P1-1`).
+    yaml.push_str("ntp:\n");
+    yaml.push_str("  enable: true\n");
+    yaml.push_str("  write-to-system: false\n");
+    yaml.push_str("  server: \"ntp.aliyun.com\"\n");
+    yaml.push_str("  port: 123\n");
+    yaml.push_str("  interval: 30\n");
 
     let overrides_slice = [global_override, profile_override];
 
@@ -4270,6 +4738,7 @@ pub fn render_mihomo_config_with_game_boost(
         uses_legacy_bridge,
         game_only_mode: false,
         hidden_game_accel_emitted,
+        rendered_game_accel_adapter: hidden_game_adapter.map(|a| (a.socks5_port, a.adapter_gen)),
         unresolved_pinned_game_target,
         tun_enabled: input.gateway_mode.eq_ignore_ascii_case("tun")
             || surgical_game_tun_with_proxy
@@ -6786,13 +7255,30 @@ append-rules:
         let go_excludes = yaml_nested_list(&go_tun, "route-exclude-address");
         assert!(go_excludes.iter().any(|x| x == "198.18.0.0/15"));
         assert!(go_excludes.iter().any(|x| x == "fc00::/16"));
+        let go_hijack = yaml_nested_list(&go_tun, "dns-hijack");
+        assert!(go_hijack.iter().any(|x| x == "any:53"));
+        assert!(go_hijack.iter().any(|x| x == "tcp://any:53"));
         let go_dns = yaml_top_section(&go_rendered.yaml, "dns");
-        assert_eq!(yaml_scalar_in_section(&go_dns, "enable").as_deref(), Some("false"));
+        assert_eq!(yaml_scalar_in_section(&go_dns, "enable").as_deref(), Some("true"));
         assert_eq!(yaml_scalar_in_section(&go_dns, "enhanced-mode").as_deref(), Some("redir-host"));
         assert_eq!(yaml_scalar_in_section(&go_dns, "fake-ip-range").as_deref(), Some("192.0.2.1/30"));
+        assert_eq!(
+            yaml_nested_list(&go_dns, "nameserver"),
+            vec!["system".to_string()]
+        );
+        assert_eq!(
+            yaml_nested_list(&go_dns, "proxy-server-nameserver"),
+            vec![
+                "https://223.5.5.5/dns-query".to_string(),
+                "https://1.12.12.12/dns-query".to_string(),
+            ]
+        );
+        assert!(go_dns.contains("  nameserver-policy:\n"));
+        assert!(go_dns.contains("\"+.steampowered.com\":\n"));
+        assert!(go_dns.contains("\"+.steamserver.net\":\n"));
+        assert!(!go_dns.contains("  fallback:\n"));
         assert!(go_rendered.effective_rules.iter().any(|r| r == "PROCESS-NAME,meshharbord.exe,DIRECT"));
         assert!(go_rendered.effective_rules.iter().any(|r| r == "PROCESS-NAME,meshharbord,DIRECT"));
-        assert!(!go_rendered.yaml.contains("dns-hijack:"));
         assert!(go_rendered.yaml.contains("  mtu: 1360\n"));
         assert!(go_rendered.yaml.contains("proxy-groups: []\n"));
         assert!(!go_rendered.yaml.contains("tls-fallback:"));
@@ -6894,6 +7380,279 @@ append-rules:
         let mut tampered = rendered.clone();
         tampered.hidden_game_accel_emitted = false;
         assert!(preflight_validate_rendered_mihomo_yaml(&tampered, true).is_err());
+    }
+
+    #[test]
+    fn game_only_dns_preserves_shellcrash_non_game_and_uses_doh_for_all_presets_and_proxy_hosts() {
+        let mut topo = sample_topo();
+        topo.control_plane_hosts = vec!["www.itachi.fans".into(), "203.0.113.5".into()];
+        topo.granted_entries[0].endpoints = vec![VpnProtocolEndpoint {
+            protocol: "mhgame1".into(),
+            host: "entry-hk.itachi.fans".into(),
+            port: 43650,
+            sni: None,
+            public_key: None,
+            short_id: None,
+            server_ipsk_b64: None,
+            obfs: None,
+            obfs_password: None,
+            alpn: Vec::new(),
+            skip_cert_verify: false,
+            supports_ipv6: false,
+            supports_udp: true,
+        }];
+        topo.visible_exits[0].direct_endpoints = vec![VpnProtocolEndpoint {
+            protocol: "ss2022".into(),
+            host: "gen2.itachi.fans".into(),
+            port: 18388,
+            sni: None,
+            public_key: None,
+            short_id: None,
+            server_ipsk_b64: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+            obfs: None,
+            obfs_password: None,
+            alpn: Vec::new(),
+            skip_cert_verify: false,
+            supports_ipv6: false,
+            supports_udp: true,
+        }];
+
+        let adapter = GameBoostLoopbackAdapter {
+            socks5_port: 44123,
+            username: "mhgb".into(),
+            password: "secret-password".into(),
+            adapter_gen: 7,
+        };
+        let mk_input = || MihomoConfigInput {
+            gateway_mode: "tun",
+            route_mode: "rule",
+            listen_port: 0,
+            redir_port: 0,
+            tproxy_port: 0,
+            dns_port: 0,
+            routing_mark: None,
+            allow_lan: false,
+            ipv6_policy: "disable",
+            cn_bypass: false,
+            adblock_enabled: false,
+            template_preset: "none",
+            custom_rules: &[],
+            topology: Some(&topo),
+            subscription_profile: None,
+            template: None,
+            bridge_port: 19001,
+            bridge_secret: "bridge-sec",
+            ctrl_port: 19002,
+            ctrl_secret: "ctrl-sec",
+            extra_exclude_ips: &[],
+        };
+
+        // Verify Dota 2 preset + proxy server hostname (`gen2.itachi.fans`) + control-plane/entry hosts.
+        let dota_cfg = meshharbor_node_core::vpn_policy::GameBoostConfig {
+            enabled: true,
+            standalone_without_vpn: true,
+            active_preset_id: "dota2".into(),
+            ..Default::default()
+        }
+        .normalize();
+        let dota_tuning = GameBoostMihomoTuning::from_runtime(
+            &dota_cfg,
+            Some("HK-BGP-01".into()),
+            true,
+            Some(adapter.clone()),
+            true,
+        );
+        let rendered = compile_candidate_with_game_boost(
+            &mk_input(),
+            None,
+            None,
+            None,
+            Some(&dota_tuning),
+        )
+        .expect("GameOnly Dota 2 config must compile and pass preflight");
+
+        let dns_sec = yaml_top_section(&rendered.yaml, "dns");
+        let ntp_sec = yaml_top_section(&rendered.yaml, "ntp");
+        assert_eq!(yaml_scalar_in_section(&ntp_sec, "enable").as_deref(), Some("true"));
+        assert_eq!(
+            yaml_scalar_in_section(&ntp_sec, "write-to-system").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            yaml_scalar_in_section(&ntp_sec, "server").as_deref(),
+            Some("ntp.aliyun.com")
+        );
+        assert_eq!(yaml_scalar_in_section(&ntp_sec, "port").as_deref(), Some("123"));
+        assert_eq!(yaml_scalar_in_section(&ntp_sec, "interval").as_deref(), Some("30"));
+
+        // Verify normal Daily VPN config also renders non-intrusive in-process NTP for SS2022.
+        let daily_rendered = compile_candidate_with_options(&mk_input(), None, None, None)
+            .expect("Daily VPN config must compile");
+        let daily_ntp = yaml_top_section(&daily_rendered.yaml, "ntp");
+        assert_eq!(yaml_scalar_in_section(&daily_ntp, "enable").as_deref(), Some("true"));
+        assert_eq!(
+            yaml_scalar_in_section(&daily_ntp, "write-to-system").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            yaml_scalar_in_section(&daily_ntp, "server").as_deref(),
+            Some("ntp.aliyun.com")
+        );
+        assert_eq!(yaml_scalar_in_section(&dns_sec, "enable").as_deref(), Some("true"));
+        assert_eq!(
+            yaml_scalar_in_section(&dns_sec, "enhanced-mode").as_deref(),
+            Some("redir-host")
+        );
+        assert_eq!(
+            yaml_scalar_in_section(&dns_sec, "fake-ip-range").as_deref(),
+            Some("192.0.2.1/30")
+        );
+        // Default `"system"` nameserver preserves host OS / corporate split-DNS / LAN / ShellCrash
+        // transparent UDP/53 resolution for non-game traffic (`P1-07`).
+        assert_eq!(
+            yaml_nested_list(&dns_sec, "default-nameserver"),
+            vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()]
+        );
+        assert_eq!(
+            yaml_nested_list(&dns_sec, "nameserver"),
+            vec!["system".to_string()]
+        );
+        assert_eq!(
+            yaml_nested_list(&dns_sec, "proxy-server-nameserver"),
+            vec![
+                "https://223.5.5.5/dns-query".to_string(),
+                "https://1.12.12.12/dns-query".to_string(),
+            ]
+        );
+        assert!(!dns_sec.contains("  fallback:\n"));
+        assert!(!dns_sec.contains("fallback-filter:"));
+
+        // Verify custom `AdvancedVpnSettings.dns_nameservers` + `global_override` private `hosts:`
+        // & corporate split-DNS `nameserver-policy` are preserved alongside game DoH policies (`P1-07`)!
+        let custom_adv = AdvancedVpnSettings {
+            dns_nameservers: Some(vec!["10.10.0.53".to_string(), "system".to_string()]),
+            ..Default::default()
+        };
+        let corp_ov = super::super::profile_overrides::parse_profile_override_yaml(
+            r#"
+hosts:
+  gitlab.corp.internal: 10.10.1.5
+dns:
+  nameserver-policy:
+    "+.corp.internal": "10.10.0.53"
+"#,
+        )
+        .unwrap();
+        let corp_rendered = compile_candidate_with_game_boost(
+            &mk_input(),
+            Some(&custom_adv),
+            Some(&corp_ov),
+            None,
+            Some(&dota_tuning),
+        )
+        .expect("GameOnly with corporate split-DNS must compile");
+        let corp_hosts = yaml_top_section(&corp_rendered.yaml, "hosts");
+        assert!(corp_hosts.contains("\"gitlab.corp.internal\": \"10.10.1.5\""));
+        let corp_dns = yaml_top_section(&corp_rendered.yaml, "dns");
+        assert_eq!(yaml_scalar_in_section(&corp_dns, "use-hosts").as_deref(), Some("true"));
+        assert_eq!(
+            yaml_nested_list(&corp_dns, "nameserver"),
+            vec!["10.10.0.53".to_string(), "system".to_string()]
+        );
+        assert!(
+            corp_dns.contains("    \"+.corp.internal\": \"10.10.0.53\""),
+            "GameOnly must preserve corporate split-DNS nameserver-policy in:\n{corp_dns}"
+        );
+        assert!(
+            corp_dns.contains("    \"+.dota2.com\":\n      - \"https://223.5.5.5/dns-query\""),
+            "GameOnly must still route game domains over DoH alongside corporate split-DNS"
+        );
+
+        // R4 P2-01: Explicit `dns.use-hosts: false` MUST be respected even when `hosts:` is non-empty!
+        let corp_ov_hosts_disabled = super::super::profile_overrides::parse_profile_override_yaml(
+            r#"
+hosts:
+  gitlab.corp.internal: 10.10.1.5
+dns:
+  use-hosts: false
+"#,
+        )
+        .unwrap();
+        let corp_disabled_rendered = compile_candidate_with_game_boost(
+            &mk_input(),
+            Some(&custom_adv),
+            Some(&corp_ov_hosts_disabled),
+            None,
+            Some(&dota_tuning),
+        )
+        .expect("GameOnly with explicit use-hosts: false must compile");
+        let corp_disabled_dns = yaml_top_section(&corp_disabled_rendered.yaml, "dns");
+        assert_eq!(
+            yaml_scalar_in_section(&corp_disabled_dns, "use-hosts").as_deref(),
+            Some("false"),
+            "explicit persisted dns.use-hosts: false must NOT be overridden by non-empty hosts:"
+        );
+
+        for expected_key in [
+            "+.dota2.com",
+            "+.steampowered.com",
+            "+.steamserver.net",
+            "+.steamcommunity.com",
+            "+.valvesoftware.com",
+            "+.steamstatic.com",
+            "+.steamcontent.com",
+            "gen2.itachi.fans",
+            "ntp.aliyun.com",
+            "www.itachi.fans",
+            "entry-hk.itachi.fans",
+        ] {
+            let needle = format!("    \"{expected_key}\":\n      - \"https://223.5.5.5/dns-query\"\n      - \"https://1.12.12.12/dns-query\"");
+            assert!(
+                dns_sec.contains(&needle),
+                "expected DoH nameserver-policy entry for `{expected_key}` in:\n{dns_sec}"
+            );
+        }
+        // Non-game domains must NEVER be forced onto DoH policy (preserving router ShellCrash).
+        assert!(!dns_sec.contains("openai.com"));
+        assert!(!dns_sec.contains("google.com"));
+        assert!(!dns_sec.contains("github.com"));
+        // Literal IP control-plane hosts must NOT be put into nameserver-policy.
+        assert!(!dns_sec.contains("203.0.113.5"));
+
+        // Verify ALL 22 built-in game presets emit every bypass_domain into DoH nameserver-policy.
+        for preset in meshharbor_node_core::vpn_policy::builtin_game_boost_presets() {
+            let cfg = meshharbor_node_core::vpn_policy::GameBoostConfig {
+                enabled: true,
+                standalone_without_vpn: true,
+                active_preset_id: preset.id.clone(),
+                ..Default::default()
+            }
+            .normalize();
+            let tuning = GameBoostMihomoTuning::from_runtime(
+                &cfg,
+                Some("HK-BGP-01".into()),
+                true,
+                Some(adapter.clone()),
+                true,
+            );
+            let out = compile_candidate_with_game_boost(
+                &mk_input(),
+                None,
+                None,
+                None,
+                Some(&tuning),
+            )
+            .unwrap_or_else(|e| panic!("GameOnly compile failed for preset `{}`: {e}", preset.id));
+            let sec = yaml_top_section(&out.yaml, "dns");
+            for dom in &preset.bypass_domains {
+                let pat = format!("    \"+.{dom}\":\n      - \"https://223.5.5.5/dns-query\"\n");
+                assert!(
+                    sec.contains(&pat),
+                    "preset `{}` missing DoH policy for `+.{dom}`",
+                    preset.id
+                );
+            }
+        }
     }
 
     #[test]
@@ -7304,5 +8063,185 @@ prepend-rules:
         assert_eq!(rendered.auto_protocol_candidates.len(), 1);
         assert_eq!(rendered.auto_protocol_candidates[0].name, "Houston(po0-gz) #2");
         assert_eq!(rendered.auto_protocol_candidates[0].exit_id, "exit-houston-1");
+    }
+
+    #[test]
+    fn r7_p1_10_p1_11_game_only_separates_dns_ipv6_and_sanitizes_absent_proxy_dns_upstreams() {
+        let gb = GameBoostMihomoTuning {
+            enabled: true,
+            game_only_mode: true,
+            processes: vec!["dota2.exe".into()],
+            cidrs: Vec::new(),
+            game_domains: vec!["dota2.com".into()],
+            bulk_cdn_domains: Vec::new(),
+            pinned_tcp_target: None,
+            strict_pinned_target: false,
+            loopback_adapter: None,
+        };
+        let base_input = |ipv6_policy: &'static str| MihomoConfigInput {
+            gateway_mode: "off",
+            route_mode: "rule",
+            listen_port: 7890,
+            redir_port: DEFAULT_REDIR_PORT,
+            tproxy_port: DEFAULT_TPROXY_PORT,
+            dns_port: 1053,
+            routing_mark: None,
+            allow_lan: false,
+            ipv6_policy,
+            cn_bypass: true,
+            adblock_enabled: false,
+            template_preset: "none",
+            custom_rules: &[],
+            topology: None,
+            subscription_profile: None,
+            template: None,
+            bridge_port: 41234,
+            bridge_secret: "s",
+            ctrl_port: 49090,
+            ctrl_secret: "c",
+            extra_exclude_ips: &[],
+        };
+
+        // 1. R7 P1-10: Default `prefer_ipv4` MUST keep top-level `ipv6: true` and `dns.ipv6: true`
+        //    (so Mihomo's intercepted DNS resolver resolves AAAA-only corporate hosts) while
+        //    explicitly clearing `tun.inet6-address: []` so IPv6 traffic bypasses TUN directly!
+        let pref_v4 = render_game_only_mihomo_config_with_iface_check(
+            &base_input("prefer_ipv4"),
+            None,
+            None,
+            &gb,
+            &|_| false,
+        );
+        assert!(pref_v4.yaml.lines().any(|l| l == "ipv6: true"));
+        let dns_pref = yaml_top_section(&pref_v4.yaml, "dns");
+        assert_eq!(yaml_scalar_in_section(&dns_pref, "ipv6").as_deref(), Some("true"));
+        let tun_pref = yaml_top_section(&pref_v4.yaml, "tun");
+        assert_eq!(
+            yaml_scalar_in_section(&tun_pref, "inet6-address").as_deref(),
+            Some("[]"),
+            "prefer_ipv4 GameOnly must keep TUN IPv4-only via empty inet6-address while enabling DNS AAAA (R7 P1-10)"
+        );
+
+        // `dual_stack` keeps `ipv6: true`, `dns.ipv6: true`, and does NOT suppress `tun.inet6-address`.
+        let dual = render_game_only_mihomo_config_with_iface_check(
+            &base_input("dual_stack"),
+            None,
+            None,
+            &gb,
+            &|_| false,
+        );
+        assert!(dual.yaml.lines().any(|l| l == "ipv6: true"));
+        let dns_dual = yaml_top_section(&dual.yaml, "dns");
+        assert_eq!(yaml_scalar_in_section(&dns_dual, "ipv6").as_deref(), Some("true"));
+        let tun_dual = yaml_top_section(&dual.yaml, "tun");
+        assert_eq!(yaml_scalar_in_section(&tun_dual, "inet6-address"), None);
+
+        // Explicit `disable` suppresses both top-level `ipv6: false` and `dns.ipv6: false`.
+        let dis = render_game_only_mihomo_config_with_iface_check(
+            &base_input("disable"),
+            None,
+            None,
+            &gb,
+            &|_| false,
+        );
+        assert!(dis.yaml.lines().any(|l| l == "ipv6: false"));
+        let dns_dis = yaml_top_section(&dis.yaml, "dns");
+        assert_eq!(yaml_scalar_in_section(&dns_dis, "ipv6").as_deref(), Some("false"));
+
+        // 2. R7 P1-11: Sole Daily upstream referencing absent `#WorkProxy` MUST be dropped and
+        //    fall back to `"system"`, while genuine local OS interface bindings (`#Ethernet`,
+        //    `#Wi-Fi%202`, `dhcp://Ethernet`) and built-ins (`#DIRECT`, `#h3=true&ecs=...`)
+        //    are preserved — across BOTH `nameserver` AND `global_override.dns.nameserver_policy`!
+        let only_absent_tuning = AdvancedVpnSettings {
+            dns_nameservers: Some(vec![
+                "https://1.1.1.1/dns-query#WorkProxy".into(),
+                "ts://tailscale-dns".into(),
+                "dhcp://MissingAdapter".into(),
+            ]),
+            ..Default::default()
+        };
+        let fallback_sys = render_game_only_mihomo_config_with_iface_check(
+            &base_input("prefer_ipv4"),
+            Some(&only_absent_tuning),
+            None,
+            &gb,
+            &|iface| matches!(iface, "Ethernet" | "Wi-Fi 2"),
+        );
+        let ns_fallback = yaml_nested_list(&yaml_top_section(&fallback_sys.yaml, "dns"), "nameserver");
+        assert_eq!(
+            ns_fallback,
+            vec!["system".to_string()],
+            "when all inherited Daily DNS upstreams depend on absent proxies, GameOnly must fall back to system (R7 P1-11)"
+        );
+
+        let mixed_tuning = AdvancedVpnSettings {
+            dns_nameservers: Some(vec![
+                "https://1.1.1.1/dns-query#WorkProxy".into(),
+                "https://8.8.8.8/dns-query#Ethernet".into(),
+                "https://9.9.9.9/dns-query#h3=true&Wi-Fi%202".into(),
+                "https://223.5.5.5/dns-query#DIRECT".into(),
+                "https://1.12.12.12/dns-query#h3=true&ecs=1.2.3.4/24".into(),
+                "dhcp://Ethernet".into(),
+            ]),
+            ..Default::default()
+        };
+        let mut ov = ParsedProfileOverride::default();
+        ov.dns.nameserver_policy.insert(
+            "+.corp.internal".into(),
+            vec![
+                "10.0.0.53#Ethernet".into(),
+                "https://1.1.1.1/dns-query#WorkProxy".into(),
+            ],
+        );
+        ov.dns.nameserver_policy.insert(
+            "+.dead-proxy-only.internal".into(),
+            vec!["https://1.1.1.1/dns-query#WorkProxy".into()],
+        );
+        ov.dns.nameserver_policy.insert(
+            "rule-set:corp-domains".into(),
+            vec!["10.0.0.53".into()],
+        );
+        // R8 P1-02: Comma-separated key mixing a corporate domain with a `rule-set:` subkey
+        // MUST strip `rule-set:corp-private` (which would fail `mihomo -t` with empty
+        // `rule-providers`) while keeping `+.corp-mixed.internal`!
+        ov.dns.nameserver_policy.insert(
+            "+.corp-mixed.internal,rule-set:corp-private".into(),
+            vec!["10.0.0.54".into()],
+        );
+        ov.dns.nameserver_policy.insert(
+            "rule-set:only-a,rule-set:only-b".into(),
+            vec!["10.0.0.55".into()],
+        );
+
+        let mixed = render_game_only_mihomo_config_with_iface_check(
+            &base_input("prefer_ipv4"),
+            Some(&mixed_tuning),
+            Some(&ov),
+            &gb,
+            &|iface| matches!(iface, "Ethernet" | "Wi-Fi 2"),
+        );
+        let ns_mixed = yaml_nested_list(&yaml_top_section(&mixed.yaml, "dns"), "nameserver");
+        assert_eq!(
+            ns_mixed,
+            vec![
+                "https://8.8.8.8/dns-query#Ethernet".to_string(),
+                "https://9.9.9.9/dns-query#h3=true&Wi-Fi%202".to_string(),
+                "https://223.5.5.5/dns-query#DIRECT".to_string(),
+                "https://1.12.12.12/dns-query#h3=true&ecs=1.2.3.4/24".to_string(),
+                "dhcp://Ethernet".to_string(),
+            ],
+            "GameOnly must preserve genuine OS interfaces, built-ins, and param-only fragments while dropping absent proxy groups (R7 P1-11)"
+        );
+        assert!(mixed.yaml.contains("\"+.corp.internal\": \"10.0.0.53#Ethernet\""));
+        assert!(
+            mixed.yaml.contains("\"+.corp-mixed.internal\": \"10.0.0.54\""),
+            "comma-separated nameserver-policy key must preserve valid domain while stripping rule-set subkey (R8 P1-02): {}",
+            mixed.yaml
+        );
+        assert!(!mixed.yaml.contains("#WorkProxy"));
+        assert!(!mixed.yaml.contains("dead-proxy-only.internal"));
+        assert!(!mixed.yaml.contains("rule-set:corp-domains"));
+        assert!(!mixed.yaml.contains("rule-set:corp-private"));
+        assert!(!mixed.yaml.contains("rule-set:only-a"));
     }
 }

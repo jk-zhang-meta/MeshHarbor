@@ -658,7 +658,13 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
             id: "cs2".into(),
             name: "Counter-Strike 2".into(),
             processes: vec!["cs2.exe".into(), "cs2".into(), "cs2_linux64".into()],
-            bypass_domains: vec!["steampowered.com".into(), "steamserver.net".into()],
+            bypass_domains: vec![
+                "steampowered.com".into(),
+                "steamserver.net".into(),
+                "steamcommunity.com".into(),
+                "valvesoftware.com".into(),
+                "steamstatic.com".into(),
+            ],
         },
         GameBoostPreset {
             id: "valorant".into(),
@@ -667,7 +673,11 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "VALORANT-Win64-Shipping.exe".into(),
                 "RiotClientServices.exe".into(),
             ],
-            bypass_domains: vec!["riotgames.com".into(), "pvp.net".into()],
+            bypass_domains: vec![
+                "riotgames.com".into(),
+                "pvp.net".into(),
+                "playvalorant.com".into(),
+            ],
         },
         GameBoostPreset {
             id: "apex".into(),
@@ -687,6 +697,8 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "pubg.com".into(),
                 "krafton.com".into(),
                 "battleye.com".into(),
+                "steampowered.com".into(),
+                "steamserver.net".into(),
             ],
         },
         GameBoostPreset {
@@ -716,6 +728,7 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "callofduty.com".into(),
                 "demonware.net".into(),
                 "battle.net".into(),
+                "blizzard.com".into(),
             ],
         },
         GameBoostPreset {
@@ -773,9 +786,12 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
             name: "Dota 2".into(),
             processes: vec!["dota2.exe".into(), "dota2".into()],
             bypass_domains: vec![
+                "dota2.com".into(),
                 "steampowered.com".into(),
                 "steamserver.net".into(),
-                "dota2.com".into(),
+                "steamcommunity.com".into(),
+                "valvesoftware.com".into(),
+                "steamstatic.com".into(),
             ],
         },
         GameBoostPreset {
@@ -810,6 +826,7 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "capcom.com".into(),
                 "capcom-unity.com".into(),
                 "steampowered.com".into(),
+                "steamserver.net".into(),
             ],
         },
         GameBoostPreset {
@@ -820,6 +837,8 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "arrowheadgamestudios.com".into(),
                 "playstation.net".into(),
                 "nprotect.com".into(),
+                "steampowered.com".into(),
+                "steamserver.net".into(),
             ],
         },
         GameBoostPreset {
@@ -831,7 +850,11 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "PathOfExile_x64.exe".into(),
                 "PathOfExile_x64Steam.exe".into(),
             ],
-            bypass_domains: vec!["pathofexile.com".into(), "grindinggear.com".into()],
+            bypass_domains: vec![
+                "pathofexile.com".into(),
+                "grindinggear.com".into(),
+                "poecdn.com".into(),
+            ],
         },
         GameBoostPreset {
             id: "gta_online".into(),
@@ -861,6 +884,7 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "minecraft.net".into(),
                 "mojang.com".into(),
                 "xboxlive.com".into(),
+                "minecraftservices.com".into(),
             ],
         },
         // ── Platform / Voice ────────────────────────────────────────────────
@@ -877,6 +901,8 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "steampowered.com".into(),
                 "steamcommunity.com".into(),
                 "steamserver.net".into(),
+                "valvesoftware.com".into(),
+                "steamstatic.com".into(),
             ],
         },
         GameBoostPreset {
@@ -891,6 +917,7 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "epicgames.com".into(),
                 "unrealengine.com".into(),
                 "easyanticheat.net".into(),
+                "fortnite.com".into(),
             ],
         },
         GameBoostPreset {
@@ -916,6 +943,8 @@ pub fn builtin_game_boost_presets() -> Vec<GameBoostPreset> {
                 "discord.gg".into(),
                 "discord.media".into(),
                 "discord.com".into(),
+                "discordapp.com".into(),
+                "discordapp.net".into(),
             ],
         },
     ]

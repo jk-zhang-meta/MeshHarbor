@@ -557,6 +557,27 @@ fn is_selector_group(entry: &MihomoProxyEntry) -> bool {
         )
 }
 
+fn resolve_proxy_leaf(proxies: &MihomoProxiesSnapshot, start: &str) -> Option<String> {
+    let mut current = start.trim();
+    let mut visited: HashSet<&str> = HashSet::new();
+    for _ in 0..MAX_SELECTOR_WALK_DEPTH {
+        if current.is_empty() || !visited.insert(current) {
+            return None;
+        }
+        let entry = proxies.proxies.get(current)?;
+        if entry.is_group() {
+            let next = entry.now.as_deref()?.trim();
+            if next.is_empty() || is_hidden_internal_outbound(next) {
+                return None;
+            }
+            current = next;
+        } else {
+            return Some(current.to_string());
+        }
+    }
+    None
+}
+
 fn resolve_effective_leaf_and_selector(
     proxies: &MihomoProxiesSnapshot,
     start_group: &str,
@@ -867,10 +888,11 @@ pub(crate) async fn run_startup_or_roam_probe(
         (sel.manual_selection_epoch(), sel.network_epoch())
     };
 
-    let proxies = match tokio::time::timeout(CONTROLLER_QUERY_TIMEOUT, mihomo.get_proxies()).await {
-        Ok(Ok(snap)) => snap,
-        _ => return,
-    };
+    let mut proxies =
+        match tokio::time::timeout(CONTROLLER_QUERY_TIMEOUT, mihomo.get_proxies()).await {
+            Ok(Ok(snap)) => snap,
+            _ => return,
+        };
     if is_stopped(cancel_rx, shutting_down, mihomo)
         || !epochs_match(selector, manual_epoch_before, network_epoch_before)
     {
@@ -906,37 +928,50 @@ pub(crate) async fn run_startup_or_roam_probe(
             return;
         }
         let now = Instant::now();
-        let restore_cand = {
+        let current_direct_member = proxies
+            .proxies
+            .get(&group_name)
+            .and_then(|e| e.now.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let restore_plan = {
             let mut sel = selector.lock().unwrap_or_else(|e| e.into_inner());
             if sel.manual_selection_epoch() != manual_epoch_before
                 || sel.network_epoch() != network_epoch_before
             {
                 return;
             }
-            sel.ensure_preferred_member(&group_name, &current_leaf);
+            sel.ensure_preferred_member(&group_name, current_direct_member.unwrap_or(&current_leaf));
+            let resolved_pref_leaf = sel
+                .preferred_member(&group_name)
+                .filter(|pref| !candidate_names.contains(*pref))
+                .and_then(|pref_group| resolve_proxy_leaf(&proxies, pref_group));
             // On an explicit network roam, allow a one-shot active reprobe of the preferred
-            // Tier-1 node even if two Wi-Fi routers happened to share an identical local subnet.
-            sel.preferred_restore_candidate_ex(
+            // Tier-1 node (or preferred group's underlying leaf) even if two Wi-Fi routers
+            // happened to share an identical local subnet (`P1-5`).
+            sel.preferred_restore_plan_ex(
                 &group_name,
+                current_direct_member,
                 &current_leaf,
                 candidates,
+                resolved_pref_leaf.as_deref(),
                 is_roam,
                 now,
             )
         };
 
-        // 1. If we previously failed over away from user's faster preferred node, probe and
-        //    seamlessly restore it if healthy on this network.
+        // 1. If we previously failed over away from user's faster preferred node (or preferred
+        //    group such as `♻️ 自动选择`), probe its concrete leaf and seamlessly restore it if healthy.
         let mut failed_restore_name: Option<String> = None;
-        if let Some(pref) = restore_cand {
+        if let Some(plan) = restore_plan {
             let offered_in_group = proxies
                 .proxies
                 .get(&group_name)
                 .and_then(|e| e.all.as_deref())
-                .is_some_and(|all| all.iter().any(|m| m == &pref.name));
+                .is_some_and(|all| all.iter().any(|m| m == &plan.target_member));
             if offered_in_group {
                 let probe_res = mihomo
-                    .probe_proxy_delay(&pref.name, None, config.probe_timeout_ms)
+                    .probe_proxy_delay(&plan.probe_candidate.name, None, config.probe_timeout_ms)
                     .await;
                 if is_stopped(cancel_rx, shutting_down, mihomo)
                     || !epochs_match(selector, manual_epoch_before, network_epoch_before)
@@ -944,19 +979,39 @@ pub(crate) async fn run_startup_or_roam_probe(
                     return;
                 }
                 if let Ok(Some(rtt)) = probe_res {
-                    if fenced_select_proxy(
-                        mihomo,
-                        selector,
-                        selector_write_lock,
-                        cancel_rx,
-                        shutting_down,
-                        manual_epoch_before,
-                        network_epoch_before,
-                        &group_name,
-                        &pref.name,
-                    )
-                    .await
+                    // For group-pointing preferred targets (e.g. `♻️ 自动选择`), re-verify the
+                    // group still resolves to the probed healthy leaf immediately before restoring
+                    // so we never switch to a group whose active member changed mid-probe (`P2-03`).
+                    let target_still_verified = if plan.target_member != plan.probe_candidate.name {
+                        mihomo
+                            .get_proxies()
+                            .await
+                            .ok()
+                            .and_then(|fresh| resolve_proxy_leaf(&fresh, &plan.target_member))
+                            .is_some_and(|leaf| leaf == plan.probe_candidate.name)
+                    } else {
+                        true
+                    };
+                    if target_still_verified
+                        && fenced_select_proxy(
+                            mihomo,
+                            selector,
+                            selector_write_lock,
+                            cancel_rx,
+                            shutting_down,
+                            manual_epoch_before,
+                            network_epoch_before,
+                            &group_name,
+                            &plan.target_member,
+                        )
+                        .await
                     {
+                        // Keep the in-pass `/proxies` snapshot consistent with the live restore
+                        // so a later group's failover in this same pass cannot undo this restore (`R4 P2-03`).
+                        if let Some(entry) = proxies.proxies.get_mut(&group_name) {
+                            entry.now = Some(plan.target_member.clone());
+                        }
+                        already_switched_groups.insert(group_name.clone());
                         let cur_tier = candidate_by_name
                             .get(current_leaf.as_str())
                             .map(|c| c.tier)
@@ -964,30 +1019,31 @@ pub(crate) async fn run_startup_or_roam_probe(
                         let mut sel = selector.lock().unwrap_or_else(|e| e.into_inner());
                         if sel.record_healthy_for_epoch(
                             network_epoch_before,
-                            &pref.name,
+                            &plan.probe_candidate.name,
                             rtt,
                             Instant::now(),
                         ) {
                             sel.record_restore(
                                 &group_name,
                                 &current_leaf,
-                                &pref.name,
+                                &plan.target_member,
                                 cur_tier,
-                                pref.tier,
+                                plan.probe_candidate.tier,
                                 subscriptions::now_unix_ms(),
                             );
                         }
                         tracing::info!(
                             group = %group_name,
                             from = %current_leaf,
-                            to = %pref.name,
+                            to = %plan.target_member,
+                            probed_leaf = %plan.probe_candidate.name,
                             rtt_ms = rtt,
-                            "auto-protocol: restored preferred node on clean network"
+                            "auto-protocol: restored preferred target on clean network"
                         );
                         continue;
                     }
                 } else {
-                    failed_restore_name = Some(pref.name);
+                    failed_restore_name = Some(plan.probe_candidate.name);
                 }
             }
         }
@@ -1006,6 +1062,7 @@ pub(crate) async fn run_startup_or_roam_probe(
             let now_ok = Instant::now();
             if sel.record_healthy_for_epoch(network_epoch_before, &current_leaf, rtt, now_ok)
                 && let Some(failed_pref) = failed_restore_name
+                && failed_pref != current_leaf
             {
                 let _ = sel.record_blackhole_for_epoch(network_epoch_before, &failed_pref, now_ok);
             }
@@ -1025,13 +1082,9 @@ pub(crate) async fn run_startup_or_roam_probe(
         let ranked_selectable: Vec<ProxyProtocolCandidate> = ranked_all
             .into_iter()
             .filter(|c| {
-                !select_target_groups_for_winner(
-                    &proxies,
-                    &direct_groups,
-                    &ancestor_groups,
-                    &c.name,
-                )
-                .is_empty()
+                select_target_groups_for_winner(&proxies, &direct_groups, &ancestor_groups, &c.name)
+                    .into_iter()
+                    .any(|tg| !already_switched_groups.contains(&tg))
             })
             .collect();
 
@@ -1062,12 +1115,18 @@ pub(crate) async fn run_startup_or_roam_probe(
             return;
         }
 
-        let target_groups = select_target_groups_for_winner(
+        let mut target_groups = select_target_groups_for_winner(
             &proxies,
             &direct_groups,
             &ancestor_groups,
             &winner.name,
         );
+        // Never overwrite a group that already restored or switched earlier in this same
+        // probe pass (`R5 P2-01`).
+        target_groups.retain(|tg| !already_switched_groups.contains(tg));
+        if target_groups.is_empty() {
+            continue;
+        }
         let from_tier = candidate_by_name
             .get(current_leaf.as_str())
             .map(|c| c.tier)
@@ -1087,7 +1146,12 @@ pub(crate) async fn run_startup_or_roam_probe(
                 {
                     return;
                 }
-                sel.ensure_preferred_member(tg, &current_leaf);
+                let direct_pref = proxies
+                    .proxies
+                    .get(tg)
+                    .and_then(|e| e.now.as_deref())
+                    .unwrap_or(&current_leaf);
+                sel.ensure_preferred_member(tg, direct_pref);
             }
             if fenced_select_proxy(
                 mihomo,
@@ -1104,6 +1168,9 @@ pub(crate) async fn run_startup_or_roam_probe(
             {
                 switched_any = true;
                 already_switched_groups.insert(tg.clone());
+                if let Some(entry) = proxies.proxies.get_mut(tg) {
+                    entry.now = Some(winner.name.clone());
+                }
                 let mut sel = selector.lock().unwrap_or_else(|e| e.into_inner());
                 if sel.network_epoch() == network_epoch_before {
                     let fp = sel.active_fingerprint().to_string();
@@ -1339,7 +1406,12 @@ pub(crate) async fn run_blackhole_poll_tick(
                 {
                     return;
                 }
-                sel.ensure_preferred_member(tg, &suspect.proxy_name);
+                let direct_pref = proxies
+                    .proxies
+                    .get(tg)
+                    .and_then(|e| e.now.as_deref())
+                    .unwrap_or(&suspect.proxy_name);
+                sel.ensure_preferred_member(tg, direct_pref);
             }
             if fenced_select_proxy(
                 mihomo,
@@ -2525,5 +2597,464 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn preferred_group_resolving_to_current_leaf_never_blacklists_healthy_active_leaf() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Preferred group `"♻️ 自动选择"` resolves to `"Houston(gen2)"` — the EXACT SAME leaf
+        // currently active in `GROUP_NODE_SELECT`. First delay probe (restore probe) returns 504;
+        // second delay probe (active probe) succeeds with 42ms -> `"Houston(gen2)"` MUST remain
+        // healthy and NOT get blackholed (`R3 P2`).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_srv = Arc::clone(&probe_calls);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&probe_calls_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("GET /proxies ")
+                        || first.starts_with("GET /proxies?")
+                    {
+                        let snap = serde_json::json!({
+                            "proxies": {
+                                GROUP_NODE_SELECT: {
+                                    "name": GROUP_NODE_SELECT,
+                                    "type": "Selector",
+                                    "now": "Houston(gen2)",
+                                    "all": ["♻️ 自动选择", "Houston(po0-gz)", "Houston(gen2)"]
+                                },
+                                "♻️ 自动选择": {
+                                    "name": "♻️ 自动选择",
+                                    "type": "URLTest",
+                                    "now": "Houston(gen2)",
+                                    "all": ["Houston(po0-gz)", "Houston(gen2)"]
+                                },
+                                "Houston(po0-gz)": { "name": "Houston(po0-gz)", "type": "Shadowsocks" },
+                                "Houston(gen2)": { "name": "Houston(gen2)", "type": "Vless" }
+                            }
+                        });
+                        ("200 OK", snap.to_string())
+                    } else if first.contains("/delay") {
+                        let k = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if k == 0 {
+                            ("504 Gateway Timeout", r#"{"message":"timeout"}"#.to_string())
+                        } else {
+                            ("200 OK", r#"{"delay":42}"#.to_string())
+                        }
+                    } else {
+                        ("204 No Content", String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mihomo = Arc::new(MihomoRuntimeHandle::test_handle_for_controller(port, None));
+        let candidates = vec![
+            ProxyProtocolCandidate {
+                name: "Houston(po0-gz)".into(),
+                exit_id: "exit-houston-1".into(),
+                exit_name: "houston".into(),
+                verified_exit_ip: Some("23.133.1.1".into()),
+                city: "Houston".into(),
+                server: "po0-gz.itachi.fans".into(),
+                port: 58120,
+                tier: classify_protocol_tier("ss2022", 58120),
+                multiplier_ppm: 1_000_000,
+            },
+            ProxyProtocolCandidate {
+                name: "Houston(gen2)".into(),
+                exit_id: "exit-houston-1".into(),
+                exit_name: "houston".into(),
+                verified_exit_ip: Some("23.133.1.1".into()),
+                city: "Houston".into(),
+                server: "gen2.itachi.fans".into(),
+                port: 14443,
+                tier: classify_protocol_tier("vless_reality", 14443),
+                multiplier_ppm: 1_000_000,
+            },
+        ];
+        let selector = Arc::new(std::sync::Mutex::new(ProtocolSelector::new()));
+        {
+            let mut sel = selector.lock().unwrap();
+            sel.ensure_preferred_member(GROUP_NODE_SELECT, "♻️ 自动选择");
+            sel.record_failover(
+                meshharbor_vpn_core::protocol_selector::AutoProtocolFailoverEvent {
+                    group_name: GROUP_NODE_SELECT.into(),
+                    switched_from: "Houston(po0-gz)".into(),
+                    switched_to: "Houston(gen2)".into(),
+                    from_tier: classify_protocol_tier("ss2022", 58120),
+                    to_tier: classify_protocol_tier("vless_reality", 14443),
+                    reason: "active_probe_failed".into(),
+                    network_fingerprint: "boot".into(),
+                    switched_at_ms: 1,
+                },
+            );
+        }
+        let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let cfg = ProtocolWatchdogConfig {
+            probe_timeout_ms: 800,
+            ..Default::default()
+        };
+        let mut tracker = BlackholeTracker::default();
+
+        run_startup_or_roam_probe(
+            AUTO_PROFILE_ID,
+            &candidates,
+            &mihomo,
+            &selector,
+            &write_lock,
+            &mut tracker,
+            &rx,
+            &shutting_down,
+            &cfg,
+            Some("wifi:home"),
+            None,
+        )
+        .await;
+
+        assert!(
+            probe_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "expected both restore probe and active probe to execute"
+        );
+        let sel = selector.lock().unwrap();
+        assert!(
+            !sel.is_in_cooldown("Houston(gen2)", Instant::now()),
+            "healthy active leaf must NOT be blackholed when preferred group resolves to the same leaf (R3 P2)"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn later_selector_failover_does_not_undo_earlier_preferred_group_restore_in_same_pass() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let put_log: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let put_log_srv = Arc::clone(&put_log);
+
+        // Two selector groups both currently pointing at fallback leaf `Houston(gen2)`:
+        // - `🚀 节点选择` previously failed over from preferred group `♻️ 自动选择` (which resolves to
+        //   healthy `Houston(po0-gz)`), so it restores back to `♻️ 自动选择`.
+        // - `🤖 OpenAI` has preferred `Houston(gen2)` (now dead!) and fails over to `Houston(po0-gz)`
+        //   or `Houston(alt)`. Without updating `proxies` after the restore, `find_affected_selector_groups`
+        //   would still see `🚀 节点选择 -> Houston(gen2)` and overwrite its fresh `♻️ 自动选择` restore!
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let put_log_srv = Arc::clone(&put_log_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let (status, body) = if method == "GET" && path == "/proxies" {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "proxies": {
+                                    "🚀 节点选择": {
+                                        "type": "Selector",
+                                        "now": "Houston(gen2)",
+                                        "all": ["♻️ 自动选择", "Houston(po0-gz)", "Houston(gen2)", "Houston(alt)"]
+                                    },
+                                    "GLOBAL": {
+                                        "type": "Selector",
+                                        "now": "Houston(gen2)",
+                                        "all": ["Houston(gen2)", "Houston(alt)"]
+                                    },
+                                    "♻️ 自动选择": {
+                                        "type": "URLTest",
+                                        "now": "Houston(po0-gz)",
+                                        "all": ["Houston(po0-gz)", "Houston(gen2)"]
+                                    },
+                                    "Houston(po0-gz)": { "type": "Shadowsocks" },
+                                    "Houston(gen2)": { "type": "Vless" },
+                                    "Houston(alt)": { "type": "Hysteria2" }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET" && path.contains("/delay") {
+                        if path.contains("gen2") {
+                            ("504 Gateway Timeout", r#"{"message":"timeout"}"#.to_string())
+                        } else {
+                            ("200 OK", r#"{"delay":35}"#.to_string())
+                        }
+                    } else if method == "PUT" && path.starts_with("/proxies/") {
+                        let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let chosen = serde_json::from_str::<serde_json::Value>(body_str)
+                            .ok()
+                            .and_then(|v| v["name"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        let decoded_group = path.trim_start_matches("/proxies/").to_string();
+                        put_log_srv.lock().unwrap().push((decoded_group, chosen));
+                        ("204 No Content", String::new())
+                    } else {
+                        ("204 No Content", String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mihomo = Arc::new(MihomoRuntimeHandle::test_handle_for_controller(port, None));
+        let candidates = vec![
+            ProxyProtocolCandidate {
+                name: "Houston(po0-gz)".into(),
+                exit_id: "exit-houston-1".into(),
+                exit_name: "houston".into(),
+                verified_exit_ip: Some("23.133.1.1".into()),
+                city: "Houston".into(),
+                server: "po0-gz.itachi.fans".into(),
+                port: 58120,
+                tier: classify_protocol_tier("ss2022", 58120),
+                multiplier_ppm: 1_000_000,
+            },
+            ProxyProtocolCandidate {
+                name: "Houston(gen2)".into(),
+                exit_id: "exit-houston-1".into(),
+                exit_name: "houston".into(),
+                verified_exit_ip: Some("23.133.1.1".into()),
+                city: "Houston".into(),
+                server: "gen2.itachi.fans".into(),
+                port: 14443,
+                tier: classify_protocol_tier("vless_reality", 14443),
+                multiplier_ppm: 1_000_000,
+            },
+            ProxyProtocolCandidate {
+                name: "Houston(alt)".into(),
+                exit_id: "exit-houston-1".into(),
+                exit_name: "houston".into(),
+                verified_exit_ip: Some("23.133.1.1".into()),
+                city: "Houston".into(),
+                server: "alt.itachi.fans".into(),
+                port: 443,
+                tier: classify_protocol_tier("hysteria2", 443),
+                multiplier_ppm: 1_000_000,
+            },
+        ];
+        let selector = Arc::new(std::sync::Mutex::new(ProtocolSelector::new()));
+        {
+            let mut sel = selector.lock().unwrap();
+            sel.ensure_preferred_member(GROUP_NODE_SELECT, "♻️ 自动选择");
+            sel.record_failover(
+                meshharbor_vpn_core::protocol_selector::AutoProtocolFailoverEvent {
+                    group_name: GROUP_NODE_SELECT.into(),
+                    switched_from: "Houston(po0-gz)".into(),
+                    switched_to: "Houston(gen2)".into(),
+                    from_tier: classify_protocol_tier("ss2022", 58120),
+                    to_tier: classify_protocol_tier("vless_reality", 14443),
+                    reason: "active_probe_failed".into(),
+                    network_fingerprint: "boot".into(),
+                    switched_at_ms: 1,
+                },
+            );
+        }
+        let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let cfg = ProtocolWatchdogConfig {
+            probe_timeout_ms: 800,
+            ..Default::default()
+        };
+        let mut tracker = BlackholeTracker::default();
+
+        run_startup_or_roam_probe(
+            AUTO_PROFILE_ID,
+            &candidates,
+            &mihomo,
+            &selector,
+            &write_lock,
+            &mut tracker,
+            &rx,
+            &shutting_down,
+            &cfg,
+            Some("wifi:home"),
+            None,
+        )
+        .await;
+
+        let puts = put_log.lock().unwrap().clone();
+        let node_select_enc = "%F0%9F%9A%80%20%E8%8A%82%E7%82%B9%E9%80%89%E6%8B%A9";
+        let node_select_puts: Vec<String> = puts
+            .iter()
+            .filter(|(g, _)| g == node_select_enc)
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(
+            node_select_puts,
+            vec!["♻️ 自动选择".to_string()],
+            "later selector failover for GLOBAL must NOT overwrite 🚀 节点选择's earlier preferred-group restore (R4 P2-03): puts={puts:?}"
+        );
+        assert!(
+            puts.iter()
+                .any(|(g, m)| g == "GLOBAL" && m == "Houston(alt)"),
+            "GLOBAL must still fail over to Houston(alt): puts={puts:?}"
+        );
+        srv.abort();
+
+        // R5 P2-01: Even if a later selector (`GLOBAL`) probes the VERY SAME leaf that
+        // `🚀 节点选择` just restored to (`Houston(po0-gz)`) and sees a transient failure,
+        // `already_switched_groups` must protect `🚀 节点选择` from inner failover target selection!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let put_log2: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let put_log2_srv = Arc::clone(&put_log2);
+        let po0_probe_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let po0_probe_srv = Arc::clone(&po0_probe_count);
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener2.accept().await else {
+                    break;
+                };
+                let put_log2_srv = Arc::clone(&put_log2_srv);
+                let po0_probe_srv = Arc::clone(&po0_probe_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let (status, body) = if method == "GET" && path == "/proxies" {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "proxies": {
+                                    "🚀 节点选择": {
+                                        "type": "Selector",
+                                        "now": "Houston(gen2)",
+                                        "all": ["♻️ 自动选择", "Houston(po0-gz)", "Houston(gen2)", "Houston(alt)"]
+                                    },
+                                    "GLOBAL": {
+                                        "type": "Selector",
+                                        "now": "Houston(po0-gz)",
+                                        "all": ["Houston(po0-gz)", "Houston(alt)"]
+                                    },
+                                    "♻️ 自动选择": {
+                                        "type": "URLTest",
+                                        "now": "Houston(po0-gz)",
+                                        "all": ["Houston(po0-gz)", "Houston(gen2)"]
+                                    },
+                                    "Houston(po0-gz)": { "type": "Shadowsocks" },
+                                    "Houston(gen2)": { "type": "Vless" },
+                                    "Houston(alt)": { "type": "Hysteria2" }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET" && path.contains("/delay") {
+                        if path.contains("po0-gz") {
+                            // 1st probe (for 🚀 节点选择 restore): succeeds;
+                            // 2nd probe (for GLOBAL active check): transient failure!
+                            let c = po0_probe_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if c == 0 {
+                                ("200 OK", r#"{"delay":30}"#.to_string())
+                            } else {
+                                ("504 Gateway Timeout", r#"{"message":"transient timeout"}"#.to_string())
+                            }
+                        } else {
+                            ("200 OK", r#"{"delay":45}"#.to_string())
+                        }
+                    } else if method == "PUT" && path.starts_with("/proxies/") {
+                        let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let chosen = serde_json::from_str::<serde_json::Value>(body_str)
+                            .ok()
+                            .and_then(|v| v["name"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        let decoded_group = path.trim_start_matches("/proxies/").to_string();
+                        put_log2_srv.lock().unwrap().push((decoded_group, chosen));
+                        ("204 No Content", String::new())
+                    } else {
+                        ("204 No Content", String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let mihomo2 = Arc::new(MihomoRuntimeHandle::test_handle_for_controller(port2, None));
+        let selector2 = Arc::new(std::sync::Mutex::new(ProtocolSelector::new()));
+        {
+            let mut sel = selector2.lock().unwrap();
+            sel.ensure_preferred_member(GROUP_NODE_SELECT, "♻️ 自动选择");
+            sel.record_failover(
+                meshharbor_vpn_core::protocol_selector::AutoProtocolFailoverEvent {
+                    group_name: GROUP_NODE_SELECT.into(),
+                    switched_from: "Houston(po0-gz)".into(),
+                    switched_to: "Houston(gen2)".into(),
+                    from_tier: classify_protocol_tier("ss2022", 58120),
+                    to_tier: classify_protocol_tier("vless_reality", 14443),
+                    reason: "active_probe_failed".into(),
+                    network_fingerprint: "boot".into(),
+                    switched_at_ms: 1,
+                },
+            );
+        }
+        let mut tracker2 = BlackholeTracker::default();
+        run_startup_or_roam_probe(
+            AUTO_PROFILE_ID,
+            &candidates,
+            &mihomo2,
+            &selector2,
+            &write_lock,
+            &mut tracker2,
+            &rx,
+            &shutting_down,
+            &cfg,
+            Some("wifi:home2"),
+            None,
+        )
+        .await;
+        let puts2 = put_log2.lock().unwrap().clone();
+        let node_select_puts2: Vec<String> = puts2
+            .iter()
+            .filter(|(g, _)| g == node_select_enc)
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(
+            node_select_puts2,
+            vec!["♻️ 自动选择".to_string()],
+            "transient probe failure on GLOBAL pointing at restored leaf must NOT overwrite 🚀 节点选择 (R5 P2-01): puts2={puts2:?}"
+        );
+        assert!(
+            puts2.iter().any(|(g, m)| g == "GLOBAL" && m == "Houston(alt)"),
+            "GLOBAL must still fail over to Houston(alt): puts2={puts2:?}"
+        );
+        srv2.abort();
     }
 }

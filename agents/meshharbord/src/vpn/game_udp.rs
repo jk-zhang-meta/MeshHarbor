@@ -2034,6 +2034,10 @@ pub struct GameAccelRuntime {
     stopped: AtomicBool,
     /// Monotonic lifecycle generation bumped on every state transition.
     reconcile_gen: AtomicU64,
+    /// Monotonic adapter instance generation bumped ONLY when the loopback SOCKS5-UDP
+    /// adapter actually starts/rebinds or stops (NOT on no-op topology refreshes that
+    /// preserve the exact same live adapter socket & credentials, `R6 P1-02`).
+    adapter_instance_gen: AtomicU64,
     /// Highest configuration generation applied; older delayed snapshots are ignored (`P1-04`).
     last_config_gen: AtomicU64,
     /// Monotonic counter bumped whenever runtime config mutates, stops, or shuts down (`P1-07`).
@@ -2065,6 +2069,7 @@ impl GameAccelRuntime {
             probe_lock: AsyncMutex::new(()),
             stopped: AtomicBool::new(false),
             reconcile_gen: AtomicU64::new(0),
+            adapter_instance_gen: AtomicU64::new(0),
             last_config_gen: AtomicU64::new(0),
             config_change_gen: AtomicU64::new(0),
             adapter: AsyncMutex::new(None),
@@ -2074,6 +2079,12 @@ impl GameAccelRuntime {
     /// Current monotonic reconciliation generation.
     pub fn reconcile_generation(&self) -> u64 {
         self.reconcile_gen.load(Ordering::Acquire)
+    }
+
+    /// Current monotonic loopback adapter instance generation (`R6 P1-02`): changes ONLY when
+    /// the live SOCKS5-UDP loopback adapter actually starts/rebinds or stops.
+    pub fn adapter_instance_generation(&self) -> u64 {
+        self.adapter_instance_gen.load(Ordering::Acquire)
     }
 
     /// Returns `true` once [`Self::shutdown`] has permanently stopped this runtime.
@@ -2398,6 +2409,7 @@ impl GameAccelRuntime {
 
     async fn stop_adapter_locked(&self) {
         if let Some(running) = self.adapter.lock().await.take() {
+            self.adapter_instance_gen.fetch_add(1, Ordering::AcqRel);
             running.stop().await;
         }
         self.core.clear_all_associations();
@@ -2629,6 +2641,7 @@ impl GameAccelRuntime {
             stop_notify,
             tasks: vec![tcp_task, udp_task],
         });
+        self.adapter_instance_gen.fetch_add(1, Ordering::AcqRel);
         Ok(info)
     }
 
