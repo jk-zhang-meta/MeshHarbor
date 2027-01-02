@@ -19,28 +19,13 @@ use meshharbor_core::{
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::{net::SocketAddr, sync::OnceLock, time::Duration};
 
-const MAX_LEGACY_BRIDGE_CONCURRENCY: usize = 4;
-const LEGACY_BRIDGE_HARD_CAP: Duration = Duration::from_secs(540);
-const LEGACY_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const LEGACY_BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const GRANT_REQUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const GRANT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_EXCLUDE_EDGES: usize = 32;
-const EDGE_REDIRECT_HEADER: &str = "x-meshharbor-edge-redirect";
 const EDGE_ID_HEADER: &str = "X-MeshHarbor-Edge-Id";
 const EDGE_VARY_HEADER: &str = "User-Agent, X-MeshHarbor-Edge-Redirect";
-
-fn legacy_bridge_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_LEGACY_BRIDGE_CONCURRENCY)))
-}
 
 fn grant_http_client() -> Result<&'static reqwest::Client, ApiError> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
@@ -56,24 +41,6 @@ fn grant_http_client() -> Result<&'static reqwest::Client, ApiError> {
         })
         .as_ref()
         .map_err(|_| ApiError::Internal("release grant HTTP client unavailable".into()))
-}
-
-fn legacy_bridge_http_client() -> Result<&'static reqwest::Client, ApiError> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .user_agent(concat!("meshharbor-api/", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(LEGACY_BRIDGE_CONNECT_TIMEOUT)
-                .read_timeout(LEGACY_BRIDGE_READ_TIMEOUT)
-                // Deliberately NO 60s total timeout: large artifacts over slow links
-                // are bounded by LEGACY_BRIDGE_HARD_CAP (540s) + read_timeout (30s).
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|_| ApiError::Internal("legacy bridge HTTP client unavailable".into()))
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -324,22 +291,6 @@ fn parse_exclude_edges(raw: Option<&str>) -> Result<Vec<String>, ApiError> {
     Ok(out)
 }
 
-fn is_legacy_meshharbor_agent(headers: &HeaderMap) -> bool {
-    let supports_edge_redirect = headers
-        .get(EDGE_REDIRECT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim() == "1");
-    if supports_edge_redirect {
-        return false;
-    }
-    let ua = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("");
-    ua.starts_with("meshharbord/") || ua.starts_with("meshharbor-cli/")
-}
-
 fn extract_client_ip(
     app: &AppSettings,
     peer: Option<SocketAddr>,
@@ -382,7 +333,7 @@ fn validate_grant_endpoint_url(raw: &str) -> Result<Url, ApiError> {
 }
 
 /// Strictly validate a PersonalWeb-minted edge download URL BEFORE returning a
-/// 302 `Location` or dialing it in the legacy streaming bridge.
+/// 302 `Location` redirect to the client.
 pub(crate) fn validate_edge_grant_url(
     raw: &str,
     allowed_suffixes: &[String],
@@ -696,85 +647,16 @@ async fn edge_response(
     app: &AppSettings,
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
-    method: Method,
     exclude_edge: Option<&str>,
-    release: &AgentRelease,
     asset: &AgentReleaseAsset,
     edge: &EdgeReleaseObject,
-    cap: u64,
-    content_type: &'static str,
 ) -> Result<Response, ApiError> {
     let exclude_edges = parse_exclude_edges(exclude_edge)?;
     let client_ip = extract_client_ip(app, peer, headers)?;
-    let legacy_bridge = is_legacy_meshharbor_agent(headers);
-
-    if !legacy_bridge {
-        let grant = match request_edge_grant(
-            releases,
-            edge,
-            asset,
-            &client_ip,
-            &exclude_edges,
-            false,
-        )
+    // Always redirect directly to the distributed edge node (`proxy_mode = false`);
+    // the center never proxies or streams edge-hosted release payloads.
+    let grant = match request_edge_grant(releases, edge, asset, &client_ip, &exclude_edges, false)
         .await?
-        {
-            GrantOutcome::Minted(g) => g,
-            GrantOutcome::Retryable {
-                status,
-                retry_after,
-            } => {
-                let (code, msg) = if status == StatusCode::TOO_MANY_REQUESTS {
-                    ("download_limited", "release edge download rate limited")
-                } else {
-                    ("edge_unavailable", "release download edge temporarily unavailable")
-                };
-                return passthrough_error_response(status, retry_after.as_deref(), code, msg);
-            }
-        };
-        let location = HeaderValue::from_str(grant.url.as_str())
-            .map_err(|_| ApiError::ServiceUnavailable("invalid edge redirect location".into()))?;
-        let edge_id_hdr = HeaderValue::from_str(&grant.edge_id)
-            .map_err(|_| ApiError::ServiceUnavailable("invalid edge_id header".into()))?;
-        return Response::builder()
-            .status(StatusCode::FOUND)
-            .header(header::LOCATION, location)
-            .header(header::CACHE_CONTROL, "private, no-store")
-            .header("Referrer-Policy", "no-referrer")
-            .header(header::VARY, EDGE_VARY_HEADER)
-            .header(EDGE_ID_HEADER, edge_id_hdr)
-            .body(Body::empty())
-            .map_err(|_| ApiError::Internal("release redirect response unavailable".into()));
-    }
-
-    // Legacy zero-disk streaming bridge (ONLY for pre-9.6.0 meshharbord / meshharbor-cli
-    // without `X-MeshHarbor-Edge-Redirect: 1`). Acquire concurrency permit BEFORE minting
-    // a grant so saturation never burns upstream quota, and start the 540s hard cap immediately.
-    let permit = match Arc::clone(legacy_bridge_semaphore()).try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            tracing::warn!(
-                legacy_edge_bridge = true,
-                tag = %release.tag_name,
-                asset = %asset.name,
-                "legacy release bridge concurrency cap reached; returning 503 Retry-After: 30"
-            );
-            return passthrough_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some("30"),
-                "legacy_bridge_busy",
-                "legacy release bridge busy; retry shortly",
-            );
-        }
-    };
-    let deadline = tokio::time::Instant::now() + LEGACY_BRIDGE_HARD_CAP;
-
-    let grant = match tokio::time::timeout_at(
-        deadline,
-        request_edge_grant(releases, edge, asset, &client_ip, &exclude_edges, true),
-    )
-    .await
-    .map_err(|_| ApiError::ServiceUnavailable("legacy edge bridge timed out".into()))??
     {
         GrantOutcome::Minted(g) => g,
         GrantOutcome::Retryable {
@@ -784,243 +666,27 @@ async fn edge_response(
             let (code, msg) = if status == StatusCode::TOO_MANY_REQUESTS {
                 ("download_limited", "release edge download rate limited")
             } else {
-                ("edge_unavailable", "release download edge temporarily unavailable")
+                (
+                    "edge_unavailable",
+                    "release download edge temporarily unavailable",
+                )
             };
             return passthrough_error_response(status, retry_after.as_deref(), code, msg);
         }
     };
-
-    tracing::info!(
-        legacy_edge_bridge = true,
-        tag = %release.tag_name,
-        asset = %asset.name,
-        edge_id = %grant.edge_id,
-        method = %method,
-        "serving release asset via legacy zero-disk edge bridge"
-    );
-
-    let client = legacy_bridge_http_client()?;
-
-    if method == Method::HEAD {
-        let upstream = tokio::time::timeout_at(deadline, client.head(grant.url).send())
-            .await
-            .map_err(|_| ApiError::ServiceUnavailable("legacy edge bridge timed out".into()))?
-            .map_err(|_| ApiError::ServiceUnavailable("legacy edge bridge fetch failed".into()))?;
-        let upstream_status = upstream.status();
-        let retry_after = upstream
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| sanitize_retry_after(Some(v)));
-        if upstream_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return passthrough_error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                retry_after.as_deref(),
-                "edge_rate_limited",
-                "release edge temporarily rate limited",
-            );
-        }
-        if upstream_status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return passthrough_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                retry_after.as_deref(),
-                "edge_unavailable",
-                "release edge temporarily unavailable",
-            );
-        }
-        if !upstream_status.is_success() {
-            return Err(ApiError::ServiceUnavailable(
-                "edge release bytes unavailable".into(),
-            ));
-        }
-        // `reqwest::Response::content_length()` inspects the body hint (always 0
-        // for HEAD), so read the HTTP `Content-Length` header directly.
-        let upstream_len = upstream
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        if upstream_len.is_some_and(|n| n > cap || (asset.size > 0 && n != asset.size)) {
-            return Err(ApiError::Internal("release content length mismatch".into()));
-        }
-        drop(permit);
-        let edge_id_hdr = HeaderValue::from_str(&grant.edge_id)
-            .map_err(|_| ApiError::ServiceUnavailable("invalid edge_id header".into()))?;
-        let mut builder = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type)
-            .header(header::CACHE_CONTROL, "private, no-store")
-            .header("Referrer-Policy", "no-referrer")
-            .header(header::VARY, EDGE_VARY_HEADER)
-            .header("X-Accel-Buffering", "no")
-            .header(EDGE_ID_HEADER, edge_id_hdr)
-            .header(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_str(&format!("attachment; filename=\"{}\"", asset.name))
-                    .map_err(|_| bad())?,
-            );
-        if let Some(n) = upstream_len.or((asset.size > 0).then_some(asset.size)) {
-            builder = builder.header(header::CONTENT_LENGTH, n);
-        }
-        return builder
-            .body(Body::empty())
-            .map_err(|_| ApiError::Internal("release response unavailable".into()));
-    }
-
-    let upstream = tokio::time::timeout_at(deadline, client.get(grant.url).send())
-        .await
-        .map_err(|_| ApiError::ServiceUnavailable("legacy edge bridge timed out".into()))?
-        .map_err(|_| ApiError::ServiceUnavailable("legacy edge bridge fetch failed".into()))?;
-    let upstream_status = upstream.status();
-    let retry_after = upstream
-        .headers()
-        .get(header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| sanitize_retry_after(Some(v)));
-    if upstream_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return passthrough_error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            retry_after.as_deref(),
-            "edge_rate_limited",
-            "release edge temporarily rate limited",
-        );
-    }
-    if upstream_status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-        return passthrough_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            retry_after.as_deref(),
-            "edge_unavailable",
-            "release edge temporarily unavailable",
-        );
-    }
-    if !upstream_status.is_success() {
-        return Err(ApiError::ServiceUnavailable(
-            "edge release bytes unavailable".into(),
-        ));
-    }
-    let upstream_len = upstream.content_length();
-    if upstream_len.is_some_and(|n| n > cap || (asset.size > 0 && n != asset.size)) {
-        return Err(ApiError::Internal("release content length mismatch".into()));
-    }
-    legacy_bridge_stream_response(
-        upstream,
-        permit,
-        deadline,
-        asset.size,
-        cap,
-        &asset.name,
-        content_type,
-        &grant.edge_id,
-    )
-}
-
-/// Drops the forwarding task immediately if the downstream HTTP response body
-/// is dropped (client disconnect), releasing the upstream connection and
-/// concurrency permit without waiting for the next poll.
-struct AbortOnDrop(tokio::task::AbortHandle);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn legacy_bridge_stream_response(
-    upstream: reqwest::Response,
-    permit: OwnedSemaphorePermit,
-    deadline: tokio::time::Instant,
-    expected: u64,
-    cap: u64,
-    name: &str,
-    content_type: &'static str,
-    edge_id: &str,
-) -> Result<Response, ApiError> {
-    let length = upstream.content_length();
-    let edge_id_hdr = HeaderValue::from_str(edge_id)
+    let location = HeaderValue::from_str(grant.url.as_str())
+        .map_err(|_| ApiError::ServiceUnavailable("invalid edge redirect location".into()))?;
+    let edge_id_hdr = HeaderValue::from_str(&grant.edge_id)
         .map_err(|_| ApiError::ServiceUnavailable("invalid edge_id header".into()))?;
-    // Bounded 4-chunk channel + independent deadline-enforced forwarding task:
-    // even if a slowloris client stops reading and leaves the response body
-    // unpolled, the forwarding task hits `deadline` while blocked in `tx.send`,
-    // closes the upstream connection, and drops `permit` on time.
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
-    let forward_task = tokio::spawn(async move {
-        let _permit = permit;
-        let mut input = Box::pin(upstream.bytes_stream());
-        let mut seen: u64 = 0;
-        let outcome = tokio::time::timeout_at(deadline, async {
-            while let Some(next_chunk) = input.next().await {
-                match next_chunk {
-                    Ok(bytes) => {
-                        let Some(total) = seen.checked_add(bytes.len() as u64) else {
-                            let _ = tx
-                                .send(Err(std::io::Error::other("release size overflow")))
-                                .await;
-                            return;
-                        };
-                        if total > cap || (expected > 0 && total > expected) {
-                            let _ = tx
-                                .send(Err(std::io::Error::other(
-                                    "release stream exceeds declared bound",
-                                )))
-                                .await;
-                            return;
-                        }
-                        seen = total;
-                        if tx.send(Ok(bytes)).await.is_err() {
-                            return; // downstream disconnected
-                        }
-                    }
-                    Err(_) => {
-                        let _ = tx
-                            .send(Err(std::io::Error::other(
-                                "legacy edge bridge stream failed",
-                            )))
-                            .await;
-                        return;
-                    }
-                }
-            }
-            if expected > 0 && seen != expected {
-                let _ = tx
-                    .send(Err(std::io::Error::other(
-                        "legacy edge bridge stream truncated",
-                    )))
-                    .await;
-            }
-        })
-        .await;
-        if outcome.is_err() {
-            let _ = tx.try_send(Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "legacy edge bridge exceeded 540s hard cap",
-            )));
-        }
-        // `_permit` and `upstream` drop immediately here regardless of downstream consumption.
-    });
-    let guard = AbortOnDrop(forward_task.abort_handle());
-    let stream = stream::unfold((rx, guard), |(mut rx, guard)| async move {
-        rx.recv().await.map(|item| (item, (rx, guard)))
-    });
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, location)
         .header(header::CACHE_CONTROL, "private, no-store")
         .header("Referrer-Policy", "no-referrer")
         .header(header::VARY, EDGE_VARY_HEADER)
-        .header("X-Accel-Buffering", "no")
         .header(EDGE_ID_HEADER, edge_id_hdr)
-        .header(
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
-                .map_err(|_| bad())?,
-        );
-    if let Some(n) = length {
-        builder = builder.header(header::CONTENT_LENGTH, n);
-    }
-    builder
-        .body(Body::from_stream(stream))
-        .map_err(|_| ApiError::Internal("release response unavailable".into()))
+        .body(Body::empty())
+        .map_err(|_| ApiError::Internal("release redirect response unavailable".into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1054,7 +720,7 @@ async fn stream_asset_with_settings(
     app: &AppSettings,
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
-    method: Method,
+    _method: Method,
     exclude_edge: Option<&str>,
     release: &AgentRelease,
     asset: &AgentReleaseAsset,
@@ -1083,13 +749,9 @@ async fn stream_asset_with_settings(
                 app,
                 peer,
                 headers,
-                method,
                 exclude_edge,
-                release,
                 asset,
                 edge,
-                cap,
-                content_type,
             ))
             .await;
         }
@@ -1266,15 +928,17 @@ pub(crate) async fn artifact_proxy(
 
 /// The server's own release directory through the delivery rules every
 /// GitHub asset already obeys: own URLs, the `.asc` pairing, the size bound,
-/// plus distributed edge redirect & bounded legacy streaming bridge.
+/// plus direct distributed edge redirection (zero center proxying).
 #[cfg(test)]
 mod local_tests {
     use super::*;
     use crate::local_releases::{scan, test_support::TempDir};
-    use axum::{Json, Router, routing::{get, post}};
+    use axum::{Json, Router, routing::post};
     use sha2::{Digest, Sha256};
+    use std::sync::Arc;
 
     const DEB: &str = "meshharbord-0.4.152-x86_64-unknown-linux-gnu.deb";
+    const EDGE_REDIRECT_HEADER: &str = "x-meshharbor-edge-redirect";
 
     fn default_app_settings() -> AppSettings {
         meshharbor_config::Settings::default().app
@@ -1499,67 +1163,15 @@ mod local_tests {
         }
     }
 
-    #[test]
-    fn client_classification_isolates_legacy_meshharbor_agents() {
-        let mut h_modern = HeaderMap::new();
-        h_modern.insert(header::USER_AGENT, "meshharbord/9.6.0".parse().unwrap());
-        h_modern.insert(EDGE_REDIRECT_HEADER, "1".parse().unwrap());
-        assert!(!is_legacy_meshharbor_agent(&h_modern));
-
-        let mut h_legacy_daemon = HeaderMap::new();
-        h_legacy_daemon.insert(header::USER_AGENT, "meshharbord/9.5.0".parse().unwrap());
-        assert!(is_legacy_meshharbor_agent(&h_legacy_daemon));
-
-        let mut h_legacy_cli = HeaderMap::new();
-        h_legacy_cli.insert(header::USER_AGENT, "meshharbor-cli/9.5.0".parse().unwrap());
-        assert!(is_legacy_meshharbor_agent(&h_legacy_cli));
-
-        let mut h_curl = HeaderMap::new();
-        h_curl.insert(header::USER_AGENT, "curl/8.7.1".parse().unwrap());
-        assert!(!is_legacy_meshharbor_agent(&h_curl));
-
-        let mut h_ps = HeaderMap::new();
-        h_ps.insert(
-            header::USER_AGENT,
-            "Mozilla/5.0 (Windows NT; Windows NT 10.0) WindowsPowerShell/5.1".parse().unwrap(),
-        );
-        assert!(!is_legacy_meshharbor_agent(&h_ps));
-    }
-
     #[tokio::test]
-    async fn edge_redirect_and_legacy_bridge_unit_flow() {
+    async fn edge_redirect_applies_to_all_clients_without_legacy_proxying() {
         let payload = b"distributed edge artifact payload bytes";
         let dir = TempDir::new();
         let release = publish_edge_manifest(&dir, payload);
         let asset = release.assets.iter().find(|a| a.name == DEB).unwrap();
         let bin_sha = hex::encode(Sha256::digest(payload));
 
-        // Spawn mock edge server serving /d/v1.tok.sig/<DEB>
-        let edge_payload = payload.to_vec();
-        let edge_router = Router::new().route(
-            "/d/{token}/{filename}",
-            get(move |method: Method| {
-                let data = edge_payload.clone();
-                async move {
-                    let mut builder = Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_LENGTH, data.len());
-                    if method == Method::HEAD {
-                        builder = builder.header("X-Edge-Method", "HEAD");
-                        builder.body(Body::empty()).unwrap()
-                    } else {
-                        builder.body(Body::from(data)).unwrap()
-                    }
-                }
-            }),
-        );
-        let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let edge_port = edge_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let _ = axum::serve(edge_listener, edge_router).await;
-        });
-
-        // Spawn mock PersonalWeb internal grant server
+        // Spawn mock PersonalWeb internal grant server — asserts proxy_mode is ALWAYS false.
         let captured_requests = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         let reqs_clone = Arc::clone(&captured_requests);
         let grant_sha = bin_sha.clone();
@@ -1573,20 +1185,18 @@ mod local_tests {
                         headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
                         Some("Bearer test-grant-token")
                     );
-                    let proxy_mode = body["proxy_mode"].as_bool().unwrap_or(false);
+                    assert_eq!(
+                        body["proxy_mode"], false,
+                        "center must never request proxy_mode=true"
+                    );
                     reqs.lock().await.push(body);
-                    let url = if proxy_mode {
-                        format!("http://127.0.0.1:{edge_port}/d/v1.tok.sig/{DEB}")
-                    } else {
-                        format!("https://hnd.dl.itachi.fans/d/v1.tok.sig/{DEB}")
-                    };
                     Json(serde_json::json!({
                         "code": 0,
                         "data": {
-                            "url": url,
+                            "url": format!("https://hnd.dl.itachi.fans/d/v1.tok.sig/{DEB}"),
                             "sha256": sha,
                             "size": payload.len(),
-                            "edge": { "edge_id": if proxy_mode { "hyonix-hk" } else { "vps-tokyo-gen2" } }
+                            "edge": { "edge_id": "vps-tokyo-gen2" }
                         }
                     }))
                 }
@@ -1603,7 +1213,7 @@ mod local_tests {
                 "http://{grant_addr}/api/internal/downloads/grant"
             )),
             edge_grant_token: Some("test-grant-token".into()),
-            edge_allowed_host_suffixes: vec!["dl.itachi.fans".into(), "127.0.0.1".into()],
+            edge_allowed_host_suffixes: vec!["dl.itachi.fans".into()],
             ..Default::default()
         };
 
@@ -1653,13 +1263,14 @@ mod local_tests {
             resp_302.headers().get(EDGE_ID_HEADER).unwrap(),
             "vps-tokyo-gen2"
         );
+        assert!(body(resp_302).await.is_empty());
 
-        // 2. Legacy 9.5.0 agent gets 200 OK streamed via bridge with X-Accel-Buffering: no.
+        // 2. Legacy 9.5.0 meshharbord WITHOUT X-MeshHarbor-Edge-Redirect also gets 302 Found (never proxied).
         let mut legacy_hdrs = HeaderMap::new();
         legacy_hdrs.insert(header::USER_AGENT, "meshharbord/9.5.0".parse().unwrap());
         legacy_hdrs.insert("x-forwarded-for", "114.114.114.114".parse().unwrap());
 
-        let resp_bridge = stream_asset_with_settings(
+        let resp_legacy_get = stream_asset_with_settings(
             &rel_cfg,
             &app_cfg,
             Some(peer),
@@ -1672,19 +1283,19 @@ mod local_tests {
         )
         .await
         .unwrap();
-        assert_eq!(resp_bridge.status(), StatusCode::OK);
+        assert_eq!(resp_legacy_get.status(), StatusCode::FOUND);
         assert_eq!(
-            resp_bridge.headers().get("X-Accel-Buffering").unwrap(),
-            "no"
+            resp_legacy_get.headers().get(header::LOCATION).unwrap(),
+            &format!("https://hnd.dl.itachi.fans/d/v1.tok.sig/{DEB}")
         );
         assert_eq!(
-            resp_bridge.headers().get(EDGE_ID_HEADER).unwrap(),
-            "hyonix-hk"
+            resp_legacy_get.headers().get(EDGE_ID_HEADER).unwrap(),
+            "vps-tokyo-gen2"
         );
-        assert_eq!(body(resp_bridge).await, payload);
+        assert!(body(resp_legacy_get).await.is_empty());
 
-        // 3. Legacy HEAD returns 200 OK + Content-Length with empty body.
-        let resp_head = stream_asset_with_settings(
+        // 3. Legacy HEAD also returns 302 Found with empty body.
+        let resp_legacy_head = stream_asset_with_settings(
             &rel_cfg,
             &app_cfg,
             Some(peer),
@@ -1697,21 +1308,39 @@ mod local_tests {
         )
         .await
         .unwrap();
-        assert_eq!(resp_head.status(), StatusCode::OK);
-        assert_eq!(
-            resp_head.headers().get(header::CONTENT_LENGTH).unwrap(),
-            &payload.len().to_string()
-        );
-        assert!(body(resp_head).await.is_empty());
+        assert_eq!(resp_legacy_head.status(), StatusCode::FOUND);
+        assert!(body(resp_legacy_head).await.is_empty());
+
+        // 4. Legacy meshharbor-cli also gets 302 Found (never proxied).
+        let mut legacy_cli_hdrs = HeaderMap::new();
+        legacy_cli_hdrs.insert(header::USER_AGENT, "meshharbor-cli/9.5.0".parse().unwrap());
+        legacy_cli_hdrs.insert("x-forwarded-for", "114.114.114.114".parse().unwrap());
+
+        let resp_cli = stream_asset_with_settings(
+            &rel_cfg,
+            &app_cfg,
+            Some(peer),
+            &legacy_cli_hdrs,
+            Method::GET,
+            None,
+            &release,
+            asset,
+            "application/octet-stream",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_cli.status(), StatusCode::FOUND);
+        assert!(body(resp_cli).await.is_empty());
 
         let reqs = captured_requests.lock().await;
-        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs.len(), 4);
         assert_eq!(reqs[0]["client_ip"], "114.114.114.114");
         assert_eq!(reqs[0]["exclude_edges"], serde_json::json!(["po0-gz", "tencent-sh"]));
-        assert_eq!(reqs[0]["proxy_mode"], false);
         assert_eq!(reqs[0]["entrypoint"], "direct");
         assert_eq!(reqs[0]["rate_profile"], "fleet_release");
-        assert_eq!(reqs[1]["proxy_mode"], true);
+        for req in reqs.iter() {
+            assert_eq!(req["proxy_mode"], false);
+        }
     }
 
     #[test]
@@ -1784,115 +1413,6 @@ mod local_tests {
         assert!(
             matches!(err, ApiError::ServiceUnavailable(_)),
             "missing edge_id must fail closed 503, got {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn legacy_bridge_deadline_releases_permit_under_downstream_backpressure() {
-        // Upstream trickles chunks indefinitely to fill the 4-chunk bounded channel
-        // while the downstream Response is held unpolled (slowloris simulation).
-        let edge_router = Router::new().route(
-            "/slow",
-            get(|| async move {
-                let s = stream::unfold(0usize, |n| async move {
-                    if n >= 64 {
-                        return None;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'x'; 4096])), n + 1))
-                });
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .body(Body::from_stream(s))
-                    .unwrap()
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, edge_router).await;
-        });
-
-        let sem = Arc::new(Semaphore::new(1));
-        let permit = Arc::clone(&sem).try_acquire_owned().unwrap();
-        assert_eq!(sem.available_permits(), 0);
-
-        let upstream = reqwest::Client::new()
-            .get(format!("http://{addr}/slow"))
-            .send()
-            .await
-            .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
-        let _unpolled_resp = legacy_bridge_stream_response(
-            upstream,
-            permit,
-            deadline,
-            0,
-            10 * 1024 * 1024,
-            DEB,
-            "application/octet-stream",
-            "hyonix-hk",
-        )
-        .unwrap();
-
-        // Even while `_unpolled_resp` is still alive and never polled, the
-        // forwarding task hits `deadline` and drops the permit promptly.
-        tokio::time::sleep(Duration::from_millis(280)).await;
-        assert_eq!(
-            sem.available_permits(),
-            1,
-            "semaphore permit must be released at deadline even when client stops reading"
-        );
-    }
-
-    #[tokio::test]
-    async fn legacy_bridge_error_branch_releases_permit_when_channel_is_full_and_client_stalls() {
-        // Upstream sends 5 chunks (filling the 4-slot mpsc buffer) and then closes
-        // early before `expected`, hitting the terminal `tx.send(Err("truncated"))`
-        // branch while the downstream consumer is stalled (never polls).
-        let edge_router = Router::new().route(
-            "/trunc",
-            get(|| async move {
-                let s = stream::iter((0..5).map(|_| {
-                    Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'y'; 1024]))
-                }));
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .body(Body::from_stream(s))
-                    .unwrap()
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, edge_router).await;
-        });
-
-        let sem = Arc::new(Semaphore::new(1));
-        let permit = Arc::clone(&sem).try_acquire_owned().unwrap();
-        let upstream = reqwest::Client::new()
-            .get(format!("http://{addr}/trunc"))
-            .send()
-            .await
-            .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
-        let _unpolled_resp = legacy_bridge_stream_response(
-            upstream,
-            permit,
-            deadline,
-            100 * 1024, // larger than 5 KiB so upstream EOF triggers the truncation error send
-            10 * 1024 * 1024,
-            DEB,
-            "application/octet-stream",
-            "hyonix-hk",
-        )
-        .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(280)).await;
-        assert_eq!(
-            sem.available_permits(),
-            1,
-            "semaphore permit must be released at deadline even when terminal Err send blocks on full channel"
         );
     }
 }

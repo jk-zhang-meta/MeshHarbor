@@ -1141,7 +1141,7 @@ pub struct ReleasesSettings {
     #[serde(default)]
     pub edge_grant_token: Option<String>,
     /// Allowed edge download host suffixes for grant URL validation before
-    /// issuing a 302 redirect or dialing the legacy streaming bridge.
+    /// issuing a 302 redirect to a distributed download edge.
     /// Default: `["dl.itachi.fans"]`. Accepts either a TOML/JSON list or a
     /// comma-separated string from `MESHHARBOR__RELEASES__EDGE_ALLOWED_HOST_SUFFIXES`.
     #[serde(

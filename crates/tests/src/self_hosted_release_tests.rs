@@ -9,9 +9,9 @@
 use axum::{
     Json, Router,
     body::Body,
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::Response,
-    routing::{get, post},
+    routing::post,
 };
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -446,81 +446,33 @@ async fn edge_grant_429_503_propagate_retry_after_and_evil_grant_url_fails_close
 }
 
 #[tokio::test]
-async fn legacy_meshharbord_streams_via_bounded_zero_disk_bridge_with_semaphore_cap() {
-    let deb_payload = b"legacy-bridge-streamed-deb-bytes";
-    let msi_payload = b"legacy-bridge-streamed-msi-bytes";
+async fn legacy_meshharbord_receives_direct_edge_302_redirect_never_proxied() {
+    let deb_payload = b"legacy-client-direct-edge-deb-bytes";
+    let msi_payload = b"legacy-client-direct-edge-msi-bytes";
     let tag = "agent-v9.6.0";
     let dir = edge_manifest_dir(tag, deb_payload, msi_payload);
 
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let gate_srv = Arc::clone(&gate);
-    let hold_slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let hold_slow_srv = Arc::clone(&hold_slow);
-    let slow_started = Arc::new(AtomicUsize::new(0));
-    let slow_started_srv = Arc::clone(&slow_started);
-    let edge_payload = deb_payload.to_vec();
-
-    let edge_router = Router::new().route(
-        "/d/{token}/{filename}",
-        get(move |method: Method| {
-            let data = edge_payload.clone();
-            let gate = Arc::clone(&gate_srv);
-            let slow = hold_slow_srv.load(Ordering::SeqCst);
-            let started = Arc::clone(&slow_started_srv);
-            async move {
-                if method == Method::HEAD {
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_LENGTH, data.len())
-                        .body(Body::empty())
-                        .unwrap();
-                }
-                if !slow {
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_LENGTH, data.len())
-                        .body(Body::from(data))
-                        .unwrap();
-                }
-                let first = data[..8].to_vec();
-                let rest = data[8..].to_vec();
-                let body_stream = futures::stream::once(async move {
-                    started.fetch_add(1, Ordering::SeqCst);
-                    Ok::<_, std::io::Error>(axum::body::Bytes::from(first))
-                })
-                .chain(futures::stream::once(async move {
-                    gate.notified().await;
-                    Ok::<_, std::io::Error>(axum::body::Bytes::from(rest))
-                }));
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_LENGTH, data.len())
-                    .body(Body::from_stream(body_stream))
-                    .unwrap()
-            }
-        }),
-    );
-    use futures::StreamExt as _;
-    let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let edge_port = edge_listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let _ = axum::serve(edge_listener, edge_router).await;
-    });
-
+    let grant_calls = Arc::new(AtomicUsize::new(0));
+    let grant_calls_srv = Arc::clone(&grant_calls);
     let deb_sha = hex::encode(Sha256::digest(deb_payload));
     let grant_router = Router::new().route(
         "/api/internal/downloads/grant",
         post(move |Json(body): Json<serde_json::Value>| {
             let sha = deb_sha.clone();
+            let calls = Arc::clone(&grant_calls_srv);
             async move {
-                assert_eq!(body["proxy_mode"], true);
+                assert_eq!(
+                    body["proxy_mode"], false,
+                    "center must never request proxy_mode=true"
+                );
+                calls.fetch_add(1, Ordering::SeqCst);
                 Json(serde_json::json!({
                     "code": 0,
                     "data": {
-                        "url": format!("http://127.0.0.1:{edge_port}/d/v1.tok.sig/{DEB}"),
+                        "url": format!("https://hnd.dl.itachi.fans/d/v1.tok.sig/{DEB}"),
                         "sha256": sha,
                         "size": deb_payload.len(),
-                        "edge": { "edge_id": "hyonix-hk" }
+                        "edge": { "edge_id": "vps-tokyo-gen2" }
                     }
                 }))
             }
@@ -539,7 +491,7 @@ async fn legacy_meshharbord_streams_via_bounded_zero_disk_bridge_with_semaphore_
             "http://{grant_addr}/api/internal/downloads/grant"
         ));
         s.releases.edge_grant_token = Some("tok".into());
-        s.releases.edge_allowed_host_suffixes = vec!["dl.itachi.fans".into(), "127.0.0.1".into()];
+        s.releases.edge_allowed_host_suffixes = vec!["dl.itachi.fans".into()];
         s.app.frontend_url = BASE.to_string();
     })
     .await;
@@ -547,70 +499,46 @@ async fn legacy_meshharbord_streams_via_bounded_zero_disk_bridge_with_semaphore_
     let client = no_redirect_client();
     let url = app.url(&format!("/api/agent/artifacts/{tag}/{DEB}"));
 
-    // 1. Legacy 9.5.0 GET streams 200 OK with X-Accel-Buffering: no.
+    // 1. Legacy 9.5.0 meshharbord GET (without X-MeshHarbor-Edge-Redirect) receives 302 Found.
     let resp = client
         .get(&url)
         .header("User-Agent", "meshharbord/9.5.0")
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers().get("X-Accel-Buffering").unwrap(), "no");
-    assert_eq!(resp.headers().get("X-MeshHarbor-Edge-Id").unwrap(), "hyonix-hk");
-    assert_eq!(resp.bytes().await.unwrap().as_ref(), deb_payload);
+    assert_eq!(resp.status(), 302);
+    assert_eq!(
+        resp.headers().get(header::LOCATION).unwrap(),
+        &format!("https://hnd.dl.itachi.fans/d/v1.tok.sig/{DEB}")
+    );
+    assert_eq!(
+        resp.headers().get("X-MeshHarbor-Edge-Id").unwrap(),
+        "vps-tokyo-gen2"
+    );
+    assert!(resp.bytes().await.unwrap().is_empty());
 
-    // 2. Legacy HEAD returns 200 OK + Content-Length with empty body.
+    // 2. Legacy HEAD also returns 302 Found with empty body.
     let head = client
         .head(&url)
         .header("User-Agent", "meshharbord/9.5.0")
         .send()
         .await
         .unwrap();
-    assert_eq!(head.status(), 200);
+    assert_eq!(head.status(), 302);
     assert_eq!(
-        head.headers().get(header::CONTENT_LENGTH).unwrap(),
-        &deb_payload.len().to_string()
+        head.headers().get(header::LOCATION).unwrap(),
+        &format!("https://hnd.dl.itachi.fans/d/v1.tok.sig/{DEB}")
     );
-    assert_eq!(head.headers().get("X-Accel-Buffering").unwrap(), "no");
 
-    // 3. Semaphore cap (4 concurrent streams): 5th gets 503 Retry-After: 30 immediately.
-    hold_slow.store(true, Ordering::SeqCst);
-    let mut holders = Vec::new();
-    for _ in 0..4 {
-        let c = client.clone();
-        let u = url.clone();
-        holders.push(tokio::spawn(async move {
-            let r = c
-                .get(&u)
-                .header("User-Agent", "meshharbord/9.5.0")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(r.status(), 200);
-            r.bytes().await.unwrap()
-        }));
-    }
-    // Wait until all 4 slow streams have begun streaming on the edge.
-    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while slow_started.load(Ordering::SeqCst) < 4 {
-        assert!(
-            tokio::time::Instant::now() < wait_deadline,
-            "timed out waiting for 4 concurrent legacy bridge streams"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-
-    let overflow = client
+    // 3. Legacy meshharbor-cli GET also returns 302 Found (never proxied).
+    let cli = client
         .get(&url)
-        .header("User-Agent", "meshharbord/9.5.0")
+        .header("User-Agent", "meshharbor-cli/9.5.0")
         .send()
         .await
         .unwrap();
-    assert_eq!(overflow.status(), 503);
-    assert_eq!(overflow.headers().get(header::RETRY_AFTER).unwrap(), "30");
+    assert_eq!(cli.status(), 302);
+    assert!(cli.bytes().await.unwrap().is_empty());
 
-    gate.notify_waiters();
-    for h in holders {
-        assert_eq!(h.await.unwrap().as_ref(), deb_payload);
-    }
+    assert_eq!(grant_calls.load(Ordering::SeqCst), 3);
 }

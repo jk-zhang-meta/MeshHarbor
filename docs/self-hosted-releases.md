@@ -152,17 +152,18 @@ no external JSON can select an edge object, and internal namespace/object keys n
 | `MESHHARBOR__RELEASES__LOCAL_DIR` | unset | Path to the mounted releases directory containing `<tag>/release-manifest.json` + `.asc` (or plain files) |
 | `MESHHARBOR__RELEASES__EDGE_GRANT_URL` | unset | Internal PersonalWeb grant endpoint (e.g. `http://172.20.0.1:18046/api/internal/downloads/grant`) |
 | `MESHHARBOR__RELEASES__EDGE_GRANT_TOKEN` | unset | Shared Bearer secret for `EDGE_GRANT_URL` (strictly redacted in `Debug` logs) |
-| `MESHHARBOR__RELEASES__EDGE_ALLOWED_HOST_SUFFIXES` | `dl.itachi.fans` | Comma-separated allowed edge host suffixes validated before returning `302` or dialing the legacy bridge |
+| `MESHHARBOR__RELEASES__EDGE_ALLOWED_HOST_SUFFIXES` | `dl.itachi.fans` | Comma-separated allowed edge host suffixes validated before returning `302` |
 
 ### Delivery & Backward Compatibility
 
-- **Default (`302 Found` redirect)**: Clients sending `X-MeshHarbor-Edge-Redirect: 1`
-  (`meshharbord` 9.6.0+), plus `install.sh`, `install.ps1`, `install-router.sh`, `curl`,
-  and browsers receive `302 Found` with `Location`, `Cache-Control: private, no-store`,
+- **Direct edge redirect only (`302 Found`, zero center proxying)**: Every client
+  (`meshharbord`, `meshharbor-cli`, `install.sh`, `install.ps1`, `install-router.sh`, `curl`,
+  and browsers) receives `302 Found` with `Location`, `Cache-Control: private, no-store`,
   `Referrer-Policy: no-referrer`, `Vary: User-Agent, X-MeshHarbor-Edge-Redirect`, and
   `X-MeshHarbor-Edge-Id`. Both `/api/agent/artifacts/{tag}/{filename}` and
-  `/api/agent/installer/{flavour}` support edge redirection; `.asc` signatures are always
-  served locally (`200 OK`) without minting an edge grant.
+  `/api/agent/installer/{flavour}` redirect directly to distributed edges and never proxy
+  payload bytes through the center; `.asc` signatures (~228 B) are always served locally
+  (`200 OK`) without minting an edge grant.
 - **Agent resilience (9.6.0+)**: The updater sends `X-MeshHarbor-Edge-Redirect: 1` to the
   center only, validates the `302` target against `https://<label>.dl.itachi.fans[:443|:2087]/d/...`
   (assets only, `*.itachi.fans` centers only), fetches bytes on a clean edge client with zero
@@ -171,11 +172,10 @@ no external JSON can select an edge object, and internal namespace/object keys n
   re-grants, and resumes interrupted bodies with HTTP `206 Range` + `If-Range: <etag>` across
   edges before enforcing `MIN_INSTALLER_BYTES`, SHA-256, pinned GPG `.asc`, and
   `artifact_version` binding.
-- **Legacy zero-disk streaming bridge**: Pre-9.6.0 `meshharbord/*` and `meshharbor-cli/*`
-  clients that omit `X-MeshHarbor-Edge-Redirect: 1` are transparently bridged (`proxy_mode: true`,
-  `X-Accel-Buffering: no`, 15s connect / 30s read / 540s hard cap, bounded to 4 concurrent
-  streams with `503 Retry-After: 30` backpressure) so existing fleets upgrade cleanly without
-  storing bulk bytes on the center disk.
+- **Legacy streaming bridge retired**: The center no longer hairpins bulk release payloads
+  from edges for pre-9.6.0 agents. Pre-9.6.0 nodes should upgrade via the standard installer
+  scripts (`install.sh` / `install.ps1` / `install-router.sh`), which follow `302 Found`
+  directly to the nearest regional edge.
 
 ### Publishing & Delayed Retirement
 
